@@ -10,7 +10,7 @@ It has two parts:
 ## Vite apps
 
 ```sh
-pnpm add -D github:BrasidasVI/screensquire   # not on npm yet
+pnpm add -D screensquire
 ```
 
 ```js
