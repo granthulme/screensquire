@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <!-- Placeholder. Replace this file to change the button; the artwork fills a 48 by 48 square. -->
+  <rect width="48" height="48" rx="10" fill="#f2b84b"/>
+  <path d="M12 14h24v17H23l-7 6v-6h-4z" fill="none" stroke="#1b1505" stroke-width="3" stroke-linejoin="round"/>
+</svg>

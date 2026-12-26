@@ -1,0 +1,891 @@
+import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
+import { collect, startRecording } from './context.js';
+import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
+
+const script = document.querySelector('script[src*="widget.js"][type=module]');
+const companion = script?.dataset.companion !== undefined;
+const BASE = new URL('.', import.meta.url);
+const KEY = 'screensquire';
+const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
+if (!companion) startRecording();
+
+const load = (store, name) => {
+  try {
+    return store.getItem(`${KEY}:${name}`);
+  } catch {
+    return null;
+  }
+};
+const keep = (store, name, value) => {
+  try {
+    if (value == null) store.removeItem(`${KEY}:${name}`);
+    else store.setItem(`${KEY}:${name}`, value);
+  } catch {
+    // private mode: lasts until reload
+  }
+};
+
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && k !== 'list') el[k] = v;
+    else el.setAttribute(k, v);
+  }
+  el.append(...children.filter((c) => c != null));
+  return el;
+}
+
+const ICONS = {
+  screen: 'M3 5h18v12H3zM8 21h8M12 17v4',
+  region: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4',
+  clip: 'M3 6h12v12H3zM15 10l6-3v10l-6-3',
+  send: 'M12 20V5M5 12l7-7 7 7',
+  stop: 'M7 7h10v10H7z',
+  plus: 'M12 5v14M5 12h14',
+  float: 'M4 5h16v14H4zM12 12h8v7h-8z',
+  commit: 'M12 3v5M12 16v5M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8',
+  settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
+  close: 'M6 6l12 12M18 6L6 18',
+};
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', ICONS[name]);
+  svg.append(p);
+  return svg;
+}
+
+const CSS_TEXT = `
+:host{all:initial}
+*{box-sizing:border-box;font:inherit;color:inherit;letter-spacing:normal}
+[hidden]{display:none!important}
+.root{--bg:#17191c;--line:#2e3238;--soft:#22252a;--deep:#0e1012;--text:#e8eaed;--dim:#9aa1ab;--act:#f2b84b;--act2:#ffcc6b;--link:#f2b84b;--bad:#ff8f85;--onbad:#210503;
+  font:14px/1.45 system-ui,sans-serif;color:var(--text);color-scheme:dark;text-align:left}
+.root[data-theme=light]{--bg:#fff;--line:#d5d9df;--soft:#f1f3f5;--deep:#f7f8f9;--text:#1c1f23;--dim:#5c6470;--act2:#e5a732;--link:#855600;--bad:#b3261e;--onbad:#fff;color-scheme:light}
+button{background:none;border:0;padding:0;cursor:pointer;border-radius:6px}
+button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
+.fab{position:fixed;width:44px;height:44px;border-radius:12px;
+  overflow:hidden;box-shadow:0 4px 16px #0006;z-index:2147483646;touch-action:none;user-select:none;cursor:grab}
+.fab.drag{cursor:grabbing}.fab.busy{outline:2px solid var(--link);outline-offset:2px}.fab img{width:100%;height:100%;display:block;pointer-events:none}
+.root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
+.root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
+.root{--gap:16px}.panel{position:fixed;right:var(--gap);bottom:var(--gap);width:min(390px,calc(100vw - 16px));height:min(600px,calc(100dvh - 32px));background:var(--bg);
+  border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;box-shadow:0 12px 40px #0008;z-index:2147483646;overflow:hidden}
+.full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;border-radius:0;box-shadow:none}
+@media(max-width:480px){.root{--gap:8px}.panel{height:min(70dvh,600px)}}
+header{display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
+.picks{display:flex;gap:4px;flex:1;min-width:0}
+select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:4px;font-size:12px;height:30px;text-overflow:ellipsis}
+.ic{width:30px;height:30px;display:grid;place-items:center;flex:none}
+.repo{display:flex;gap:6px;padding:6px 8px;border-bottom:1px solid var(--line)}
+.repo .btn{display:flex;align-items:center;gap:5px;white-space:nowrap}
+.files{flex:1;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:4px 8px;margin:0}
+.files label{display:flex;gap:8px;align-items:baseline;padding:4px 0;font-size:13px;overflow-wrap:anywhere;cursor:pointer}
+.files input{accent-color:var(--act);flex:none}.files span{color:var(--dim);margin-left:auto;flex:none}
+.sheet input:not([type=checkbox]){background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:16px;width:100%}
+.sheet p{margin:0}.sheet .btn.main{padding:8px 10px}
+.log{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;overscroll-behavior:contain}
+.log>*{overflow-wrap:anywhere;flex:none}
+.empty{color:var(--dim);margin:auto;text-align:center;max-width:270px}
+.user{align-self:flex-end;background:var(--soft);border-radius:10px;padding:8px 10px;max-width:88%;white-space:pre-wrap}
+.thumbs{display:flex;gap:6px;flex-wrap:wrap}.thumbs img{height:64px;max-width:140px;object-fit:cover;border-radius:4px;border:1px solid var(--line);display:block}
+.agent p{margin:0 0 8px}.agent p:last-child{margin:0}
+pre{background:var(--deep);border:1px solid var(--line);border-radius:6px;padding:8px;margin:0 0 8px;overflow:auto;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;max-height:260px}
+code{font:12.5px ui-monospace,monospace;background:var(--soft);padding:1px 4px;border-radius:4px}
+a{color:var(--link)}
+.tool,.thought,.plan,.notice{color:var(--dim);font-size:13px}
+.tool b{font-weight:500;color:var(--text)}.tool.failed b,.error{color:var(--bad)}.error{white-space:pre-wrap}
+.thought summary{cursor:pointer}.thought div{white-space:pre-wrap;padding-top:4px}
+.ask{border:1px solid var(--link);border-radius:8px;padding:10px}.ask.done{border-color:var(--line);color:var(--dim)}
+.ask strong{font-weight:600;display:block;margin-bottom:6px}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+.btn{border:1px solid var(--line);padding:5px 10px;font-size:13px}.btn.main{background:var(--act);border-color:var(--act);color:#1b1505}.btn.main:hover:not(:disabled){background:var(--act2)}
+footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:8px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}
+.chip{position:relative;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.chip>button:first-child{display:block;border-radius:0}.chip img{height:52px;min-width:52px;max-width:130px;object-fit:cover;display:block}
+.chip span{display:block;font-size:11px;color:var(--dim);padding:2px 20px 2px 6px}
+.chip .x{position:absolute;right:0;bottom:0;width:20px;height:20px;display:grid;place-items:center}.chip .x svg{width:12px;height:12px}
+textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
+@media(min-width:481px){textarea{font-size:14px}}
+textarea::placeholder{color:var(--dim)}
+.bar{display:flex;gap:4px;align-items:center}
+.bar .tool-btn{display:flex;align-items:center;gap:5px;padding:5px 7px;font-size:13px}
+.bar .on{background:var(--bad);color:var(--onbad)}.bar .on:hover{background:var(--bad)}
+.bar .ic{margin-left:auto}
+.send{flex:none;width:34px;height:34px;display:grid;place-items:center;background:var(--act);color:#1b1505;border-radius:8px}.send:hover:not(:disabled){background:var(--act2)}
+.rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
+.pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
+.pick canvas{position:absolute}.pick .box{position:absolute;border:2px solid var(--act);box-shadow:0 0 0 9999px #0008;pointer-events:none}
+.pick p{position:absolute;left:50%;top:12px;transform:translateX(-50%);margin:0;background:var(--bg);padding:6px 12px;border-radius:6px;white-space:nowrap;cursor:default}
+.sheet{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;padding:12px;gap:8px;z-index:2}
+.sheet pre{flex:1;max-height:none;margin:0}.sheet header{padding:0;border:0;justify-content:space-between}
+.keys{display:inline-flex;gap:3px}
+kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 5px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--dim);font:500 11px/1 system-ui,sans-serif}
+.hints{display:grid;grid-template-columns:auto auto;gap:6px 14px;margin:14px 0 0;justify-content:center;align-items:center;text-align:left}
+.hints dt,.hints dd{margin:0}
+.settings{flex:1;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.settings h3{margin:12px 0 2px;font-size:13px;font-weight:600}.settings h3:first-child{margin-top:0}
+.settings .set{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:34px}
+.settings select{flex:0 1 160px}.settings p{color:var(--dim);font-size:13px}
+.settings .key{min-height:30px;min-width:70px;padding:3px 8px;border:1px solid var(--line);display:flex;justify-content:center;align-items:center;font-size:13px}
+.settings .key.listen{border-color:var(--link);color:var(--link)}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
+.seg button{padding:4px 10px;font-size:13px}.seg button[aria-pressed=true]{background:var(--act);color:#1b1505}
+.pair{padding:16px;display:flex;flex-direction:column;gap:10px}.pair input{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:16px;width:100%}
+.pair p{margin:0}
+`;
+
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null };
+let prefs = cleanPrefs(JSON.parse(load(localStorage, 'prefs') ?? 'null')); // a copy, until the hub answers
+let unsaved = false;
+let ws = null;
+let token = null;
+let retry = 0;
+let clip = null;
+
+// ---------- layout ----------
+const host = h('div');
+host.dataset.screensquire = '';
+const shadow = host.attachShadow({ mode: 'open' });
+const root = h('div', { className: companion ? 'root full' : 'root' });
+shadow.append(h('style', { textContent: CSS_TEXT }), root);
+// The app's own shortcuts must not fire while typing here.
+for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
+
+const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
+const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.svg', BASE).href, alt: '' }));
+const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => clip?.stop() });
+const picks = h('div', { className: 'picks' });
+const repoBar = h('div', { className: 'repo', hidden: true });
+const log = h('div', { className: 'log', role: 'log' });
+const chips = h('div', { className: 'chips' });
+const input = h('textarea', {
+  placeholder: 'What should change?',
+  'aria-label': 'Message',
+  onkeydown: (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    // Any Enter that does not send adds a line, so nothing is sent by surprise.
+    if (enterCombo(e, MAC) === prefs.send) send();
+    else if (!input.ownerDocument.execCommand('insertText', false, '\n')) input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+  },
+  onpaste: pasteImages,
+});
+const action = (name, label, title, run) => h('button', { type: 'button', className: 'tool-btn', title, onclick: run }, icon(name), label);
+const screenBtn = action('screen', 'Screen', 'Attach a screenshot', () => attempt(shoot));
+const regionBtn = action('region', 'Region', 'Drag over part of the screen', () => attempt(shootRegion));
+const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => attempt(toggleClip));
+const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
+const floatBtn = button('float', 'Float above other windows', float);
+floatBtn.hidden = !('documentPictureInPicture' in window);
+const main = h(
+  'section',
+  { className: 'panel', 'aria-label': 'ScreenSquire' },
+  h('header', {}, picks, button('plus', 'New chat', () => post({ t: 'new' })), floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
+  repoBar,
+  log,
+  h('footer', {}, chips, input, h('div', { className: 'bar' },
+    screenBtn, regionBtn, clipBtn, button('settings', 'Settings', openSettings), sendBtn)),
+);
+root.append(fab, main, rec);
+
+function setOpen(open) {
+  keep(sessionStorage, 'open', open ? '1' : null);
+  main.hidden = !open;
+  fab.hidden = open || companion;
+  if (open) {
+    connect();
+    input.focus();
+  }
+}
+
+// ---------- moving the button ----------
+// It rests against an edge: `side`, and how far along that edge from 0 to 1. The chat opens from the same corner.
+const SIZE = 44;
+const MARGIN = 16;
+let spot = { side: 'right', at: 1 };
+let dragged = false; // the click that ends a drag must not open the chat
+try {
+  const saved = JSON.parse(load(localStorage, 'spot'));
+  if (['left', 'right', 'top', 'bottom'].includes(saved?.side) && saved.at >= 0 && saved.at <= 1) spot = saved;
+} catch {
+  // keep the default
+}
+function place(next) {
+  if (next) {
+    spot = next;
+    keep(localStorage, 'spot', JSON.stringify(spot));
+  }
+  const { side, at } = spot;
+  const upright = side === 'left' || side === 'right';
+  const along = `calc(${MARGIN}px + (100${upright ? 'dvh' : 'vw'} - ${SIZE + 2 * MARGIN}px) * ${at})`;
+  fab.style.cssText = `${side}:${MARGIN}px;${upright ? 'top' : 'left'}:${along}`;
+  root.dataset.x = upright ? side : at < 0.5 ? 'left' : 'right';
+  root.dataset.y = upright ? (at < 0.5 ? 'top' : 'bottom') : side;
+}
+const share01 = (px, total) => Math.min(1, Math.max(0, (px - MARGIN) / Math.max(1, total - SIZE - 2 * MARGIN)));
+
+fab.addEventListener('pointerdown', (e) => {
+  dragged = false;
+  if (e.button) return;
+  fab.setPointerCapture(e.pointerId); // from the start, or a fast drag outruns the button
+  const box = fab.getBoundingClientRect();
+  const [dx, dy] = [e.clientX - box.x, e.clientY - box.y];
+  const move = (m) => {
+    if (!dragged && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 5) return;
+    dragged = true;
+    fab.classList.add('drag');
+    fab.style.cssText = `left:${Math.min(innerWidth - SIZE, Math.max(0, m.clientX - dx))}px;top:${Math.min(innerHeight - SIZE, Math.max(0, m.clientY - dy))}px`;
+  };
+  const end = () => {
+    fab.removeEventListener('pointermove', move);
+    fab.removeEventListener('pointerup', end);
+    fab.removeEventListener('pointercancel', end);
+    fab.classList.remove('drag');
+    if (!dragged) return;
+    const { x, y } = fab.getBoundingClientRect();
+    const gaps = { left: x, right: innerWidth - SIZE - x, top: y, bottom: innerHeight - SIZE - y };
+    const side = Object.keys(gaps).reduce((a, b) => (gaps[b] < gaps[a] ? b : a));
+    place({ side, at: side === 'left' || side === 'right' ? share01(y, innerHeight) : share01(x, innerWidth) });
+  };
+  fab.addEventListener('pointermove', move);
+  fab.addEventListener('pointerup', end);
+  fab.addEventListener('pointercancel', end);
+});
+fab.addEventListener('keydown', (e) => {
+  dragged = false;
+  const to = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }[e.key];
+  if (!to || e.altKey || e.ctrlKey || e.metaKey) return;
+  e.preventDefault();
+  const upright = (side) => side === 'left' || side === 'right';
+  if (upright(to) !== upright(spot.side)) place({ ...spot, at: Math.min(1, Math.max(0, spot.at + (to === 'left' || to === 'top' ? -0.1 : 0.1))) });
+  else place({ ...spot, side: to });
+});
+place();
+
+// ---------- connection ----------
+async function getToken() {
+  const res = await fetch(new URL('token', BASE), { method: 'POST' }).catch(() => null);
+  if (res?.ok) return (await res.json()).token;
+  return res ? load(localStorage, 'token') : undefined; // undefined: hub unreachable
+}
+
+async function connect() {
+  if (ws) return;
+  ws = {}; // reserves the slot while the token loads
+  token = await getToken();
+  if (!token) {
+    ws = null;
+    if (token === null) return askToken();
+    return reconnect();
+  }
+  const url = new URL('ws', BASE);
+  url.protocol = url.protocol.replace('http', 'ws');
+  const socket = (ws = new WebSocket(url));
+  socket.onopen = () => socket.send(JSON.stringify({ t: 'hello', token, chat: state.chat }));
+  socket.onmessage = (e) => receive(JSON.parse(e.data));
+  socket.onclose = (e) => {
+    ws = null;
+    state.ready = false;
+    if (sheet?.go.disabled) sheet.done('The connection was lost. Check the branch and log before trying again.');
+    renderBar();
+    if (e.code === 4401) {
+      keep(localStorage, 'token', null);
+      askToken('That token was not accepted.');
+    } else reconnect();
+  };
+}
+
+function reconnect() {
+  if (retry === 1) showEmpty('Cannot reach the ScreenSquire hub. Start it in your project with: screensquire');
+  setTimeout(() => (companion || !main.hidden || state.busy) && connect(), Math.min(10000, 500 * 2 ** retry++));
+}
+
+function askToken(problem) {
+  const field = h('input', { type: 'password', placeholder: 'Pairing token', 'aria-label': 'Pairing token' });
+  log.replaceChildren(
+    h('form', { className: 'pair', onsubmit: (e) => {
+      e.preventDefault();
+      keep(localStorage, 'token', field.value.trim());
+      connect();
+    } },
+    h('p', { textContent: problem ?? 'This device is not paired yet.' }),
+    h('p', { textContent: 'On your computer run “screensquire token” and paste the result here.' }),
+    field, h('button', { className: 'btn main', textContent: 'Pair' })),
+  );
+}
+
+const post = (msg) => {
+  if (ws?.readyState !== 1) return false;
+  ws.send(JSON.stringify(msg));
+  return true;
+};
+
+function receive(m) {
+  retry = 0;
+  if (m.t === 'chat') {
+    Object.assign(state, { chat: m.id, agent: m.agent, agents: m.agents, settings: m.settings, ready: m.ready, busy: m.busy, items: m.items });
+    keep(sessionStorage, 'chat', m.id);
+    renderLog();
+    post({ t: 'git' });
+    if (unsaved) unsaved = !post({ t: 'prefs', prefs });
+  } else if (m.t === 'item') {
+    const isNew = m.i >= state.items.length;
+    state.items[m.i] = m.item;
+    if (isNew && state.items.length === 1) log.replaceChildren();
+    const el = renderItem(m.item);
+    stick(() => (log.children[m.i] ? log.children[m.i].replaceWith(el) : log.append(el)));
+  } else if (m.t === 'append') {
+    state.items[m.i].text += m.text;
+    stick(() => log.children[m.i]?.replaceWith(renderItem(state.items[m.i], log.children[m.i])));
+  } else if (m.t === 'status') {
+    if (state.busy && !m.busy) post({ t: 'git' });
+    Object.assign(state, { busy: m.busy, ready: m.ready, settings: m.settings });
+  } else if (m.t === 'git') {
+    state.repo = m.repo;
+    renderRepo();
+  } else if (m.t === 'prefs') applyPrefs(m.prefs);
+  else if (m.t === 'gitStep') sheet?.step(m.text);
+  else if (m.t === 'gitDone') {
+    if (sheet) sheet.done(m.error);
+    else if (m.error) {
+      flash(m.error);
+      renderRepo(); // the branch menu goes back to the real branch
+    }
+  }
+  else if (m.t === 'error') flash(m.text);
+  else if (m.t === 'attach') {
+    if (main.hidden) setOpen(true);
+    addDraft({ ...m.capture, thumb: m.capture.images[0], name: 'From app' });
+  } else if (m.t === 'trigger') attempt(m.kind === 'clip' ? toggleClip : shoot);
+  if (m.t === 'chat' || m.t === 'status') renderBar();
+}
+
+// ---------- rendering ----------
+function stick(change) {
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  change();
+  if (atEnd) log.scrollTop = log.scrollHeight;
+}
+const showEmpty = (text, hints) => {
+  if (!state.items.length) log.replaceChildren(h('div', { className: 'empty' }, text, hints ? shortcutHints() : null));
+};
+const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
+function shortcutHints() {
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ['clip', 'Clip']].map(([id, name]) => [name, prefs.keys[id]]);
+  rows.push(['Send', prefs.send], ['New line', prefs.newline]);
+  return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
+}
+function renderLog() {
+  log.replaceChildren(...state.items.map((x) => renderItem(x)));
+  showEmpty(companion ? 'Attach a screenshot of any window, then say what should change.' : 'Attach what you see, then say what should change.', true);
+  log.scrollTop = log.scrollHeight;
+}
+function flash(text) {
+  const el = h('p', { className: 'error', role: 'alert', textContent: text });
+  chips.before(el);
+  setTimeout(() => el.remove(), 7000);
+}
+
+function inline(text) {
+  return text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\s]+\))/).map((part) => {
+    const link = /^\[([^\]]+)\]\((\S+)\)$/.exec(part);
+    if (link) return /^https?:/.test(link[2]) ? h('a', { href: link[2], target: '_blank', rel: 'noreferrer', textContent: link[1] }) : h('code', { textContent: link[1], title: link[2] });
+    if (/^`.+`$/.test(part)) return h('code', { textContent: part.slice(1, -1) });
+    if (/^\*\*.+\*\*$/.test(part)) return h('strong', { textContent: part.slice(2, -2), style: 'font-weight:600' });
+    return part;
+  });
+}
+// Builds nodes, never HTML, so nothing the agent quotes can run in the page.
+function markdown(text) {
+  return text.split(/(^```[^\n]*\n[\s\S]*?(?:^```[ \t]*$|$(?![\s\S])))/m).flatMap((part) => {
+    if (part.startsWith('```')) return [h('pre', { textContent: part.replace(/^```[^\n]*\n/, '').replace(/\n?```\s*$/, '') })];
+    return part.split(/\n{2,}/).filter((p) => p.trim()).map((p) => h('p', { style: 'white-space:pre-wrap' }, ...inline(p.replace(/^#+ /gm, '').trim())));
+  });
+}
+
+function renderItem(item, old) {
+  switch (item.type) {
+    case 'user':
+      return h('div', { className: 'user' },
+        item.thumbs?.length ? h('div', { className: 'thumbs' }, ...item.thumbs.map((src) => h('img', { src, alt: 'Attached capture' }))) : null,
+        item.text);
+    case 'agent':
+      return h('div', { className: 'agent' }, ...markdown(item.text));
+    case 'thought':
+      return h('details', { className: 'thought', open: old?.open ?? false }, h('summary', { textContent: 'Thinking' }), h('div', { textContent: item.text }));
+    case 'tool': {
+      const word = { completed: 'Done', failed: 'Failed', in_progress: 'Running' }[item.status] ?? 'Waiting';
+      return h('div', { className: `tool ${item.status}` }, `${word}: `, h('b', { textContent: item.title }), item.files?.length && !item.files.some((f) => item.title.includes(f)) ? ` ${item.files.join(', ')}` : null);
+    }
+    case 'plan':
+      return h('div', { className: 'plan' }, ...item.entries.map((e) => h('div', { textContent: `${e.status === 'completed' ? '✓' : '○'} ${e.text}` })));
+    case 'permission': {
+      const chosen = item.options.find((o) => o.id === item.answer);
+      return h('div', { className: item.answer ? 'ask done' : 'ask' },
+        h('strong', { textContent: item.title }),
+        item.detail ? h('pre', { textContent: item.detail }) : null,
+        item.answer
+          ? h('div', { textContent: chosen?.name ?? 'Cancelled' })
+          : h('div', { className: 'row' }, ...item.options.map((o) => h('button', {
+            type: 'button', className: o.kind === 'allow_once' ? 'btn main' : 'btn', textContent: o.name, onclick: () => post({ t: 'answer', id: item.id, option: o.id }),
+          }))));
+    }
+    case 'notice':
+      return h('div', { className: 'notice', style: 'white-space:pre-wrap' }, ...inline(item.text));
+    default:
+      return h('div', { className: 'error', textContent: item.text });
+  }
+}
+
+function pick(label, options, value, onchange, disabled) {
+  const el = h('select', { title: label, 'aria-label': label, disabled, onchange: () => onchange(el.value) }, ...options.map((o) => h('option', { value: o.value, textContent: o.name })));
+  el.value = value;
+  return el;
+}
+function renderBar() {
+  const connected = ws?.readyState === 1;
+  const lists = [pick('Agent', state.agents, state.agent, (v) => post({ t: 'new', agent: v }), state.busy || !connected)];
+  for (const id of ['model', 'mode']) {
+    const s = state.settings.find((x) => x.id === id);
+    if (s) lists.push(pick(s.name, s.options, s.value, (value) => post({ t: 'set', id, value }), state.busy || !connected));
+  }
+  picks.replaceChildren(...lists);
+  sendBtn.replaceChildren(icon(state.busy ? 'stop' : 'send'));
+  sendBtn.title = state.busy ? 'Stop' : 'Send';
+  sendBtn.setAttribute('aria-label', sendBtn.title);
+  sendBtn.disabled = !connected;
+  fab.classList.toggle('busy', state.busy);
+  renderRepo();
+}
+
+// ---------- git ----------
+let sheet = null; // the open branch or commit form
+function renderRepo() {
+  const { repo } = state;
+  repoBar.hidden = !repo;
+  if (!repo) return;
+  const off = state.busy || ws?.readyState !== 1;
+  const options = repo.branches.map((b) => ({ value: b.name, name: b.usedIn ? `${b.name} (open in ${b.usedIn})` : b.name }));
+  if (!repo.branches.some((b) => b.name === repo.branch)) options.unshift({ value: '', name: repo.branch ?? 'No branch' });
+  options.push({ value: '+', name: 'New branch…' }); // recognised by position, since "+" is a legal branch name
+  const menu = pick('Branch', options, repo.branches.some((b) => b.name === repo.branch) ? repo.branch : '', (name) => {
+    if (menu.selectedIndex === options.length - 1) {
+      menu.value = repo.branch ?? '';
+      return newBranch();
+    }
+    if (post({ t: 'branch', name })) menu.disabled = true;
+  }, off);
+  repo.branches.forEach((b, i) => {
+    if (b.usedIn) menu.options[i + options.length - 1 - repo.branches.length].disabled = true;
+  });
+  const n = repo.files.length;
+  const commit = repo.github && h('button', { type: 'button', className: 'btn', disabled: off || !repo.branch || (!n && !repo.ahead), title: `Commit and push to ${repo.github}`, onclick: openCommit },
+    icon('commit'), n || !repo.ahead ? `Commit${n ? ` (${n})` : ''}` : `Push (${repo.ahead})`);
+  repoBar.replaceChildren(menu, ...(commit ? [commit] : []));
+}
+
+function openSheet(title, submitText, onsubmit, ...content) {
+  sheet?.close();
+  const problem = h('p', { className: 'error', role: 'alert', hidden: true });
+  const go = h('button', { type: 'submit', className: 'btn main', textContent: submitText });
+  const form = h('form', {
+    className: 'sheet',
+    onsubmit: (e) => {
+      e.preventDefault();
+      problem.hidden = true;
+      if (go.disabled) return;
+      if (!onsubmit()) return me.done('Not connected to the hub.');
+      go.disabled = true;
+      me.step('Working…');
+    },
+  }, h('header', {}, title, button('close', 'Close', () => me.close())), ...content, problem, go);
+  const me = {
+    go,
+    label: submitText,
+    step: (text) => (go.textContent = text),
+    close: () => {
+      form.remove();
+      if (sheet === me) sheet = null;
+    },
+    done: (error) => {
+      if (!error) return me.close();
+      problem.textContent = error;
+      problem.hidden = false;
+      go.disabled = false;
+      go.textContent = me.label;
+    },
+  };
+  sheet = me;
+  main.append(form);
+  return me;
+}
+
+function newBranch() {
+  const field = h('input', { type: 'text', required: true, 'aria-label': 'New branch name', placeholder: 'new-branch-name', autocomplete: 'off', spellcheck: false });
+  openSheet('New branch', 'Create and switch', () => post({ t: 'branch', name: field.value.trim(), create: true }),
+    h('p', { textContent: `Starts from ${state.repo.branch ?? 'the current commit'}. Uncommitted changes come along.` }), field, h('div', { style: 'flex:1' }));
+  field.focus();
+}
+
+function openCommit() {
+  const { repo } = state;
+  const word = (s) => (s === '??' || s.includes('A') ? 'new' : s.includes('D') ? 'deleted' : s.includes('U') ? 'conflict' : 'changed');
+  const boxes = repo.files.map((f) => h('input', { type: 'checkbox', checked: !f.risky, value: f.path, onchange: () => update() }));
+  const list = h('div', { className: 'files' }, ...repo.files.map((f, i) => h('label', {}, boxes[i], f.path, h('span', { textContent: f.risky ? 'may hold secrets' : word(f.status) }))));
+  const message = h('textarea', { 'aria-label': 'Commit message', placeholder: 'Message (leave empty and AI writes it)' });
+  const chosen = () => boxes.filter((b) => b.checked).map((b) => b.value);
+  const me = openSheet(`Commit to ${repo.github}`, '', () => post({ t: 'commit', paths: chosen(), message: message.value }),
+    ...(boxes.length ? [list, message] : [h('p', { style: 'flex:1', textContent: 'Everything is committed. Some commits are not on GitHub yet.' })]));
+  function update() {
+    const n = chosen().length;
+    me.label = `${n ? `Commit ${n} ${n === 1 ? 'file' : 'files'} and push` : 'Push'} to ${repo.remote}/${repo.branch}`;
+    me.go.textContent = me.label;
+    me.go.disabled = !n && !repo.ahead;
+  }
+  update();
+  message.focus();
+}
+
+function renderChips() {
+  chips.hidden = !state.drafts.length;
+  chips.replaceChildren(...state.drafts.map((d) => {
+    const remove = button('close', 'Remove attachment', () => {
+      state.drafts = state.drafts.filter((x) => x !== d);
+      renderChips();
+    }, 'x');
+    return h('div', { className: 'chip' },
+      h('button', { type: 'button', title: 'See the data sent with this', onclick: () => preview(d) }, h('img', { src: d.thumb ?? '', alt: '' }), h('span', { textContent: d.name })),
+      remove);
+  }));
+}
+function addDraft(d) {
+  if (main.hidden) setOpen(true); // taken with a shortcut while the chat was closed
+  if (state.drafts.length >= 10) return flash('Up to 10 attachments per message.');
+  state.drafts.push(d);
+  renderChips();
+  if (!main.hidden) input.focus();
+}
+function preview(d) {
+  const sheet = h('div', { className: 'sheet' },
+    h('header', {}, 'Data sent with this capture', button('close', 'Close', () => sheet.remove())),
+    h('pre', { textContent: JSON.stringify(d.context, null, 2), tabIndex: 0 }));
+  main.append(sheet);
+}
+
+// ---------- preferences and shortcuts ----------
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const theme = prefs.theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : prefs.theme;
+  root.dataset.theme = theme;
+  const page = host.ownerDocument;
+  if (companion || page !== document) page.documentElement.style.background = theme === 'dark' ? '#111315' : '#e9ecef';
+}
+systemDark.addEventListener('change', applyTheme);
+
+function applyPrefs(next) {
+  prefs = cleanPrefs(next);
+  keep(localStorage, 'prefs', JSON.stringify(prefs));
+  applyTheme();
+  const targets = { screen: [screenBtn, 'Attach a screenshot'], region: [regionBtn, 'Drag over part of the screen'], clip: [clipBtn, 'Record up to a minute'], chat: [fab, 'Open ScreenSquire'] };
+  for (const [id, [el, title]] of Object.entries(targets)) {
+    const combo = prefs.keys[id];
+    el.title = combo ? `${title} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : title;
+  }
+  if (!state.items.length && ws?.readyState === 1) renderLog();
+  settings?.draw();
+}
+function savePrefs(change) {
+  applyPrefs({ ...prefs, ...change });
+  unsaved = !post({ t: 'prefs', prefs });
+}
+
+let listening = null; // the settings row waiting for a key press
+const RUN = {
+  screen: () => attempt(shoot),
+  region: () => attempt(shootRegion),
+  clip: () => attempt(toggleClip),
+  chat: () => !companion && host.ownerDocument === document && !clip && setOpen(main.hidden),
+};
+// On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
+function onShortcut(e) {
+  const combo = comboOf(e);
+  const id = !listening && combo && Object.keys(ACTIONS).find((k) => prefs.keys[k] === combo);
+  if (!listening && !id) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (listening) {
+    if (combo) listening(combo);
+  } else if (!e.repeat) RUN[id]();
+}
+
+let settings = null;
+function openSettings() {
+  settings?.close();
+  let note = '';
+  const body = h('div', { className: 'settings' });
+  const el = h('div', { className: 'sheet' }, h('header', {}, 'Settings', button('close', 'Close', () => me.close())), body);
+  const row = (name, control) => h('div', { className: 'set' }, h('span', { textContent: name }), control);
+  const enterPick = (name, id, other) => {
+    const options = ENTER_KEYS.map((value) => ({ value, name: keyLabels(value, MAC).join(' + ') }));
+    // Choosing the key the other one has swaps them.
+    return row(name, pick(name, options, prefs[id], (v) => savePrefs({ [id]: v, ...(v === prefs[other] && { [other]: prefs[id] }) })));
+  };
+  const listen = (id) => {
+    note = '';
+    listening = (combo) => {
+      if (combo === 'Escape') listening = null;
+      else if (combo === 'Backspace' || combo === 'Delete') {
+        listening = null;
+        return savePrefs({ keys: { ...prefs.keys, [id]: '' } });
+      } else {
+        const taken = Object.keys(ACTIONS).find((k) => k !== id && prefs.keys[k] === combo);
+        if (taken) note = `That is already used for “${ACTIONS[taken]}”.`;
+        else if (!isUsable(combo) || /(^|\+)(Enter|NumpadEnter)$/.test(combo)) note = `Add ${MAC ? '⌃, ⌥ or ⌘' : 'Ctrl or Alt'}, so the shortcut does not get in the way of typing.`;
+        else {
+          listening = null;
+          note = '';
+          return savePrefs({ keys: { ...prefs.keys, [id]: combo } });
+        }
+      }
+      me.draw();
+    };
+    listening.id = id;
+    me.draw();
+  };
+  const me = {
+    close: () => {
+      listening = settings = null;
+      el.remove();
+    },
+    draw: () => {
+      const focused = shadow.activeElement?.getAttribute('aria-label');
+      const keyRow = (id) => {
+        const on = listening?.id === id;
+        const combo = prefs.keys[id];
+        return row(ACTIONS[id], h('button', {
+          type: 'button', className: on ? 'key listen' : 'key', 'aria-label': `${ACTIONS[id]}: ${on ? 'press the new keys' : combo ? keyLabels(combo, MAC).join(' ') : 'off'}`, 'data-id': id,
+          onclick: () => (on ? ((listening = null), me.draw()) : listen(id)),
+        }, on ? 'Press keys…' : combo ? kbd(combo) : 'Off'));
+      };
+      const active = shadow.activeElement?.dataset.id;
+      body.replaceChildren(
+        h('h3', { textContent: 'Appearance' }),
+        row('Theme', h('div', { className: 'seg', role: 'group', 'aria-label': 'Theme' }, ...Object.entries(THEMES).map(([value, name]) =>
+          h('button', { type: 'button', textContent: name, 'aria-label': `${name} theme`, 'aria-pressed': String(prefs.theme === value), onclick: () => savePrefs({ theme: value }) })))),
+        h('h3', { textContent: 'Message box' }),
+        enterPick('Send', 'send', 'newline'),
+        enterPick('New line', 'newline', 'send'),
+        h('h3', { textContent: 'Shortcuts' }),
+        ...Object.keys(ACTIONS).filter((id) => id !== 'chat' || !companion).map(keyRow),
+        h('p', { role: 'status', textContent: note || (listening ? 'Backspace turns it off. Esc cancels.' : 'Select a shortcut to change it.') }),
+        h('div', { style: 'margin-top:8px' }, h('button', { type: 'button', className: 'btn', textContent: 'Reset to defaults', onclick: () => {
+          listening = null;
+          note = '';
+          savePrefs(DEFAULT_PREFS);
+        } })),
+      );
+      const again = active ? `[data-id="${active}"]` : focused ? `[aria-label="${CSS.escape(focused)}"]` : null;
+      if (again) body.querySelector(again)?.focus();
+    },
+  };
+  settings = me;
+  main.append(el);
+  me.draw();
+  body.querySelector('button').focus();
+}
+
+// ---------- capturing ----------
+let capturing = false;
+async function attempt(run) {
+  if (capturing) return;
+  capturing = true;
+  try {
+    await run();
+  } catch (err) {
+    flash(err?.message || String(err));
+  } finally {
+    capturing = false;
+  }
+}
+
+const hide = () => {
+  if (companion) return () => {};
+  host.style.visibility = 'hidden';
+  return () => (host.style.visibility = '');
+};
+
+// In a page, declining to share falls back to drawing the page. The companion has no page to draw.
+let declined = false;
+async function prepare() {
+  if (isSharing()) return;
+  if (canShareScreen() && !declined) {
+    try {
+      return void (await share({ companion }));
+    } catch (err) {
+      if (companion) throw new Error('Nothing was shared, so there is nothing to capture.');
+      declined = true;
+      if (err.name !== 'NotAllowedError') console.warn('ScreenSquire: screen sharing failed', err);
+    }
+  }
+  if (companion) throw new Error('This browser cannot share the screen. Use Chrome on a computer.');
+}
+
+const contextFor = async (extra) => (companion ? { capturedAt: new Date().toISOString(), source: 'Shared window or screen' } : collect(extra));
+
+async function shoot() {
+  await prepare();
+  const { canvas } = await grab({ hide });
+  addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() });
+}
+
+async function shootRegion() {
+  await prepare();
+  const { canvas, matchesPage } = await grab({ hide });
+  const area = await selectArea(canvas);
+  if (!area) return;
+  const part = crop(canvas, area);
+  const k = innerWidth / canvas.width;
+  const region = matchesPage ? Object.fromEntries(Object.entries(area).map(([n, v]) => [n, Math.round(v * k)])) : null;
+  addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region }) });
+}
+
+// Shows the frozen frame and resolves with a rectangle in its pixels, or null.
+function selectArea(canvas) {
+  return new Promise((resolve) => {
+    const win = host.ownerDocument.defaultView;
+    const k = Math.min(win.innerWidth / canvas.width, win.innerHeight / canvas.height);
+    const w = canvas.width * k;
+    const hgt = canvas.height * k;
+    const left = (win.innerWidth - w) / 2;
+    const top = (win.innerHeight - hgt) / 2;
+    canvas.style.cssText = `left:${left}px;top:${top}px;width:${w}px;height:${hgt}px`;
+    const box = h('div', { className: 'box', hidden: true });
+    let from = null;
+    let rect = null;
+    const at = (e) => ({ x: Math.min(Math.max(e.clientX - left, 0), w), y: Math.min(Math.max(e.clientY - top, 0), hgt) });
+    const finish = (value) => {
+      layer.remove();
+      resolve(value);
+    };
+    const layer = h('div', {
+      className: 'pick',
+      tabIndex: -1,
+      onkeydown: (e) => e.key === 'Escape' && finish(null),
+      onpointerdown: (e) => {
+        from = at(e);
+        layer.setPointerCapture(e.pointerId);
+      },
+      onpointermove: (e) => {
+        if (!from) return;
+        const p = at(e);
+        rect = { x: Math.min(p.x, from.x), y: Math.min(p.y, from.y), width: Math.abs(p.x - from.x), height: Math.abs(p.y - from.y) };
+        box.hidden = false;
+        box.style.cssText = `left:${left + rect.x}px;top:${top + rect.y}px;width:${rect.width}px;height:${rect.height}px`;
+      },
+      onpointerup: () => {
+        if (!rect || rect.width < 5 || rect.height < 5) {
+          from = rect = null;
+          box.hidden = true;
+          return;
+        }
+        finish({ x: rect.x / k, y: rect.y / k, width: rect.width / k, height: rect.height / k });
+      },
+    }, canvas, box, h('p', {}, 'Drag over the part to attach. ', h('button', {
+      type: 'button', className: 'btn', textContent: 'Cancel', onpointerdown: (e) => e.stopPropagation(), onclick: () => finish(null),
+    })));
+    root.append(layer);
+    layer.focus();
+  });
+}
+
+async function toggleClip() {
+  if (clip) return clip.stop();
+  await prepare();
+  const wasOpen = !main.hidden;
+  const done = () => {
+    clip = null;
+    rec.hidden = true;
+    clipBtn.classList.remove('on');
+    clipBtn.lastChild.data = 'Clip';
+    if (!companion) setOpen(wasOpen);
+  };
+  clip = record({
+    onEnd: async ({ since, ...shot }) => {
+      done();
+      addDraft({ kind: 'clip', name: `Clip, ${shot.images.length} frames`, ...shot, context: await contextFor({ since }) });
+    },
+  });
+  if (companion) {
+    clipBtn.classList.add('on');
+    clipBtn.lastChild.data = 'Stop';
+  } else {
+    main.hidden = true;
+    fab.hidden = true;
+    rec.hidden = false;
+  }
+}
+
+async function pasteImages(e) {
+  const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));
+  if (!files.length) return;
+  e.preventDefault();
+  for (const file of files) {
+    const bitmap = await createImageBitmap(file);
+    const whole = document.createElement('canvas');
+    whole.width = bitmap.width;
+    whole.height = bitmap.height;
+    whole.getContext('2d').drawImage(bitmap, 0, 0);
+    addDraft({ kind: 'pasted image', name: 'Pasted', images: [toImage(whole)], thumb: toThumb(whole), context: await contextFor() });
+  }
+}
+
+function send() {
+  const text = input.value.trim();
+  if (state.busy || (!text && !state.drafts.length)) return;
+  const captures = state.drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
+  if (!post({ t: 'prompt', text, captures })) return flash('Not connected to the hub.');
+  input.value = '';
+  state.drafts = [];
+  state.busy = true;
+  renderChips();
+  renderBar();
+  log.scrollTop = log.scrollHeight;
+}
+
+// An always-on-top window, so the chat stays above a game or another app.
+async function float() {
+  if (host.ownerDocument !== document) return host.ownerDocument.defaultView.close();
+  const pip = await window.documentPictureInPicture.requestWindow({ width: 400, height: 620 });
+  pip.document.title = 'ScreenSquire';
+  pip.document.body.style.margin = '0';
+  pip.document.body.append(host);
+  root.classList.add('full');
+  applyTheme();
+  pip.addEventListener('keydown', onShortcut, true);
+  pip.addEventListener('pagehide', () => {
+    document.body.append(host);
+    root.classList.toggle('full', companion);
+  });
+}
+
+// ---------- start ----------
+addEventListener('keydown', onShortcut, true);
+applyPrefs(prefs);
+fetch(new URL('prefs', BASE)).then((r) => r.json()).then((p) => unsaved || applyPrefs(p), () => {});
+addEventListener('focus', () => !main.hidden && !sheet && post({ t: 'git' })); // branches can change outside the chat
+renderChips();
+renderBar();
+renderLog();
+const mount = () => {
+  document.body.append(host);
+  setOpen(companion || load(sessionStorage, 'open') === '1');
+};
+if (document.body) mount();
+else addEventListener('DOMContentLoaded', mount);

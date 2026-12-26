@@ -1,0 +1,56 @@
+{
+  "name": "screensquire",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "An AI agent that lives in your app while you build it. Send it screenshots, clips and app state from a button on the page.",
+  "keywords": [
+    "vite-plugin",
+    "devtools",
+    "ai-agent",
+    "screenshot",
+    "claude-code",
+    "codex",
+    "agent-client-protocol"
+  ],
+  "license": "MIT",
+  "author": "BrasidasVI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BrasidasVI/screensquire.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "screensquire": "./bin/cli.js"
+  },
+  "exports": {
+    "./vite": {
+      "types": "./src/vite.d.ts",
+      "default": "./src/vite.js"
+    },
+    ".": "./src/hub.js",
+    "./widget": "./widget/widget.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "widget"
+  ],
+  "scripts": {
+    "start": "node bin/cli.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "modern-screenshot": "^4.7.0",
+    "ws": "^8.23.4"
+  },
+  "peerDependencies": {
+    "vite": ">=5"
+  },
+  "peerDependenciesMeta": {
+    "vite": {
+      "optional": true
+    }
+  }
+}

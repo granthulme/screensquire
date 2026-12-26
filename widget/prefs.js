@@ -1,0 +1,47 @@
+// Preferences and key combinations. Shared by the widget and the hub, which stores them for every project.
+export const ACTIONS = { screen: 'Screenshot', region: 'Region screenshot', clip: 'Start or stop a clip', chat: 'Open or close the chat' };
+export const THEMES = { system: 'System', light: 'Light', dark: 'Dark' };
+export const ENTER_KEYS = ['Enter', 'Shift+Enter', 'Mod+Enter', 'Alt+Enter']; // Mod is Cmd on a Mac, Ctrl elsewhere
+
+// Alt+Shift with a letter is free in Chrome, Edge and Firefox, and rarely used by web apps.
+export const DEFAULT_PREFS = {
+  theme: 'system',
+  send: 'Enter',
+  newline: 'Shift+Enter',
+  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', clip: 'Alt+Shift+KeyC', chat: 'Alt+Shift+KeyK' },
+};
+
+const COMBO = /^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?[A-Z][A-Za-z0-9]{0,24}$/;
+
+// Keeps what is valid and fills the rest with defaults. An empty key means the shortcut is off.
+export function cleanPrefs(raw) {
+  const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys } };
+  if (Object.hasOwn(THEMES, raw?.theme ?? '')) out.theme = raw.theme;
+  if (ENTER_KEYS.includes(raw?.send) && ENTER_KEYS.includes(raw?.newline) && raw.send !== raw.newline) {
+    out.send = raw.send;
+    out.newline = raw.newline;
+  }
+  for (const id of Object.keys(ACTIONS)) {
+    const combo = raw?.keys?.[id];
+    if (combo === '' || (typeof combo === 'string' && COMBO.test(combo))) out.keys[id] = combo;
+  }
+  return out;
+}
+
+// Uses the physical key, because Alt changes the typed character on a Mac.
+export function comboOf(e) {
+  if (!e.code || /^(Control|Alt|Shift|Meta|OS)/.test(e.code) || e.getModifierState?.('AltGraph')) return null;
+  return [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Meta', e.code].filter(Boolean).join('+');
+}
+// A shortcut must not swallow ordinary typing.
+export const isUsable = (combo) => /(Ctrl|Alt|Meta)\+/.test(combo) || /^(Shift\+)?F\d+$/.test(combo);
+
+export function enterCombo(e, mac) {
+  const mod = mac ? e.metaKey : e.ctrlKey;
+  return [mod && 'Mod', e.altKey && 'Alt', e.shiftKey && 'Shift', 'Enter'].filter(Boolean).join('+');
+}
+
+const MAC = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Meta: '⌘', Mod: '⌘' };
+const NAMES = { Mod: 'Ctrl', Meta: 'Super', BracketLeft: '[', BracketRight: ']', Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'", Backquote: '`', Minus: '-', Equal: '=' };
+export const keyLabels = (combo, mac) =>
+  combo.split('+').filter(Boolean).map((k) => (mac && MAC[k]) || NAMES[k] || k.replace(/^(Key|Digit)(?=.$)/, '').replace(/^Arrow(?=.)/, ''));

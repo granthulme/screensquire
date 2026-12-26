@@ -1,0 +1,245 @@
+// One conversation: its transcript, its agent process and the browser sockets watching it.
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { AcpAgent } from './acp.js';
+import { dataDir, saveCapture } from './captures.js';
+import { buildPrompt } from './prompt.js';
+
+const IDLE_MS = 5 * 60_000;
+const ID = /^[0-9a-f-]{36}$/;
+
+export class Chat {
+  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {} } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen });
+    this.clients = new Set();
+    this.permissions = new Map();
+    this.notes = []; // what happened outside the chat, told to the agent with the next message
+    this.busy = false;
+    this.lastUsed = Date.now();
+  }
+
+  static restore(config, id) {
+    if (!ID.test(id ?? '')) return null;
+    const file = path.join(config.cwd, '.screensquire', 'chats', `${id}.json`);
+    if (!existsSync(file)) return null;
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8'));
+      if (!config.agents[saved.agent]) return null;
+      for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
+      return new Chat(config, saved);
+    } catch {
+      return null;
+    }
+  }
+
+  save() {
+    const { id, agent, items, sessionId, chosen } = this;
+    writeFileSync(path.join(dataDir(this.config.cwd, 'chats'), `${id}.json`), JSON.stringify({ id, agent, items, sessionId, chosen }));
+  }
+
+  snapshot() {
+    return {
+      t: 'chat',
+      id: this.id,
+      agent: this.agent,
+      agents: Object.entries(this.config.agents).map(([value, a]) => ({ value, name: a.label })),
+      settings: this.acp?.settings ?? [],
+      ready: Boolean(this.ready),
+      busy: this.busy,
+      items: this.items,
+    };
+  }
+
+  broadcast(msg) {
+    const data = JSON.stringify(msg);
+    for (const ws of this.clients) if (ws.readyState === 1) ws.send(data);
+  }
+
+  status() {
+    this.broadcast({ t: 'status', busy: this.busy, ready: Boolean(this.ready), settings: this.acp?.settings ?? [] });
+  }
+
+  put(i, item) {
+    this.items[i] = item;
+    this.broadcast({ t: 'item', i, item });
+  }
+
+  add(item) {
+    this.put(this.items.length, item);
+  }
+
+  start() {
+    this.starting ??= this.#start().catch((err) => {
+      this.starting = null;
+      this.acp?.kill();
+      throw err;
+    });
+    return this.starting;
+  }
+
+  async #start() {
+    const spec = this.config.agents[this.agent];
+    const acp = (this.acp = new AcpAgent(spec, this.config.cwd));
+    acp.on('update', (u) => this.onUpdate(u));
+    acp.on('permission', (p) => this.onPermission(p));
+    acp.on('exit', () => {
+      if (this.acp !== acp) return;
+      this.acp = this.starting = null;
+      this.ready = false;
+      this.cancelPermissions();
+      this.status();
+    });
+    const had = this.sessionId;
+    const { sessionId, resumed } = await acp.open(had);
+    if (had && !resumed && this.items.length) {
+      this.add({ type: 'notice', text: 'The earlier session could not be resumed, so the agent does not remember the messages above.' });
+    }
+    this.fresh = !resumed;
+    this.sessionId = sessionId;
+    // Model first: other settings can depend on it. The project-wide model only fits the default agent.
+    const isDefault = this.agent === this.config.agent;
+    const wanted = {
+      model: spec.model ?? (isDefault ? this.config.model : null),
+      mode: spec.mode ?? (isDefault ? this.config.mode : null),
+      ...this.chosen,
+    };
+    for (const [id, value] of Object.entries(wanted)) {
+      if (value == null) continue;
+      try {
+        await acp.set(id, value);
+      } catch (err) {
+        this.add({ type: 'error', text: `Could not set ${id}: ${err.message}` });
+      }
+    }
+    this.ready = true;
+    this.status();
+  }
+
+  async set(id, value) {
+    await this.start();
+    await this.acp.set(id, value);
+    this.chosen[id] = value;
+    this.status();
+  }
+
+  onUpdate(u) {
+    const last = this.items.at(-1);
+    switch (u.sessionUpdate) {
+      case 'agent_message_chunk':
+      case 'agent_thought_chunk': {
+        const type = u.sessionUpdate === 'agent_message_chunk' ? 'agent' : 'thought';
+        const text = u.content?.text ?? '';
+        if (!text) return;
+        if (last?.type === type) {
+          last.text += text;
+          this.broadcast({ t: 'append', i: this.items.length - 1, text });
+        } else this.add({ type, text });
+        break;
+      }
+      case 'tool_call':
+      case 'tool_call_update': {
+        const i = this.items.findIndex((x) => x.type === 'tool' && x.id === u.toolCallId);
+        const old = i < 0 ? { type: 'tool', id: u.toolCallId, title: 'Tool' } : this.items[i];
+        const item = { ...old, title: u.title ?? old.title, status: u.status ?? old.status ?? 'pending' };
+        const files = u.locations?.map((l) => path.relative(this.config.cwd, l.path) || l.path);
+        if (files?.length) item.files = files;
+        this.put(i < 0 ? this.items.length : i, item);
+        break;
+      }
+      case 'plan':
+        this.add({ type: 'plan', entries: u.entries.map((e) => ({ text: e.content, status: e.status })) });
+        break;
+      case 'current_mode_update': {
+        const mode = this.acp?.settings?.find((s) => s.id === 'mode');
+        if (mode) mode.value = u.currentModeId;
+        this.status();
+        break;
+      }
+      case 'config_option_update':
+        if (this.acp?.settings) this.acp.applyConfig(u.configOptions);
+        this.status();
+        break;
+    }
+  }
+
+  onPermission({ params, respond }) {
+    const id = randomUUID();
+    const call = params.toolCall ?? {};
+    const input = call.rawInput;
+    const detail = input?.command ?? (input ? JSON.stringify(input, null, 1) : '');
+    const i = this.items.length;
+    this.permissions.set(id, { i, respond });
+    this.add({
+      type: 'permission',
+      id,
+      title: input?.command ? 'Run this command?' : (call.title ?? 'Permission needed'),
+      detail: String(detail).slice(0, 3000),
+      options: params.options.map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })),
+    });
+  }
+
+  answer(id, optionId) {
+    const p = this.permissions.get(id);
+    if (!p) return;
+    const item = this.items[p.i];
+    if (!item.options.some((o) => o.id === optionId)) return;
+    this.permissions.delete(id);
+    p.respond(optionId);
+    this.put(p.i, { ...item, answer: optionId });
+  }
+
+  cancelPermissions() {
+    for (const { i, respond } of this.permissions.values()) {
+      respond(null);
+      this.put(i, { ...this.items[i], answer: 'cancelled' });
+    }
+    this.permissions.clear();
+  }
+
+  async prompt(text, rawCaptures) {
+    if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
+    this.busy = true;
+    this.lastUsed = Date.now();
+    try {
+      const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, c));
+      this.add({ type: 'user', text, thumbs: rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? '')) });
+      this.status();
+      await this.start();
+      const images = this.acp.capabilities.promptCapabilities?.image === true;
+      const res = await this.acp.prompt(buildPrompt({ text, captures, first: this.fresh, images, notes: this.notes.splice(0) }));
+      this.fresh = false;
+      if (res?.stopReason && res.stopReason !== 'end_turn') this.add({ type: 'notice', text: `Stopped: ${res.stopReason.replaceAll('_', ' ')}` });
+    } catch (err) {
+      this.add({ type: 'error', text: err.message });
+    } finally {
+      this.busy = false;
+      this.cancelPermissions();
+      this.lastUsed = Date.now();
+      this.status();
+      this.save();
+    }
+  }
+
+  tell(text, note = text) {
+    this.add({ type: 'notice', text });
+    this.notes.push(note);
+    this.save();
+  }
+
+  cancel() {
+    if (!this.busy) return;
+    this.cancelPermissions();
+    if (this.ready) this.acp.cancel();
+    else this.acp?.kill();
+  }
+
+  // Frees the agent process; the next message resumes the session.
+  releaseIfIdle() {
+    if (this.acp && !this.busy && !this.clients.size && (!this.items.length || Date.now() - this.lastUsed > IDLE_MS)) this.stop();
+  }
+
+  stop() {
+    this.acp?.kill();
+  }
+}
