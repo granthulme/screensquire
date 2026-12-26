@@ -22,7 +22,7 @@
     "node": ">=22"
   },
   "bin": {
-    "screensquire": "./bin/cli.js"
+    "screensquire": "bin/cli.js"
   },
   "exports": {
     "./vite": {
