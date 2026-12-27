@@ -13,10 +13,10 @@
     "agent-client-protocol"
   ],
   "license": "MIT",
-  "author": "BrasidasVI",
+  "author": "Grant Hulme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/BrasidasVI/screensquire.git"
+    "url": "git+https://github.com/granthulme/screensquire.git"
   },
   "engines": {
     "node": ">=22"
