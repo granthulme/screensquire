@@ -1,6 +1,6 @@
 {
   "name": "screensquire",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "An AI agent that lives in your app while you build it. Send it screenshots, clips and app state from a button on the page.",
   "keywords": [
@@ -35,7 +35,8 @@
   "files": [
     "bin",
     "src",
-    "widget"
+    "widget",
+    "!widget/Gemini_Generated_Image_e95886b832d70a77.jpeg"
   ],
   "scripts": {
     "start": "node bin/cli.js",
