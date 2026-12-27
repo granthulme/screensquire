@@ -82,6 +82,21 @@ Register app state from a web app, for example a store:
 if (import.meta.env.DEV) (window.__SCREENSQUIRE_STATE__ ??= {}).cart = () => useCart.getState();
 ```
 
+## Picking an element
+
+Press **Pick** (or Alt+Shift+E), point at something on the page and click it. The app does not notice the click. ScreenSquire attaches a tight screenshot of that element with its selector, React or Vue components, props, main attributes and styles.
+
+- **↑** goes to the parent and **↓** back to the child, also in and out of open shadow roots. **Enter** picks the highlighted element, **Esc** cancels.
+- Elements with `pointer-events: none` are skipped, so what lies under them is highlighted instead. Closed shadow roots cannot be entered.
+- The picker cannot reach above an open native modal `<dialog>`: close it first, or use **Region**.
+- It works in the page only, not in the floating window or the chat for games and desktop apps.
+
+If your preferences already use Alt+Shift+E for something else, the picker's shortcut starts out off.
+
+## Drawing on a screenshot
+
+Press the pencil on an attachment, or in its preview, to draw boxes, arrows and freehand lines in three colors. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.
+
 ## Choosing the agent
 
 `screensquire.config.json` in the project (`screensquire init` writes one). The Vite plugin takes the same options.
@@ -110,6 +125,7 @@ You can also switch agent, model and permission mode in the chat box. The agent 
 |---|---|
 | Alt+Shift+S | Screenshot |
 | Alt+Shift+R | Region screenshot |
+| Alt+Shift+E | Pick an element of the page |
 | Alt+Shift+C | Start or stop a clip |
 | Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
@@ -210,4 +226,13 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 
 The button's picture is `widget/mark.jpeg` (a 256×256 circular-cropped emblem for the 56×56 floating button).
 
-`pnpm test`
+`pnpm test` runs the unit and hub tests and needs no browser.
+
+The browser tests drive the widget in Chromium:
+
+```sh
+pnpm exec playwright install chromium   # once
+pnpm test:e2e
+```
+
+They fail if Chromium is missing. Set `SCREENSQUIRE_E2E_SKIP=1` to skip them.

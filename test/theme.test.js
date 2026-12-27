@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-const widgetSrc = readFileSync(path.join(import.meta.dirname, '../widget/widget.js'), 'utf8');
+const widgetDir = path.join(import.meta.dirname, '../widget');
+const source = (name) => readFileSync(path.join(widgetDir, name), 'utf8');
+const widgetSrc = source('widget.js');
 
 function parseHex(hex) {
   let h = hex.replace('#', '');
@@ -57,4 +59,19 @@ test('widget.js has zero leftover legacy amber, old charcoal, or hardcoded diff 
   for (const hex of forbidden) {
     assert.equal(widgetSrc.toLowerCase().includes(hex), false, `Found leftover color ${hex} in widget/widget.js`);
   }
+});
+
+test('dom.js, picker.js and annotate.js take their colors from the theme, apart from the drawing inks', () => {
+  const inks = /export const INKS = \{[^}]*\};/;
+  assert.match(source('annotate.js'), inks);
+  for (const name of ['dom.js', 'picker.js', 'annotate.js']) {
+    const src = name === 'annotate.js' ? source(name).replace(inks, '') : source(name);
+    assert.deepEqual(src.match(/#[0-9a-fA-F]{3,8}/g) ?? [], [], `Hardcoded color in widget/${name}`);
+  }
+});
+
+test('no widget module writes markup', () => {
+  const modules = readdirSync(widgetDir).filter((name) => name.endsWith('.js'));
+  for (const name of ['widget.js', 'dom.js', 'picker.js', 'annotate.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js']) assert.ok(modules.includes(name), name);
+  for (const name of modules) assert.doesNotMatch(source(name), /\.innerHTML|insertAdjacentHTML/, `widget/${name}`);
 });

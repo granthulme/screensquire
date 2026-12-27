@@ -1,6 +1,9 @@
+import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, startRecording } from './context.js';
+import { collect, componentName, startRecording } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
+import { h, icon } from './dom.js';
+import { PICKER_CSS, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
@@ -25,43 +28,6 @@ const keep = (store, name, value) => {
     // private mode: lasts until reload
   }
 };
-
-function h(tag, props = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k in el && k !== 'list') el[k] = v;
-    else el.setAttribute(k, v);
-  }
-  el.append(...children.filter((c) => c != null));
-  return el;
-}
-
-const ICONS = {
-  screen: 'M3 5h18v12H3zM8 21h8M12 17v4',
-  region: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4',
-  clip: 'M3 6h12v12H3zM15 10l6-3v10l-6-3',
-  mic: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8',
-  send: 'M12 20V5M5 12l7-7 7 7',
-  stop: 'M7 7h10v10H7z',
-  plus: 'M12 5v14M5 12h14',
-  float: 'M4 5h16v14H4zM12 12h8v7h-8z',
-  commit: 'M12 3v5M12 16v5M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8',
-  settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
-  close: 'M6 6l12 12M18 6L6 18',
-  sidebar: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9.5 4v16',
-  trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
-  help: 'M12 22a10 10 0 1 0 0-20a10 10 0 1 0 0 20zM9.2 9.2a3 3 0 0 1 5.6 1.3c0 1.8-2.8 2.2-2.8 3.7M12 17.5h.01',
-};
-function icon(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  p.setAttribute('d', ICONS[name]);
-  svg.append(p);
-  return svg;
-}
 
 const CSS_TEXT = `
 :host{all:initial}
@@ -136,11 +102,13 @@ footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:
 .chip>button:first-child{display:block;border-radius:0}.chip img{height:52px;min-width:52px;max-width:130px;object-fit:cover;display:block}
 .chip span{display:block;font-size:11px;color:var(--dim);padding:2px 20px 2px 6px}
 .chip .x{position:absolute;right:0;bottom:0;width:20px;height:20px;display:grid;place-items:center}.chip .x svg{width:12px;height:12px}
+.chip .x.mark{right:20px}.chip.can-mark span{padding-right:42px}.chip.can-mark img{min-width:100%}
+.chip.can-mark .marked{position:absolute;left:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
 textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
 @media(min-width:481px){textarea{font-size:14px}}
 textarea::placeholder{color:var(--dim)}
-.bar{display:flex;gap:4px;align-items:center}
-.bar .tool-btn{display:flex;align-items:center;gap:5px;padding:5px 7px;font-size:13px}
+.bar{display:flex;flex-wrap:wrap;gap:2px;align-items:center}
+.bar .tool-btn{display:flex;align-items:center;gap:3px;padding:5px 3px;font-size:12.5px}.bar .tool-btn svg{width:16px;height:16px}
 .bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad)}
 @keyframes ss-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--bad) 50%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--bad) 0%,transparent)}}
 @media(prefers-reduced-motion:reduce){.bar .on{animation:none}}
@@ -236,7 +204,7 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: CSS_TEXT }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -265,6 +233,8 @@ const input = h('textarea', {
 const action = (name, label, title, run) => h('button', { type: 'button', className: 'tool-btn', title, onclick: run }, icon(name), label);
 const screenBtn = action('screen', 'Screen', 'Attach a screenshot', () => attempt(shoot));
 const regionBtn = action('region', 'Region', 'Drag over part of the screen', () => attempt(shootRegion));
+const pickBtn = action('pick', 'Pick', 'Pick a page element', () => attempt(shootElement));
+pickBtn.hidden = companion;
 const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => attempt(toggleClip));
 const micBtn = action('mic', 'Mic', 'Dictate with your voice', () => toggleDictation());
 const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
@@ -282,7 +252,7 @@ const chatBox = h(
   repoBar,
   log,
   h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, clipBtn, micBtn, button('settings', 'Settings', openSettings), sendBtn)),
+    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, button('settings', 'Settings', openSettings), sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -694,7 +664,7 @@ const showEmpty = (text, hints) => {
 };
 const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
 function shortcutHints() {
-  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ['clip', 'Clip'], ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
   return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
 }
@@ -1184,9 +1154,13 @@ function renderChips() {
       state.drafts = state.drafts.filter((x) => x !== d);
       renderChips();
     }, 'x');
-    return h('div', { className: 'chip' },
-      h('button', { type: 'button', title: 'See the data sent with this', onclick: () => preview(d) }, h('img', { src: d.thumb ?? '', alt: '' }), h('span', { textContent: d.name })),
-      remove);
+    const mark = canAnnotate(d) ? button('annotate', 'Annotate screenshot', () => attempt(() => annotate(d)), 'x mark') : null;
+    return h('div', { className: mark ? 'chip can-mark' : 'chip' },
+      h('button', { type: 'button', title: 'See the data sent with this', onclick: () => preview(d) },
+        h('img', { src: d.thumb ?? '', alt: '' }),
+        h('span', { textContent: d.name }),
+        d.annotations?.length ? h('span', { className: 'marked', textContent: 'Annotated' }) : null),
+      mark, remove);
   }));
 }
 function addDraft(d) {
@@ -1196,9 +1170,32 @@ function addDraft(d) {
   renderChips();
   if (!main.hidden) input.focus();
 }
+const canAnnotate = (d) => d.images?.length === 1; // a clip has several frames
+async function annotate(d) {
+  // Kept on the draft only; send() picks the fields that leave the page.
+  if (!d.baseImage) Object.assign(d, { baseImage: d.images[0], baseThumb: d.thumb, annotations: [] });
+  const res = await inOverlay(() => annotateImage({ root, baseImage: d.baseImage, baseThumb: d.baseThumb, initialAnnotations: d.annotations }));
+  if (res) {
+    const { annotations } = res;
+    Object.assign(d, { images: [res.image], thumb: res.thumb, annotations });
+    if (annotations.length) {
+      const tools = {};
+      for (const { tool } of annotations) tools[tool] = (tools[tool] ?? 0) + 1;
+      d.context = { ...d.context, annotations: { count: annotations.length, tools } };
+    } else delete d.context?.annotations;
+    renderChips();
+  }
+  if (!main.hidden) input.focus();
+}
 function preview(d) {
+  const mark = canAnnotate(d) ? button('annotate', 'Annotate screenshot', async () => {
+    await attempt(() => annotate(d));
+    if (!sheet.isConnected) return;
+    sheet.remove();
+    preview(d); // with the new annotation data
+  }) : null;
   const sheet = h('div', { className: 'sheet' },
-    h('header', {}, 'Data sent with this capture', button('close', 'Close', () => sheet.remove())),
+    h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, button('close', 'Close', () => sheet.remove()))),
     h('pre', { textContent: JSON.stringify(d.context, null, 2), tabIndex: 0 }));
   chatBox.append(sheet);
 }
@@ -1220,6 +1217,7 @@ function applyPrefs(next) {
   const targets = {
     screen: [screenBtn, 'Attach a screenshot'],
     region: [regionBtn, 'Drag over part of the screen'],
+    pick: [pickBtn, 'Pick a page element'],
     clip: [clipBtn, 'Record up to a minute'],
     dictate: [micBtn, 'Dictate with your voice'],
     chat: [fab, 'Open ScreenSquire'],
@@ -1240,10 +1238,20 @@ let listening = null; // the settings row waiting for a key press
 const RUN = {
   screen: () => attempt(shoot),
   region: () => attempt(shootRegion),
+  pick: () => !companion && attempt(shootElement),
   clip: () => attempt(toggleClip),
   dictate: () => toggleDictation({ fromShortcut: true }),
   chat: () => !companion && host.ownerDocument === document && !clip && setOpen(main.hidden),
 };
+let modalActive = false; // an overlay is open: shortcuts are swallowed, not run
+async function inOverlay(run) {
+  modalActive = true;
+  try {
+    return await run();
+  } finally {
+    modalActive = false;
+  }
+}
 // On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
 function onShortcut(e) {
   const combo = comboOf(e);
@@ -1253,7 +1261,7 @@ function onShortcut(e) {
   e.stopImmediatePropagation();
   if (listening) {
     if (combo) listening(combo);
-  } else if (!e.repeat) RUN[id]();
+  } else if (!modalActive && !e.repeat) RUN[id]();
 }
 
 let settings = null;
@@ -1333,7 +1341,7 @@ function openSettings() {
         row('Cleanup model', cleanupSelect),
         ...(!modelSetting?.options?.length ? [h('p', { textContent: 'Cleanup model choices appear once the active agent reports its models.' })] : []),
         h('h3', { textContent: 'Shortcuts' }),
-        ...Object.keys(ACTIONS).filter((id) => id !== 'chat' || !companion).map(keyRow),
+        ...Object.keys(ACTIONS).filter((id) => !companion || (id !== 'chat' && id !== 'pick')).map(keyRow),
         h('p', { role: 'status', textContent: note || (listening ? 'Backspace turns it off. Esc cancels.' : 'Select a shortcut to change it.') }),
         h('div', { style: 'margin-top:8px' }, h('button', { type: 'button', className: 'btn', textContent: 'Reset to defaults', onclick: () => {
           listening = null;
@@ -1398,12 +1406,89 @@ async function shoot() {
 async function shootRegion() {
   await prepare();
   const { canvas, matchesPage } = await grab({ hide });
-  const area = await selectArea(canvas);
+  const area = await inOverlay(() => selectArea(canvas));
   if (!area) return;
   const part = crop(canvas, area);
   const k = innerWidth / canvas.width;
   const region = matchesPage ? Object.fromEntries(Object.entries(area).map(([n, v]) => [n, Math.round(v * k)])) : null;
   addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region }) });
+}
+
+const GONE = 'The selected element is no longer on the page.';
+const PICK_MARGIN = 16; // page shown around a picked element
+// Where an element is now, and the part of the viewport to capture for it. Null once it has left the page.
+function measureTarget(el) {
+  if (!el.isConnected) return null;
+  const r = el.getBoundingClientRect();
+  const [vw, vh] = [innerWidth, innerHeight];
+  const clamp = (v, max) => Math.min(Math.max(v, 0), max);
+  const [x, y] = [clamp(r.left - PICK_MARGIN, vw), clamp(r.top - PICK_MARGIN, vh)];
+  const rect = { x, y, width: clamp(r.right + PICK_MARGIN, vw) - x, height: clamp(r.bottom + PICK_MARGIN, vh) - y };
+  return { rawBox: [r.x, r.y, r.width, r.height].map(Math.round), rect, vw, vh };
+}
+const targetProblem = (m) =>
+  !m ? GONE : m.rect.width < 2 || m.rect.height < 2 ? 'The selected element is off-screen or too small to capture.' : null;
+
+// Captures the page and says where the element was in that very picture.
+async function captureTarget(el) {
+  let pageOnly = false; // once true it stays true: a shared monitor never lines up with the page
+  const tryGrab = async () => {
+    let before = measureTarget(el);
+    let error = targetProblem(before);
+    if (error) return { error };
+    let shot = await grab({ hide, pageOnly });
+    if (!shot.matchesPage) {
+      pageOnly = true;
+      before = measureTarget(el);
+      error = targetProblem(before);
+      if (error) return { error };
+      shot = await grab({ hide, pageOnly });
+    }
+    const final = measureTarget(el);
+    if (!final) return { error: GONE };
+    const stable = final.vw === before.vw && final.vh === before.vh && Object.keys(final.rect).every((k) => Math.abs(final.rect[k] - before.rect[k]) <= 2);
+    return { shot, final, stable };
+  };
+  let got = await tryGrab();
+  if (!got.error && !got.stable) got = await tryGrab();
+  if (!got.error && !got.stable && !pageOnly) {
+    pageOnly = true;
+    got = await tryGrab();
+  }
+  if (got.error || !got.stable) return { error: got.error ?? 'The page layout shifted while capturing that element. Try picking it again.' };
+  return got;
+}
+
+async function shootElement() {
+  if (companion) return;
+  if (host.ownerDocument !== document) return flash('Element picker requires the in-page widget. Close the floating window to pick an element.');
+  if (document.querySelector('dialog:modal')) return flash('A native modal dialog is open and sits above the element picker. Close the dialog to pick page elements, or use Region instead.');
+  await prepare(); // first, because the browser's sharing bar changes the size of the page
+  const wasOpen = !main.hidden;
+  main.hidden = fab.hidden = true;
+  let draft = null;
+  try {
+    const el = await inOverlay(() => pickElement({ root }));
+    if (!el) return;
+    if (!el.isConnected) return flash(GONE);
+    const { error, shot, final } = await captureTarget(el);
+    if (error) return flash(error);
+    const [kx, ky] = [shot.canvas.width / final.vw, shot.canvas.height / final.vh];
+    const { x, y, width, height } = final.rect;
+    const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
+    draft = {
+      kind: 'picked element',
+      name: (componentName(el) ?? el.tagName.toLowerCase()).slice(0, 18),
+      images: [toImage(part)],
+      thumb: toThumb(part),
+      context: await contextFor({ element: el, region: final.rect, box: final.rawBox }),
+    };
+  } finally {
+    main.hidden = !wasOpen;
+    fab.hidden = wasOpen;
+    if (wasOpen && !draft) input.focus();
+  }
+  addDraft(draft);
 }
 
 // Shows the frozen frame and resolves with a rectangle in its pixels, or null.

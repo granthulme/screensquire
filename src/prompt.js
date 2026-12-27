@@ -8,6 +8,26 @@ const line = (v, max = 300) => {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 
+const KEY_STYLES = ['display', 'position', 'width', 'height', 'margin', 'padding', 'color', 'backgroundColor', 'fontSize', 'fontWeight', 'borderRadius'];
+function pickedLines(p) {
+  const styles = KEY_STYLES.filter((k) => p.styles?.[k]).map((k) => `${k}: ${p.styles[k]}`);
+  return [
+    'Picked element:',
+    `- Selector: ${line(p.selector, 240)}`,
+    p.components?.length && `- Components: ${line(p.components.join(' < '), 200)}`,
+    p.text && `- Text: "${line(p.text, 120)}"`,
+    p.box && `- Box [x, y, width, height]: ${line(p.box, 80)}`,
+    styles.length && `- Styles: ${line(styles.join('; '), 400)}`,
+  ].filter(Boolean);
+}
+
+const MARKS = { box: ['box', 'boxes'], arrow: ['arrow', 'arrows'], pen: ['freehand stroke', 'freehand strokes'] };
+function annotationLine({ count, tools }) {
+  const parts = Object.entries(MARKS).filter(([id]) => tools?.[id] > 0).map(([id, [one, many]]) => `${Number(tools[id])} ${tools[id] === 1 ? one : many}`);
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0] ?? `${Number(count)} ${count === 1 ? 'mark' : 'marks'}`;
+  return `Annotations: The user drew ${list} on this image to point things out; ${count === 1 ? 'this mark is' : 'these marks are'} not part of the app.`;
+}
+
 export function summarise(c) {
   const out = [];
   if (c.app) out.push(`App: ${line(c.app)}`);
@@ -15,6 +35,8 @@ export function summarise(c) {
   if (c.title) out.push(`Title: ${line(c.title)}`);
   if (c.viewport) out.push(`Viewport: ${c.viewport.width}x${c.viewport.height} at ${c.viewport.scale}x`);
   if (c.region) out.push(`Selected region: ${line(c.region)}`);
+  if (c.annotations?.count > 0) out.push(annotationLine(c.annotations));
+  if (c.pickedElement) out.push(...pickedLines(c.pickedElement));
   if (Array.isArray(c.elements) && c.elements.length) {
     out.push(`Elements shown (${c.elements.length}, first ${Math.min(15, c.elements.length)}):`);
     for (const e of c.elements.slice(0, 15)) {
