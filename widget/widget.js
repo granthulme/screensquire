@@ -51,6 +51,7 @@ const ICONS = {
   close: 'M6 6l12 12M18 6L6 18',
   sidebar: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9.5 4v16',
   trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
+  help: 'M12 22a10 10 0 1 0 0-20a10 10 0 1 0 0 20zM9.2 9.2a3 3 0 0 1 5.6 1.3c0 1.8-2.8 2.2-2.8 3.7M12 17.5h.01',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -73,13 +74,14 @@ button{background:none;border:0;padding:0;cursor:pointer;border-radius:6px}
 button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cursor:default}
 :focus-visible{outline:2px solid var(--link);outline-offset:1px}
 svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
-.fab{position:fixed;width:44px;height:44px;border-radius:12px;
-  overflow:hidden;box-shadow:0 4px 18px #0009,0 0 0 1px color-mix(in srgb,var(--act) 35%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab}
-.fab.drag{cursor:grabbing}.fab.busy{outline:2px solid var(--link);outline-offset:2px}.fab img{width:100%;height:100%;display:block;pointer-events:none}
+.fab{position:fixed;width:56px;height:56px;border-radius:50%;border:2px solid var(--act);background:var(--deep);
+  overflow:hidden;box-shadow:0 0 0 2px var(--deep),0 6px 20px #000b,0 0 16px color-mix(in srgb,var(--act) 38%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab;transition:transform .15s ease,box-shadow .15s ease}
+.fab:hover:not(.drag){background:var(--deep);transform:scale(1.06);box-shadow:0 0 0 2px var(--deep),0 8px 24px #000c,0 0 20px color-mix(in srgb,var(--act) 58%,transparent)}
+.fab.drag{cursor:grabbing;transition:none}.fab.busy{outline:2px solid var(--glow);outline-offset:3px}.fab img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
 .root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
 .root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
 .root{--gap:16px;--w:min(390px,calc(100vw - 16px))}.panel{position:fixed;right:var(--gap);bottom:var(--gap);height:min(600px,calc(100dvh - 32px));background:var(--bg);
-  border:1px solid var(--line);border-radius:12px;display:flex;box-shadow:0 12px 40px #0009,0 0 0 1px color-mix(in srgb,var(--act) 18%,transparent);z-index:2147483646;overflow:hidden}
+  border:1px solid color-mix(in srgb,var(--act) 45%,var(--line));border-radius:12px;display:flex;box-shadow:0 16px 48px #000c,0 0 0 1px color-mix(in srgb,var(--act) 22%,transparent);z-index:2147483646;overflow:hidden}
 .chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - 2px);min-width:0}.full .chat{flex:1}
 .hist{position:absolute;inset:0;z-index:3;background:var(--bg);visibility:hidden;display:flex;justify-content:flex-end;overflow:hidden}.hist.open{visibility:visible}
 .hist>div{flex:none;width:100%;display:flex;flex-direction:column}
@@ -98,7 +100,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
   .root:not(.full) .hist>div{width:270px;border-right:1px solid var(--line)}.root:not(.full) .hist header .ic{display:none}
   .root:not(.full)[data-x=left] .panel{flex-direction:row-reverse}.root:not(.full)[data-x=left] .hist{justify-content:flex-start}
   .root:not(.full)[data-x=left] .hist>div{border-right:0;border-left:1px solid var(--line)}.root:not(.full)[data-x=left] .side svg{transform:scaleX(-1)}}
-@media(prefers-reduced-motion:reduce){.hist{transition:none!important}}
+@media(prefers-reduced-motion:reduce){.hist,.fab{transition:none!important}}
 .full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;border-radius:0;box-shadow:none}
 @media(max-width:480px){.root{--gap:8px}.panel{height:min(70dvh,600px)}}
 header{min-height:47px;display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
@@ -147,6 +149,15 @@ textarea::placeholder{color:var(--dim)}
 .dict-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:12.5px}
 .dict-bar span{flex:1;min-width:0;color:var(--text)}.dict-bar .btn{padding:3px 8px;font-size:12px;flex:none}
 .field{display:flex;flex-direction:column;gap:4px}.field label{font-size:12.5px;color:var(--dim)}.field small{font-size:11.5px;color:var(--dim)}
+.field-head{position:relative;display:flex;align-items:center;gap:5px}
+.help-wrap{display:inline-flex;align-items:center}
+.help-btn{width:18px;height:18px;display:grid;place-items:center;color:var(--dim);border-radius:50%;flex:none}
+.help-btn svg{width:15px;height:15px}.help-btn:hover,.help-btn:focus-visible,.help-wrap[data-open] .help-btn{color:var(--link);background:var(--soft)}
+.tooltip{display:none;position:absolute;left:0;right:0;top:100%;padding-top:6px;z-index:10;pointer-events:none}
+.help-wrap:hover .tooltip,.help-wrap:focus-within .tooltip,.help-wrap[data-open] .tooltip{display:block}
+.help-wrap[data-open] .tooltip{pointer-events:auto}
+.tooltip-box{background:var(--deep);color:var(--text);border:1px solid var(--link);border-radius:8px;padding:9px 10px;font-size:12px;line-height:1.45;box-shadow:0 8px 24px #000a;display:flex;flex-direction:column;gap:6px}
+.tooltip-box p{margin:0}.tooltip-box strong{font-weight:600;color:var(--text)}.tooltip-box code{font-size:11.5px;overflow-wrap:anywhere}
 .field-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.field-check input{accent-color:var(--act)}
 .rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
 .pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
@@ -360,7 +371,7 @@ function renderHistory() {
 
 // ---------- moving the button ----------
 // It rests against an edge: `side`, and how far along that edge from 0 to 1. The chat opens from the same corner.
-const SIZE = 44;
+const SIZE = 56;
 const MARGIN = 16;
 let spot = { side: 'right', at: 1 };
 let dragged = false; // the click that ends a drag must not open the chat
@@ -1523,10 +1534,62 @@ function openDictationSetup() {
   const errEl = h('p', { className: 'error', role: 'alert', hidden: true });
   const saveBtn = h('button', { type: 'submit', className: 'btn main', textContent: 'Save' });
 
-  const field = (label, el, lock, hint) => h('div', { className: 'field' },
-    h('label', { textContent: label }),
+  let tipSeq = 0;
+  const openTips = new Set();
+  const closeTips = (except = null) => {
+    for (const wrap of [...openTips]) {
+      if (wrap === except) continue;
+      delete wrap.dataset.open;
+      wrap.querySelector('.help-btn')?.setAttribute('aria-expanded', 'false');
+      openTips.delete(wrap);
+    }
+  };
+  const helpTip = (label, paragraphs) => {
+    const tipId = `ss-tip-${++tipSeq}`;
+    const btn = h('button', {
+      type: 'button',
+      className: 'help-btn',
+      'aria-label': `How to configure ${label}`,
+      'aria-describedby': tipId,
+      'aria-expanded': 'false',
+      onclick: (e) => {
+        e.stopPropagation();
+        const isOpen = 'open' in wrap.dataset;
+        closeTips(isOpen ? null : wrap);
+        if (isOpen) {
+          delete wrap.dataset.open;
+          btn.setAttribute('aria-expanded', 'false');
+          openTips.delete(wrap);
+        } else {
+          wrap.dataset.open = '';
+          btn.setAttribute('aria-expanded', 'true');
+          openTips.add(wrap);
+        }
+      },
+    }, icon('help'));
+    const tip = h('div', { id: tipId, role: 'tooltip', className: 'tooltip' },
+      h('div', { className: 'tooltip-box' }, ...paragraphs.map((parts) => h('p', {}, ...parts))));
+    const wrap = h('span', { className: 'help-wrap' }, btn, tip);
+    return wrap;
+  };
+
+  const field = (label, el, lock, hint, tip) => h('div', { className: 'field' },
+    h('div', { className: 'field-head' }, h('label', { textContent: label }), tip ?? null),
     el,
     lock ? h('small', { textContent: lockNote(lock) }) : hint ? h('small', { textContent: hint }) : null);
+
+  const urlHelp = helpTip('Speech server URL', [
+    [h('strong', { textContent: 'Local (free & private): ' }), 'Run an OpenAI-compatible Whisper server locally, then enter ', h('code', { textContent: 'http://127.0.0.1:8000/v1' }), '.'],
+    [h('strong', { textContent: 'Speaches (Docker): ' }), h('code', { textContent: 'docker run -p 8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu' }), ' (use ', h('code', { textContent: 'latest-cuda' }), ' + ', h('code', { textContent: '--gpus=all' }), ' for GPU; e.g. model ', h('code', { textContent: 'Systran/faster-whisper-small' }), ').'],
+    [h('strong', { textContent: 'whisper.cpp: ' }), h('code', { textContent: 'whisper-server -m model.bin --port 8000 --inference-path /v1/audio/transcriptions --convert' }), '.'],
+    [h('strong', { textContent: 'Hosted: ' }), 'e.g. ', h('code', { textContent: 'https://api.openai.com/v1' }), ' or ', h('code', { textContent: 'https://api.groq.com/openai/v1' }), '. Audio is posted to ', h('code', { textContent: '<url>/audio/transcriptions' }), '.'],
+  ]);
+
+  const keyHelp = helpTip('API key', [
+    [h('strong', { textContent: 'Local servers: ' }), 'Leave this blank — Speaches and ', h('code', { textContent: 'whisper.cpp' }), ' do not require an API key.'],
+    [h('strong', { textContent: 'Hosted providers: ' }), 'Paste your OpenAI or Groq key (sent as ', h('code', { textContent: 'Authorization: Bearer …' }), ').'],
+    [h('strong', { textContent: 'Storage: ' }), 'Saved per server origin in ', h('code', { textContent: '~/.config/screensquire/dictation.json' }), ' (mode ', h('code', { textContent: '0600' }), '), never returned to the browser, and stripped from spawned agents. Or set ', h('code', { textContent: 'SCREENSQUIRE_STT_API_KEY' }), ' in ', h('code', { textContent: '.env.local' }), '.'],
+  ]);
 
   urlIn.oninput = () => {
     let nextOrig = null;
@@ -1540,6 +1603,15 @@ function openDictationSetup() {
 
   const form = h('form', {
     className: 'sheet',
+    onclick: (e) => {
+      if (!e.composedPath().some((n) => n?.classList?.contains?.('help-wrap'))) closeTips();
+    },
+    onkeydown: (e) => {
+      if (e.key === 'Escape' && openTips.size) {
+        e.preventDefault();
+        closeTips();
+      }
+    },
     onsubmit: (e) => {
       e.preventDefault();
       errEl.hidden = true;
@@ -1568,9 +1640,9 @@ function openDictationSetup() {
     },
   },
   h('header', {}, 'Speech server setup', button('close', 'Close', () => me.close())),
-  field('Speech server URL (OpenAI-compatible /v1)', urlIn, locked.url, 'Example: http://127.0.0.1:8000/v1 or https://api.openai.com/v1'),
+  field('Speech server URL (OpenAI-compatible /v1)', urlIn, locked.url, 'Example: http://127.0.0.1:8000/v1 or https://api.openai.com/v1', urlHelp),
   field('STT model', modelIn, locked.model),
-  field('API key (optional)', keyIn, locked.apiKey, 'Stored per server origin in ~/.config/screensquire/dictation.json'),
+  field('API key (optional)', keyIn, locked.apiKey, 'Stored per server origin in ~/.config/screensquire/dictation.json', keyHelp),
   d.hasKey && !locked.apiKey ? h('label', { className: 'field-check' }, clearKey, 'Clear saved key for this server') : null,
   field('Language', langIn, locked.language, 'Leave blank to auto-detect'),
   h('label', { className: 'field-check' }, cleanIn, 'Clean up transcripts with active agent'),

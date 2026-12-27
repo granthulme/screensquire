@@ -123,12 +123,53 @@ These shortcuts work while the page or the chat window has focus. For a game or 
 
 Click **Mic** (or press `Alt+Shift+D`) to record audio and insert text at the cursor in the message box. Nothing is sent automatically.
 
-- **First-run setup**: No speech server URL is set by default. Clicking **Mic** without a configured server opens a setup sheet (before requesting microphone permission) where you can enter any OpenAI-compatible `/audio/transcriptions` server URL, model (default `whisper-large-v3`), optional API key, and language.
+- **First-run setup**: No speech server URL is set by default. Clicking **Mic** without a configured server opens a setup sheet (before requesting microphone permission) where you can enter any OpenAI-compatible `/audio/transcriptions` server URL, model (default `whisper-large-v3`), optional API key, and language. Hover or click the `?` icons next to **Speech server URL** and **API key** in the setup sheet for quick setup tips.
 - **Per-user storage**: Browser-entered dictation settings are saved in `~/.config/screensquire/dictation.json` (mode `0600`), with API keys scoped per server origin and never returned to the browser.
 - **Config & environment**: You can also configure `dictation` in `screensquire.config.json` or via environment variables (`SCREENSQUIRE_STT_URL`, `SCREENSQUIRE_STT_API_KEY`, `SCREENSQUIRE_STT_MODEL`, `SCREENSQUIRE_STT_LANGUAGE`, `SCREENSQUIRE_STT_CLEANUP`, `SCREENSQUIRE_STT_VOCABULARY`, `SCREENSQUIRE_STT_TIMEOUT_MS`). Vite apps also read `SCREENSQUIRE_STT_*` from `.env.local`.
-  - Local server example: `SCREENSQUIRE_STT_URL=http://127.0.0.1:8000/v1` (for example a local `faster-whisper` server).
-  - Hosted server example: `SCREENSQUIRE_STT_URL=https://api.openai.com/v1` with `SCREENSQUIRE_STT_API_KEY=...` in `.env.local` or the setup sheet.
 - **Transcript cleanup**: When enabled (`cleanup: true`), ScreenSquire runs a short-lived, read-only, tool-less pass through the active agent to clean up punctuation, filler words, and technical identifiers using the surrounding composer text. Choose a dedicated fast/light **Cleanup model** per agent under **Settings → Dictation**, or turn cleanup off (`cleanup: false`). If cleanup fails or is skipped via **Use raw text**, the raw Whisper transcript is inserted.
+
+### Local dictation setup (free & private)
+
+ScreenSquire works with any local speech-to-text server that exposes an OpenAI-compatible `POST /v1/audio/transcriptions` endpoint. No API key is needed for local servers.
+
+#### Option 1: Speaches (`faster-whisper` via Docker)
+
+```sh
+# CPU:
+docker run --rm -d -p 8000:8000 --name speaches \
+  -v hf-hub-cache:/home/ubuntu/.cache/huggingface/hub \
+  ghcr.io/speaches-ai/speaches:latest-cpu
+
+# Or NVIDIA GPU:
+docker run --rm -d -p 8000:8000 --name speaches --gpus=all \
+  -v hf-hub-cache:/home/ubuntu/.cache/huggingface/hub \
+  ghcr.io/speaches-ai/speaches:latest-cuda
+```
+
+Then in the **Speech server setup** sheet (or `.env.local`):
+- **Speech server URL**: `http://127.0.0.1:8000/v1`
+- **STT model**: `Systran/faster-whisper-small` (fast on CPU) or `Systran/faster-whisper-large-v3` (downloads automatically on first use)
+- **API key**: leave blank
+
+#### Option 2: `whisper.cpp` (`whisper-server`)
+
+Build `whisper-server` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (with `ffmpeg` installed so `--convert` can decode browser WebM/MP4 audio):
+
+```sh
+whisper-server \
+  --model models/ggml-large-v3-turbo.bin \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --inference-path "/v1/audio/transcriptions" \
+  --convert
+```
+
+Then set **Speech server URL** to `http://127.0.0.1:8000/v1` and leave **API key** blank.
+
+#### Hosted providers (optional)
+
+- **OpenAI**: URL `https://api.openai.com/v1`, model `whisper-1` or `gpt-4o-mini-transcribe`, with your OpenAI API key in the setup sheet or `SCREENSQUIRE_STT_API_KEY` in `.env.local`.
+- **Groq**: URL `https://api.groq.com/openai/v1`, model `whisper-large-v3` or `whisper-large-v3-turbo`, with your Groq API key.
 
 ## Chat history
 
@@ -167,6 +208,6 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 
 ## Development
 
-The button's picture is `widget/mark.jpeg` (a compressed 192×192 copy of `widget/Gemini_Generated_Image_e95886b832d70a77.jpeg`).
+The button's picture is `widget/mark.jpeg` (a 256×256 circular-cropped emblem for the 56×56 floating button).
 
 `pnpm test`
