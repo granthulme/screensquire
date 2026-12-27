@@ -1,5 +1,7 @@
 # ScreenSquire
 
+<img src="widget/Gemini_Generated_Image_e95886b832d70a77.jpeg" alt="ScreenSquire" width="160">
+
 An AI agent that lives in your app while you build it. Send it a screenshot, a region or a short clip from a button on the page, say what should change, and it edits your project with the app's state in hand.
 
 It has two parts:
@@ -165,6 +167,6 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 
 ## Development
 
-The button's picture is `widget/mark.svg`.
+The button's picture is `widget/mark.jpeg` (a compressed 192×192 copy of `widget/Gemini_Generated_Image_e95886b832d70a77.jpeg`).
 
 `pnpm test`

@@ -40,6 +40,7 @@ const FILES = {
   '/capture.js': new URL('../widget/capture.js', import.meta.url),
   '/diff.js': new URL('../widget/diff.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
+  '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
   '/redact.js': new URL('../widget/redact.js', import.meta.url),
   '/modern-screenshot.js': require.resolve('modern-screenshot').replace(/index\.c?js$/, 'index.mjs'),
@@ -248,7 +249,8 @@ export function createHub(options = {}) {
       return res.end(COMPANION);
     }
     if (FILES[route]) {
-      res.writeHead(200, { 'content-type': route.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+      const contentType = route.endsWith('.svg') ? 'image/svg+xml' : /\.jpe?g$/.test(route) ? 'image/jpeg' : 'text/javascript; charset=utf-8';
+      res.writeHead(200, { 'content-type': contentType, 'cache-control': 'no-cache' });
       return res.end(readFileSync(FILES[route]));
     }
     if (route === '/prefs' && req.method === 'GET') {

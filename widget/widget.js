@@ -230,7 +230,7 @@ shadow.append(h('style', { textContent: CSS_TEXT }), root);
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
 const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
-const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.svg', BASE).href, alt: '' }));
+const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.jpeg', BASE).href, alt: '' }));
 const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => clip?.stop() });
 const picks = h('div', { className: 'picks' });
 const repoBar = h('div', { className: 'repo', hidden: true });
