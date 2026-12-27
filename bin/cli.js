@@ -32,7 +32,8 @@ async function main() {
   if (command === 'init') {
     const file = path.join(cwd, CONFIG_FILE);
     if (existsSync(file)) throw new Error(`${file} already exists`);
-    writeFileSync(file, JSON.stringify({ agent: values.agent ?? 'claude', model: values.model ?? null, port: Number(values.port ?? 4747) }, null, 2) + '\n');
+    const initCfg = { ...(values.agent ? { agent: values.agent } : {}), model: values.model ?? null, port: Number(values.port ?? 4747) };
+    writeFileSync(file, JSON.stringify(initCfg, null, 2) + '\n');
     return console.log(`Wrote ${file}`);
   }
   if (command === 'shot' || command === 'clip') {
@@ -46,8 +47,10 @@ async function main() {
   }
   if (command !== 'start') throw new Error(`Unknown command "${command}"\n\n${HELP}`);
   const hub = await startHub({ config: load() });
+  const agentLabel = hub.config.agents[hub.config.agent].label;
+  const autoNote = hub.config.autoAgent ? ` (auto-selected because "${hub.config.autoAgent.from}" is not installed)` : '';
   console.log(`ScreenSquire is running for ${cwd}
-Agent: ${hub.config.agents[hub.config.agent].label}
+Agent: ${agentLabel}${autoNote}
 
 Web app, add to your development page:
   <script type="module" src="${hub.url}/widget.js"></script>

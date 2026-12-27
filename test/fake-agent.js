@@ -7,6 +7,7 @@ const say = (text) => out({ method: 'session/update', params: { sessionId: 's1',
 const slowInitMs = Number(process.env.FAKE_AGENT_SLOW_INIT_MS || 0);
 let waiting = null;
 let model = 'small';
+let mode = 'ask';
 const applyEdits = (json) => {
   const spec = JSON.parse(json);
   const files = Array.isArray(spec) ? spec : [spec];
@@ -23,11 +24,22 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (slowInitMs > 0) await new Promise((r) => setTimeout(r, slowInitMs));
     ok({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {} } } });
   } else if (m.method === 'session/new' || m.method === 'session/resume') {
-    ok({ ...(m.method === 'session/new' && { sessionId: 's1' }), models: { currentModelId: model, availableModels: [{ modelId: 'small', name: 'Small' }, { modelId: 'big', name: 'Big' }] } });
+    ok({
+      ...(m.method === 'session/new' && { sessionId: 's1' }),
+      models: { currentModelId: model, availableModels: [{ modelId: 'small', name: 'Small' }, { modelId: 'big', name: 'Big' }] },
+      modes: { currentModeId: mode, availableModes: [{ id: 'ask', name: 'Ask' }, { id: 'plan', name: 'Plan' }] },
+    });
   } else if (m.method === 'session/set_model') {
     model = m.params.modelId;
     ok({});
+  } else if (m.method === 'session/set_mode') {
+    mode = m.params.modeId;
+    ok({});
   } else if (m.method === 'session/prompt') {
+    // Lets a test see which process ran, and where, after it has been killed.
+    if (process.env.FAKE_AGENT_INFO_FILE) {
+      writeFileSync(process.env.FAKE_AGENT_INFO_FILE, JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+    }
     const text = m.params.prompt.at(-1).text;
     if (text === 'die') process.exit(3);
     if (text === 'wait') waiting = m.id;
@@ -43,6 +55,53 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       waiting = m.id;
     } else if (/^Write the git commit message/.test(text)) {
       say('```\nAdd the thing\n```');
+      ok({ stopReason: 'end_turn' });
+    } else if (/^The tagged transcript below is raw speech-to-text data/.test(text)) {
+      const mTag = /<transcript-[0-9a-f]+>\n([\s\S]*?)\n<\/transcript-[0-9a-f]+>/.exec(text);
+      const raw = mTag ? mTag[1] : '';
+      if (raw.includes('TRIGGER_TOOL')) {
+        out({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 't-clean', title: 'Read file' } } });
+        waiting = m.id;
+      } else if (raw.includes('TRIGGER_PERM')) {
+        waiting = m.id;
+        out({ id: 901, method: 'session/request_permission', params: { sessionId: 's1', toolCall: { toolCallId: 't-perm', title: 'Run cmd' }, options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }] } });
+      } else if (raw.includes('TRIGGER_HANG')) {
+        waiting = m.id; // never replies
+      } else if (raw.includes('TRIGGER_SLOW')) {
+        setTimeout(() => {
+          say('Slow cleaned transcript.');
+          ok({ stopReason: 'end_turn' });
+        }, 400);
+      } else if (raw.includes('TRIGGER_ANSWER')) {
+        say("I've made the header blue.");
+        ok({ stopReason: 'end_turn' });
+      } else if (raw.includes('TRIGGER_LONG')) {
+        say('Certainly! I have reviewed your entire repository and updated the header component, styles, tests, and documentation to make the header blue across every breakpoint and theme.');
+        ok({ stopReason: 'end_turn' });
+      } else if (raw.startsWith('REPLY:')) {
+        say(raw.slice(6));
+        ok({ stopReason: 'end_turn' });
+      } else if (raw === 'um can you like make the header blue uh please') {
+        say('Can you make the header blue, please?');
+        ok({ stopReason: 'end_turn' });
+      } else if (raw === 'um I have a bug here') {
+        say('I have a bug here.');
+        ok({ stopReason: 'end_turn' });
+      } else if (raw === 'so let me see the header') {
+        say('Let me see the header.');
+        ok({ stopReason: 'end_turn' });
+      } else if (raw === 'euh créez une icône café') {
+        say('Créez une icône café.');
+        ok({ stopReason: 'end_turn' });
+      } else if (raw === 'use state hook in header') {
+        say('useState hook in header');
+        ok({ stopReason: 'end_turn' });
+      } else {
+        say(`${raw.charAt(0).toUpperCase()}${raw.slice(1)}.`);
+        ok({ stopReason: 'end_turn' });
+      }
+    } else if (text === 'env-stt-key') {
+      say(`STT_KEY=${process.env.SCREENSQUIRE_STT_API_KEY ?? 'NONE'}`);
       ok({ stopReason: 'end_turn' });
     } else if (text === 'ask') {
       waiting = m.id;

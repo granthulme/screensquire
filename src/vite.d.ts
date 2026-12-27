@@ -7,12 +7,31 @@ export interface AgentOptions {
   env?: Record<string, string>;
   model?: string;
   mode?: string;
+  /** Optional binary name or path checked on PATH when `command` is a wrapper such as `npx`. */
+  detect?: string;
+}
+
+export interface DictationOptions {
+  /** Base URL of an OpenAI-compatible speech server (up to `/v1`). Default: null (prompted on first Mic click). */
+  url?: string | null;
+  /** Speech-to-text model name. Default: `whisper-large-v3`. */
+  model?: string;
+  /** Optional Bearer API key. Prefer `~/.config/screensquire/dictation.json` or `SCREENSQUIRE_STT_API_KEY` in `.env.local`. */
+  apiKey?: string | null;
+  /** ISO language code (e.g. `en`) or empty string to auto-detect. Default: `en`. */
+  language?: string;
+  /** Comma-separated glossary terms to bias Whisper recognition. */
+  vocabulary?: string;
+  /** Speech server request timeout in milliseconds (1000..300000). Default: 100000. */
+  timeoutMs?: number;
+  /** Whether to run a read-only headless agent cleanup pass before inserting text. Default: true. */
+  cleanup?: boolean;
 }
 
 export interface ScreenSquireOptions {
   /** For shared projects: stay off until a developer sets SCREENSQUIRE=1 in `.env.local`. */
   optIn?: boolean;
-  /** claude, antigravity, codex, opencode, or a name from `agents`. Default: claude. */
+  /** claude, antigravity, codex, opencode, or a name from `agents`. Default: claude (or first installed harness). */
   agent?: 'claude' | 'antigravity' | 'codex' | 'opencode' | (string & {});
   /** Model ID for that agent. Default: the agent's own. */
   model?: string | null;
@@ -24,6 +43,8 @@ export interface ScreenSquireOptions {
   allowedHosts?: string[];
   /** Agents to add or change. */
   agents?: Record<string, Partial<AgentOptions>>;
+  /** Voice dictation speech server and cleanup options. */
+  dictation?: DictationOptions;
 }
 
 export default function screensquire(options?: ScreenSquireOptions): Plugin;

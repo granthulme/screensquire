@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+
+const widgetSrc = readFileSync(path.join(import.meta.dirname, '../widget/widget.js'), 'utf8');
+
+function parseHex(hex) {
+  let h = hex.replace('#', '');
+  if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+  return [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+}
+
+function luminance(hex) {
+  const [r, g, b] = parseHex(hex).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(fg, bg) {
+  const l1 = luminance(fg);
+  const l2 = luminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function extractTokens(selectorRegex) {
+  const m = selectorRegex.exec(widgetSrc);
+  assert.ok(m, `Could not find token block for ${selectorRegex}`);
+  const tokens = {};
+  for (const [, name, val] of m[1].matchAll(/(--[a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})/g)) {
+    tokens[name] = val;
+  }
+  return tokens;
+}
+
+test('Tron/Cyberpunk dark and light themes meet WCAG AA (>= 4.5:1) across --bg, --soft, and --deep', () => {
+  const dark = extractTokens(/\.root\{([^}]+)\}/);
+  const light = extractTokens(/\.root\[data-theme=light\]\{([^}]+)\}/);
+
+  for (const [label, t] of [['dark', dark], ['light', light]]) {
+    for (const fg of ['--text', '--dim', '--link', '--bad', '--add', '--del']) {
+      for (const bg of ['--bg', '--soft', '--deep']) {
+        const ratio = contrast(t[fg], t[bg]);
+        assert.ok(ratio >= 4.5, `${label}: ${fg} (${t[fg]}) on ${bg} (${t[bg]}) contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+    }
+    for (const bg of ['--act', '--act2']) {
+      const ratio = contrast(t['--onact'], t[bg]);
+      assert.ok(ratio >= 4.5, `${label}: --onact (${t['--onact']}) on ${bg} (${t[bg]}) contrast ${ratio.toFixed(2)} < 4.5`);
+    }
+    const badRatio = contrast(t['--onbad'], t['--bad']);
+    assert.ok(badRatio >= 4.5, `${label}: --onbad (${t['--onbad']}) on --bad (${t['--bad']}) contrast ${badRatio.toFixed(2)} < 4.5`);
+  }
+});
+
+test('widget.js has zero leftover legacy amber, old charcoal, or hardcoded diff hex colors', () => {
+  const forbidden = ['#f2b84b', '#ffcc6b', '#e5a732', '#855600', '#1b1505', '#111315', '#e9ecef', '#17191c', '#4ade80', '#f87171', '#15803d', '#b91c1c'];
+  for (const hex of forbidden) {
+    assert.equal(widgetSrc.toLowerCase().includes(hex), false, `Found leftover color ${hex} in widget/widget.js`);
+  }
+});

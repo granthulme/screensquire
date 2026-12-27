@@ -41,6 +41,7 @@ const ICONS = {
   screen: 'M3 5h18v12H3zM8 21h8M12 17v4',
   region: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4',
   clip: 'M3 6h12v12H3zM15 10l6-3v10l-6-3',
+  mic: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8',
   send: 'M12 20V5M5 12l7-7 7 7',
   stop: 'M7 7h10v10H7z',
   plus: 'M12 5v14M5 12h14',
@@ -65,20 +66,20 @@ const CSS_TEXT = `
 :host{all:initial}
 *{box-sizing:border-box;font:inherit;color:inherit;letter-spacing:normal}
 [hidden]{display:none!important}
-.root{--bg:#17191c;--line:#2e3238;--soft:#22252a;--deep:#0e1012;--text:#e8eaed;--dim:#9aa1ab;--act:#f2b84b;--act2:#ffcc6b;--link:#f2b84b;--bad:#ff8f85;--onbad:#210503;
+.root{--bg:#0f141e;--line:#26354d;--soft:#172030;--deep:#090c13;--text:#e9f4ff;--dim:#8ba2be;--act:#22e5ff;--act2:#5cf0ff;--onact:#04151c;--link:#3ce8ff;--glow:#c061ff;--bad:#ff5c8a;--onbad:#1f040c;--add:#3ee8a5;--del:#ff6b93;
   font:14px/1.45 system-ui,sans-serif;color:var(--text);color-scheme:dark;text-align:left}
-.root[data-theme=light]{--bg:#fff;--line:#d5d9df;--soft:#f1f3f5;--deep:#f7f8f9;--text:#1c1f23;--dim:#5c6470;--act2:#e5a732;--link:#855600;--bad:#b3261e;--onbad:#fff;color-scheme:light}
+.root[data-theme=light]{--bg:#f8fbff;--line:#c5d6e8;--soft:#e7f0f9;--deep:#edf3fa;--text:#0f172a;--dim:#4b617a;--act:#007791;--act2:#005f75;--onact:#ffffff;--link:#006d85;--glow:#8b3dff;--bad:#c81e4b;--onbad:#ffffff;--add:#0f7443;--del:#be1b45;color-scheme:light}
 button{background:none;border:0;padding:0;cursor:pointer;border-radius:6px}
 button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cursor:default}
 :focus-visible{outline:2px solid var(--link);outline-offset:1px}
 svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
 .fab{position:fixed;width:44px;height:44px;border-radius:12px;
-  overflow:hidden;box-shadow:0 4px 16px #0006;z-index:2147483646;touch-action:none;user-select:none;cursor:grab}
+  overflow:hidden;box-shadow:0 4px 18px #0009,0 0 0 1px color-mix(in srgb,var(--act) 35%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab}
 .fab.drag{cursor:grabbing}.fab.busy{outline:2px solid var(--link);outline-offset:2px}.fab img{width:100%;height:100%;display:block;pointer-events:none}
 .root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
 .root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
 .root{--gap:16px;--w:min(390px,calc(100vw - 16px))}.panel{position:fixed;right:var(--gap);bottom:var(--gap);height:min(600px,calc(100dvh - 32px));background:var(--bg);
-  border:1px solid var(--line);border-radius:12px;display:flex;box-shadow:0 12px 40px #0008;z-index:2147483646;overflow:hidden}
+  border:1px solid var(--line);border-radius:12px;display:flex;box-shadow:0 12px 40px #0009,0 0 0 1px color-mix(in srgb,var(--act) 18%,transparent);z-index:2147483646;overflow:hidden}
 .chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - 2px);min-width:0}.full .chat{flex:1}
 .hist{position:absolute;inset:0;z-index:3;background:var(--bg);visibility:hidden;display:flex;justify-content:flex-end;overflow:hidden}.hist.open{visibility:visible}
 .hist>div{flex:none;width:100%;display:flex;flex-direction:column}
@@ -114,7 +115,7 @@ select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line
 .log{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;overscroll-behavior:contain}
 .log>*{overflow-wrap:anywhere;flex:none}
 .empty{color:var(--dim);margin:auto;text-align:center;max-width:270px}
-.user{align-self:flex-end;background:var(--soft);border-radius:10px;padding:8px 10px;max-width:88%;white-space:pre-wrap}
+.user{align-self:flex-end;background:var(--soft);border:1px solid color-mix(in srgb,var(--glow) 30%,var(--line));border-radius:10px;padding:8px 10px;max-width:88%;white-space:pre-wrap}
 .thumbs{display:flex;gap:6px;flex-wrap:wrap}.thumbs img{height:64px;max-width:140px;object-fit:cover;border-radius:4px;border:1px solid var(--line);display:block}
 .agent p{margin:0 0 8px}.agent p:last-child{margin:0}
 pre{background:var(--deep);border:1px solid var(--line);border-radius:6px;padding:8px;margin:0 0 8px;overflow:auto;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;max-height:260px}
@@ -126,7 +127,7 @@ a{color:var(--link)}
 .ask{border:1px solid var(--link);border-radius:8px;padding:10px}.ask.done{border-color:var(--line);color:var(--dim)}
 .ask strong{font-weight:600;display:block;margin-bottom:6px}
 .row{display:flex;gap:6px;flex-wrap:wrap}
-.btn{border:1px solid var(--line);padding:5px 10px;font-size:13px}.btn.main{background:var(--act);border-color:var(--act);color:#1b1505}.btn.main:hover:not(:disabled){background:var(--act2)}
+.btn{border:1px solid var(--line);padding:5px 10px;font-size:13px}.btn.main{background:var(--act);border-color:var(--act);color:var(--onact)}.btn.main:hover:not(:disabled){background:var(--act2)}
 footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:8px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}
 .chip{position:relative;border:1px solid var(--line);border-radius:6px;overflow:hidden}
@@ -138,9 +139,15 @@ textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--li
 textarea::placeholder{color:var(--dim)}
 .bar{display:flex;gap:4px;align-items:center}
 .bar .tool-btn{display:flex;align-items:center;gap:5px;padding:5px 7px;font-size:13px}
-.bar .on{background:var(--bad);color:var(--onbad)}.bar .on:hover{background:var(--bad)}
+.bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad)}
+@keyframes ss-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--bad) 50%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--bad) 0%,transparent)}}
+@media(prefers-reduced-motion:reduce){.bar .on{animation:none}}
 .bar .ic{margin-left:auto}
-.send{flex:none;width:34px;height:34px;display:grid;place-items:center;background:var(--act);color:#1b1505;border-radius:8px}.send:hover:not(:disabled){background:var(--act2)}
+.send{flex:none;width:34px;height:34px;display:grid;place-items:center;background:var(--act);color:var(--onact);border-radius:8px}.send:hover:not(:disabled){background:var(--act2)}
+.dict-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:12.5px}
+.dict-bar span{flex:1;min-width:0;color:var(--text)}.dict-bar .btn{padding:3px 8px;font-size:12px;flex:none}
+.field{display:flex;flex-direction:column;gap:4px}.field label{font-size:12.5px;color:var(--dim)}.field small{font-size:11.5px;color:var(--dim)}
+.field-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.field-check input{accent-color:var(--act)}
 .rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
 .pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
 .pick canvas{position:absolute}.pick .box{position:absolute;border:2px solid var(--act);box-shadow:0 0 0 9999px #0008;pointer-events:none}
@@ -158,14 +165,13 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .settings .key{min-height:30px;min-width:70px;padding:3px 8px;border:1px solid var(--line);display:flex;justify-content:center;align-items:center;font-size:13px}
 .settings .key.listen{border-color:var(--link);color:var(--link)}
 .seg{display:flex;border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
-.seg button{padding:4px 10px;font-size:13px}.seg button[aria-pressed=true]{background:var(--act);color:#1b1505}
+.seg button{padding:4px 10px;font-size:13px}.seg button[aria-pressed=true]{background:var(--act);color:var(--onact)}
 .pair{padding:16px;display:flex;flex-direction:column;gap:10px}.pair input{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:16px;width:100%}
 .pair p{margin:0}
 .changes{border:1px solid var(--line);border-radius:8px;background:var(--deep);overflow:hidden;font-size:12.5px}
 .changes-head{display:flex;align-items:center;gap:6px;padding:7px 9px;background:var(--soft);border-bottom:1px solid var(--line)}
 .changes-head strong{font-weight:600;color:var(--text)}
-.changes-counts{display:inline-flex;gap:5px;font:12px ui-monospace,monospace}.c-add{color:#4ade80}.c-del{color:#f87171}
-.root[data-theme=light] .c-add{color:#15803d}.root[data-theme=light] .c-del{color:#b91c1c}
+.changes-counts{display:inline-flex;gap:5px;font:12px ui-monospace,monospace}.c-add{color:var(--add)}.c-del{color:var(--del)}
 .changes-head .btn{margin-left:auto;padding:3px 8px;font-size:12px}
 .changes-note{padding:6px 9px;color:var(--dim);border-bottom:1px solid var(--line);font-size:12px}
 .changes-err{padding:6px 9px;color:var(--bad);border-bottom:1px solid var(--line);font-size:12px}
@@ -175,7 +181,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .chg-file>summary:hover{background:var(--soft)}
 .chg-st{font:600 11px ui-monospace,monospace;width:14px;text-align:center;flex:none;color:var(--dim)}
 .chg-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px ui-monospace,monospace;color:var(--text)}
-.chg-tag{font-size:11px;color:var(--dim);flex:none}.chg-tag.ok{color:#4ade80}.root[data-theme=light] .chg-tag.ok{color:#15803d}
+.chg-tag{font-size:11px;color:var(--dim);flex:none}.chg-tag.ok{color:var(--add)}
 .chg-file>summary .btn{padding:2px 7px;font-size:11.5px;flex:none}
 .chg-body{border-top:1px solid var(--line);background:var(--bg)}
 .chg-msg{padding:7px 9px;color:var(--dim);font-size:12px}
@@ -185,15 +191,14 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .chg-hunk-head .btn{padding:2px 7px;font-size:11px;flex:none}
 .chg-lines{margin:0;padding:4px 0;border:0;border-radius:0;background:transparent;max-height:240px;font:11.5px/1.45 ui-monospace,monospace;white-space:pre;overflow:auto}
 .chg-lines div{padding:0 8px}
-.chg-lines .l-add{background:rgba(74,222,128,.12)}.chg-lines .l-del{background:rgba(248,113,113,.14)}
-.root[data-theme=light] .chg-lines .l-add{background:rgba(22,163,74,.12)}.root[data-theme=light] .chg-lines .l-del{background:rgba(220,38,38,.12)}
+.chg-lines .l-add{background:color-mix(in srgb,var(--add) 14%,transparent)}.chg-lines .l-del{background:color-mix(in srgb,var(--del) 14%,transparent)}
 .chg-edit{padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--bg)}
 .chg-edit textarea{font:12px/1.45 ui-monospace,monospace;min-height:72px;max-height:220px;white-space:pre;overflow:auto}
 .chg-edit .row{align-items:center}
 .chg-edit .error{font-size:12px;margin:0}
 `;
 
-const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null };
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null };
 const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
 const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
 const HUNK_GONE = 'This hunk no longer exists.';
@@ -231,9 +236,12 @@ const picks = h('div', { className: 'picks' });
 const repoBar = h('div', { className: 'repo', hidden: true });
 const log = h('div', { className: 'log', role: 'log' });
 const chips = h('div', { className: 'chips' });
+const dictBar = h('div', { className: 'dict-bar', hidden: true });
+const origBar = h('div', { className: 'dict-bar', hidden: true });
 const input = h('textarea', {
   placeholder: 'What should change?',
   'aria-label': 'Message',
+  oninput: () => checkLastInsertion(),
   onkeydown: (e) => {
     if (e.key !== 'Enter' || e.isComposing) return;
     e.preventDefault();
@@ -247,6 +255,7 @@ const action = (name, label, title, run) => h('button', { type: 'button', classN
 const screenBtn = action('screen', 'Screen', 'Attach a screenshot', () => attempt(shoot));
 const regionBtn = action('region', 'Region', 'Drag over part of the screen', () => attempt(shootRegion));
 const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => attempt(toggleClip));
+const micBtn = action('mic', 'Mic', 'Dictate with your voice', () => toggleDictation());
 const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
@@ -256,12 +265,13 @@ const chatBox = h(
   { className: 'chat', 'aria-label': 'ScreenSquire' },
   h('header', {}, sideBtn, picks, button('plus', 'New chat', () => {
     setHistory(false);
+    cancelDictation();
     post({ t: 'new' });
   }), floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
   repoBar,
   log,
-  h('footer', {}, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, clipBtn, button('settings', 'Settings', openSettings), sendBtn)),
+  h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
+    screenBtn, regionBtn, clipBtn, micBtn, button('settings', 'Settings', openSettings), sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -276,7 +286,10 @@ root.append(fab, main, rec);
 
 function setOpen(open) {
   keep(sessionStorage, 'open', open ? '1' : null);
-  if (!open) setHistory(false);
+  if (!open) {
+    setHistory(false);
+    cancelDictation();
+  }
   main.hidden = !open;
   fab.hidden = open || companion;
   if (open) {
@@ -491,11 +504,35 @@ const post = (msg) => {
 function receive(m) {
   retry = 0;
   if (m.t === 'chat') {
-    Object.assign(state, { chat: m.id, agent: m.agent, agents: m.agents, settings: m.settings, ready: m.ready, busy: m.busy, items: m.items });
+    const switched = state.chat && state.chat !== m.id;
+    Object.assign(state, {
+      chat: m.id,
+      agent: m.agent,
+      agents: m.agents,
+      settings: m.settings,
+      ready: m.ready,
+      busy: m.busy,
+      items: m.items,
+      ...(m.dictation !== undefined && { dictation: m.dictation }),
+    });
+    if (switched) {
+      cancelDictation();
+      clearLastInsertion();
+    }
     keep(sessionStorage, 'chat', m.id);
     renderLog();
     post({ t: 'git' });
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
+    settings?.draw();
+  } else if (m.t === 'dictation') {
+    state.dictation = m.dictation;
+    settings?.draw();
+  } else if (m.t === 'dictationConfigSaved') {
+    state.dictation = m.dictation;
+    dictationSheet?.saved();
+    settings?.draw();
+  } else if (m.t === 'dictationConfigError') {
+    dictationSheet?.fail(m.error);
   } else if (m.t === 'item') {
     const isNew = m.i >= state.items.length;
     state.items[m.i] = m.item;
@@ -601,6 +638,10 @@ function receive(m) {
   } else if (m.t === 'git') {
     state.repo = m.repo;
     renderRepo();
+    if (Array.isArray(m.agents) && JSON.stringify(m.agents) !== JSON.stringify(state.agents)) {
+      state.agents = m.agents;
+      renderBar();
+    }
   } else if (m.t === 'history') {
     if (!historyOpen || m.query !== search.value) return; // an answer to an older search
     chatList = m.chats;
@@ -608,7 +649,11 @@ function receive(m) {
   } else if (m.t === 'deleted' || m.t === 'undeleted') {
     if (m.t === 'deleted') removed.add(m.id);
     else removed.delete(m.id);
-    if (m.t === 'deleted' && m.id === state.chat) post({ t: 'new' });
+    if (m.t === 'deleted' && m.id === state.chat) {
+      cancelDictation();
+      clearLastInsertion();
+      post({ t: 'new' });
+    }
     if (historyOpen) renderHistory();
   } else if (m.t === 'prefs') applyPrefs(m.prefs);
   else if (m.t === 'gitStep') sheet?.step(m.text);
@@ -638,7 +683,7 @@ const showEmpty = (text, hints) => {
 };
 const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
 function shortcutHints() {
-  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ['clip', 'Clip']].map(([id, name]) => [name, prefs.keys[id]]);
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ['clip', 'Clip'], ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
   return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
 }
@@ -1153,7 +1198,7 @@ function applyTheme() {
   const theme = prefs.theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : prefs.theme;
   root.dataset.theme = theme;
   const page = host.ownerDocument;
-  if (companion || page !== document) page.documentElement.style.background = theme === 'dark' ? '#111315' : '#e9ecef';
+  if (companion || page !== document) page.documentElement.style.background = theme === 'dark' ? '#090c13' : '#edf3fa';
 }
 systemDark.addEventListener('change', applyTheme);
 
@@ -1161,7 +1206,13 @@ function applyPrefs(next) {
   prefs = cleanPrefs(next);
   keep(localStorage, 'prefs', JSON.stringify(prefs));
   applyTheme();
-  const targets = { screen: [screenBtn, 'Attach a screenshot'], region: [regionBtn, 'Drag over part of the screen'], clip: [clipBtn, 'Record up to a minute'], chat: [fab, 'Open ScreenSquire'] };
+  const targets = {
+    screen: [screenBtn, 'Attach a screenshot'],
+    region: [regionBtn, 'Drag over part of the screen'],
+    clip: [clipBtn, 'Record up to a minute'],
+    dictate: [micBtn, 'Dictate with your voice'],
+    chat: [fab, 'Open ScreenSquire'],
+  };
   for (const [id, [el, title]] of Object.entries(targets)) {
     const combo = prefs.keys[id];
     el.title = combo ? `${title} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : title;
@@ -1179,6 +1230,7 @@ const RUN = {
   screen: () => attempt(shoot),
   region: () => attempt(shootRegion),
   clip: () => attempt(toggleClip),
+  dictate: () => toggleDictation({ fromShortcut: true }),
   chat: () => !companion && host.ownerDocument === document && !clip && setOpen(main.hidden),
 };
 // On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
@@ -1243,6 +1295,18 @@ function openSettings() {
         }, on ? 'Press keys…' : combo ? kbd(combo) : 'Off'));
       };
       const active = shadow.activeElement?.dataset.id;
+      const modelSetting = state.settings.find((s) => s.id === 'model');
+      const modelOptions = [{ value: '', name: 'Agent default' }, ...(modelSetting?.options ?? [])];
+      const savedCleanup = state.agent ? (prefs.cleanupModels?.[state.agent] ?? '') : '';
+      const effectiveCleanup = modelOptions.some((o) => o.value === savedCleanup) ? savedCleanup : '';
+      const cleanupSelect = pick('Dictation cleanup model', modelOptions, effectiveCleanup, (v) => {
+        if (!state.agent) return;
+        const nextModels = { ...(prefs.cleanupModels ?? {}) };
+        if (v) nextModels[state.agent] = v;
+        else delete nextModels[state.agent];
+        savePrefs({ cleanupModels: nextModels });
+      }, !state.agent || !modelSetting?.options?.length);
+      const speechLabel = state.dictation?.url ? state.dictation.url : 'Not configured';
       body.replaceChildren(
         h('h3', { textContent: 'Appearance' }),
         row('Theme', h('div', { className: 'seg', role: 'group', 'aria-label': 'Theme' }, ...Object.entries(THEMES).map(([value, name]) =>
@@ -1250,6 +1314,13 @@ function openSettings() {
         h('h3', { textContent: 'Message box' }),
         enterPick('Send', 'send', 'newline'),
         enterPick('New line', 'newline', 'send'),
+        h('h3', { textContent: 'Dictation' }),
+        row('Speech server', h('button', { type: 'button', className: 'btn', title: speechLabel, textContent: state.dictation?.url ? 'Configure…' : 'Set up…', onclick: () => {
+          me.close();
+          openDictationSetup();
+        } })),
+        row('Cleanup model', cleanupSelect),
+        ...(!modelSetting?.options?.length ? [h('p', { textContent: 'Cleanup model choices appear once the active agent reports its models.' })] : []),
         h('h3', { textContent: 'Shortcuts' }),
         ...Object.keys(ACTIONS).filter((id) => id !== 'chat' || !companion).map(keyRow),
         h('p', { role: 'status', textContent: note || (listening ? 'Backspace turns it off. Esc cancels.' : 'Select a shortcut to change it.') }),
@@ -1419,12 +1490,473 @@ function send() {
   if (state.busy || (!text && !state.drafts.length)) return;
   const captures = state.drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
   if (!post({ t: 'prompt', text, captures })) return flash('Not connected to the hub.');
+  clearLastInsertion();
   input.value = '';
   state.drafts = [];
   state.busy = true;
   renderChips();
   renderBar();
   log.scrollTop = log.scrollHeight;
+}
+
+// ---------- dictation ----------
+let dictationSheet = null;
+function openDictationSetup() {
+  dictationSheet?.close();
+  const d = state.dictation ?? { url: null, model: 'whisper-large-v3', language: 'en', cleanup: true, hasKey: false, locked: {} };
+  const locked = d.locked ?? {};
+  const lockNote = (src) => (src === 'project' ? 'Managed by project config' : src === 'env' ? 'Managed by environment' : src === 'override' ? 'Managed by plugin' : null);
+  const currentOrigin = (() => {
+    try {
+      return d.url ? new URL(d.url).origin : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const urlIn = h('input', { type: 'url', value: d.url ?? '', placeholder: 'http://127.0.0.1:8000/v1', disabled: Boolean(locked.url) });
+  const modelIn = h('input', { type: 'text', value: d.model ?? 'whisper-large-v3', placeholder: 'whisper-large-v3', disabled: Boolean(locked.model) });
+  const keyIn = h('input', { type: 'password', value: '', autocomplete: 'off', placeholder: d.hasKey ? 'Saved for this server (leave blank to keep)' : 'Optional API key', disabled: Boolean(locked.apiKey) });
+  const clearKey = h('input', { type: 'checkbox', disabled: Boolean(locked.apiKey) });
+  const langIn = h('input', { type: 'text', value: d.language ?? 'en', placeholder: 'en (blank = auto-detect)', disabled: Boolean(locked.language) });
+  const cleanIn = h('input', { type: 'checkbox', checked: d.cleanup !== false, disabled: Boolean(locked.cleanup) });
+  const errEl = h('p', { className: 'error', role: 'alert', hidden: true });
+  const saveBtn = h('button', { type: 'submit', className: 'btn main', textContent: 'Save' });
+
+  const field = (label, el, lock, hint) => h('div', { className: 'field' },
+    h('label', { textContent: label }),
+    el,
+    lock ? h('small', { textContent: lockNote(lock) }) : hint ? h('small', { textContent: hint }) : null);
+
+  urlIn.oninput = () => {
+    let nextOrig = null;
+    try {
+      nextOrig = urlIn.value.trim() ? new URL(urlIn.value.trim()).origin : null;
+    } catch {
+      nextOrig = null;
+    }
+    keyIn.placeholder = d.hasKey && nextOrig === currentOrigin ? 'Saved for this server (leave blank to keep)' : 'Optional API key';
+  };
+
+  const form = h('form', {
+    className: 'sheet',
+    onsubmit: (e) => {
+      e.preventDefault();
+      errEl.hidden = true;
+      if (ws?.readyState !== 1) return me.fail('Not connected to the ScreenSquire hub.');
+      const cfg = {};
+      if (!locked.url) {
+        const rawUrl = urlIn.value.trim();
+        if (!rawUrl) return me.fail('Enter a speech server URL (http:// or https://).');
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error();
+        } catch {
+          return me.fail('Speech server URL must start with http:// or https://.');
+        }
+        cfg.url = rawUrl;
+      }
+      if (!locked.model) cfg.model = modelIn.value.trim() || 'whisper-large-v3';
+      if (!locked.language) cfg.language = langIn.value.trim();
+      if (!locked.cleanup) cfg.cleanup = cleanIn.checked;
+      if (!locked.apiKey) {
+        if (clearKey.checked) cfg.clearApiKey = true;
+        else if (keyIn.value.trim()) cfg.apiKey = keyIn.value.trim();
+      }
+      saveBtn.disabled = true;
+      post({ t: 'dictationConfig', config: cfg });
+    },
+  },
+  h('header', {}, 'Speech server setup', button('close', 'Close', () => me.close())),
+  field('Speech server URL (OpenAI-compatible /v1)', urlIn, locked.url, 'Example: http://127.0.0.1:8000/v1 or https://api.openai.com/v1'),
+  field('STT model', modelIn, locked.model),
+  field('API key (optional)', keyIn, locked.apiKey, 'Stored per server origin in ~/.config/screensquire/dictation.json'),
+  d.hasKey && !locked.apiKey ? h('label', { className: 'field-check' }, clearKey, 'Clear saved key for this server') : null,
+  field('Language', langIn, locked.language, 'Leave blank to auto-detect'),
+  h('label', { className: 'field-check' }, cleanIn, 'Clean up transcripts with active agent'),
+  locked.cleanup ? h('small', { textContent: lockNote(locked.cleanup), style: 'color:var(--dim);font-size:11.5px' }) : null,
+  errEl,
+  h('div', { className: 'row', style: 'margin-top:auto' }, saveBtn, h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: () => me.close() })));
+
+  const me = {
+    close: () => {
+      dictationSheet = null;
+      form.remove();
+    },
+    saved: () => {
+      me.close();
+      micBtn.focus();
+    },
+    fail: (msg) => {
+      saveBtn.disabled = false;
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    },
+  };
+  dictationSheet = me;
+  chatBox.append(form);
+  (locked.url ? modelIn : urlIn).focus();
+}
+
+let dictState = 'idle'; // 'idle' | 'requesting' | 'recording' | 'transcribing' | 'cleaning'
+let dictationSeq = 0;
+let dictStream = null;
+let dictRecorder = null;
+let dictChunks = [];
+let dictTimer = 0;
+let dictTick = 0;
+let dictStartAt = 0;
+let dictAbort = null;
+let dictRaw = '';
+let dictOriginChat = null;
+let lastInsertion = null;
+
+function clearLastInsertion() {
+  lastInsertion = null;
+  origBar.hidden = true;
+  origBar.replaceChildren();
+}
+
+function checkLastInsertion() {
+  if (!lastInsertion) return;
+  if (input.value.slice(lastInsertion.start, lastInsertion.end) !== lastInsertion.inserted) {
+    clearLastInsertion();
+  }
+}
+
+function insertTextAtRange(text, start, end) {
+  input.focus();
+  input.setSelectionRange(start, end);
+  if (!input.ownerDocument.execCommand('insertText', false, text)) {
+    input.setRangeText(text, start, end, 'end');
+  }
+}
+
+function showUseOriginalPill(info) {
+  lastInsertion = info;
+  origBar.hidden = false;
+  origBar.replaceChildren(
+    h('span', { textContent: 'Transcript cleaned up.' }),
+    h('button', {
+      type: 'button',
+      className: 'btn',
+      textContent: 'Use original',
+      onclick: () => {
+        if (!lastInsertion || state.chat !== lastInsertion.chatId) return clearLastInsertion();
+        if (input.value.slice(lastInsertion.start, lastInsertion.end) !== lastInsertion.inserted) return clearLastInsertion();
+        const { start, end, raw } = lastInsertion;
+        clearLastInsertion();
+        insertTextAtRange(raw, start, end);
+      },
+    }),
+    button('close', 'Dismiss', clearLastInsertion),
+  );
+}
+
+function renderDictBar() {
+  const recOn = dictState === 'recording';
+  micBtn.classList.toggle('on', recOn);
+  micBtn.lastChild.data = recOn ? 'Stop' : 'Mic';
+  if (dictState === 'idle') {
+    dictBar.hidden = true;
+    dictBar.replaceChildren();
+    return;
+  }
+  dictBar.hidden = false;
+  const elapsed = recOn ? ` (${Math.max(0, Math.floor((Date.now() - dictStartAt) / 1000))}s)` : '';
+  const label = dictState === 'requesting'
+    ? 'Waiting for microphone…'
+    : dictState === 'recording'
+      ? `Recording…${elapsed}`
+      : dictState === 'transcribing'
+        ? 'Transcribing…'
+        : 'Cleaning up…';
+  const rawBtn = dictState === 'cleaning'
+    ? h('button', {
+        type: 'button',
+        className: 'btn',
+        textContent: 'Use raw text',
+        onclick: () => {
+          const seq = dictationSeq;
+          const raw = dictRaw;
+          const originChatId = dictOriginChat;
+          const ac = dictAbort;
+          finishDictation(seq, raw, { raw, cleaned: false, originChatId });
+          ac?.abort();
+        },
+      })
+    : null;
+  dictBar.replaceChildren(
+    h('span', { textContent: label }),
+    ...(rawBtn ? [rawBtn] : []),
+    h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: cancelDictation }),
+  );
+}
+
+function stopDictMedia() {
+  clearTimeout(dictTimer);
+  clearInterval(dictTick);
+  dictTimer = dictTick = 0;
+  if (dictRecorder) {
+    dictRecorder.ondataavailable = null;
+    dictRecorder.onstop = null;
+    dictRecorder.onerror = null;
+    if (dictRecorder.state !== 'inactive') {
+      try {
+        dictRecorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    dictRecorder = null;
+  }
+  if (dictStream) {
+    dictStream.getTracks().forEach((t) => t.stop());
+    dictStream = null;
+  }
+}
+
+function cancelDictation() {
+  dictationSeq++;
+  const ac = dictAbort;
+  dictAbort = null;
+  dictRaw = '';
+  dictOriginChat = null;
+  dictChunks = [];
+  stopDictMedia();
+  ac?.abort();
+  dictState = 'idle';
+  renderDictBar();
+}
+
+function finishDictation(seq, text, { raw = text, cleaned = false, notice = null, originChatId = state.chat } = {}) {
+  if (seq !== dictationSeq) return;
+  dictationSeq++;
+  dictAbort = null;
+  dictRaw = '';
+  dictOriginChat = null;
+  dictChunks = [];
+  stopDictMedia();
+  dictState = 'idle';
+  renderDictBar();
+  if (state.chat !== originChatId) return;
+  const trimmed = String(text ?? '').trim();
+  const trimmedRaw = String(raw ?? '').trim();
+  if (!trimmed) {
+    if (notice) flash(notice);
+    return;
+  }
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const needBefore = start > 0 && !/\s/.test(input.value[start - 1]);
+  const needAfter = end < input.value.length && !/\s/.test(input.value[end]);
+  const toInsert = `${needBefore ? ' ' : ''}${trimmed}${needAfter ? ' ' : ''}`;
+  const rawToInsert = `${needBefore ? ' ' : ''}${trimmedRaw}${needAfter ? ' ' : ''}`;
+  clearLastInsertion();
+  insertTextAtRange(toInsert, start, end);
+  if (notice) flash(notice);
+  if (cleaned && trimmed !== trimmedRaw) {
+    showUseOriginalPill({ start, end: start + toInsert.length, inserted: toInsert, raw: rawToInsert, chatId: originChatId });
+  }
+}
+
+function pickAudioMime() {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+  for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']) {
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result ?? '');
+      const comma = str.indexOf(',');
+      resolve(comma >= 0 ? str.slice(comma + 1) : str);
+    };
+    reader.onerror = () => reject(new Error('Could not read recorded audio.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function toggleDictation({ fromShortcut = false } = {}) {
+  if (fromShortcut && main.hidden) setOpen(true);
+  if (dictState === 'recording') {
+    if (dictRecorder && dictRecorder.state !== 'inactive') dictRecorder.stop();
+    return;
+  }
+  if (dictState !== 'idle') return;
+  if (ws?.readyState !== 1) return flash('Not connected to the ScreenSquire hub.');
+  if (!state.dictation?.url) return openDictationSetup();
+
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    return flash('Microphone access requires HTTPS or localhost.');
+  }
+  if (typeof MediaRecorder === 'undefined') {
+    return flash('This browser does not support audio recording.');
+  }
+
+  const seq = ++dictationSeq;
+  dictOriginChat = state.chat;
+  dictState = 'requesting';
+  clearLastInsertion();
+  renderDictBar();
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    if (seq !== dictationSeq) return;
+    dictState = 'idle';
+    renderDictBar();
+    const name = err?.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      return flash('Microphone access was denied or blocked by browser or page Permissions-Policy.');
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return flash('No microphone was found on this device.');
+    }
+    if (name === 'NotReadableError' || name === 'AbortError') {
+      return flash('Could not start the microphone. Another app may be using it.');
+    }
+    return flash(err?.message || 'Could not access the microphone.');
+  }
+
+  if (seq !== dictationSeq) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+
+  dictStream = stream;
+  dictChunks = [];
+  const mime = pickAudioMime();
+  let recorder;
+  try {
+    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
+    dictStream = null;
+    dictState = 'idle';
+    renderDictBar();
+    return flash(err?.message || 'Could not start audio recording.');
+  }
+
+  dictRecorder = recorder;
+  dictStartAt = Date.now();
+  dictState = 'recording';
+  renderDictBar();
+  dictTick = setInterval(() => dictState === 'recording' && renderDictBar(), 1000);
+  dictTimer = setTimeout(() => {
+    if (seq === dictationSeq && dictRecorder && dictRecorder.state !== 'inactive') dictRecorder.stop();
+  }, 180_000);
+
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) dictChunks.push(e.data);
+  };
+  recorder.onerror = () => {
+    if (seq !== dictationSeq) return;
+    cancelDictation();
+    flash('Recording failed. Try again.');
+  };
+  recorder.onstop = async () => {
+    const chunks = dictChunks.slice();
+    const mimeType = recorder.mimeType || mime || 'audio/webm';
+    const originChatId = dictOriginChat;
+    stopDictMedia();
+    if (seq !== dictationSeq) return;
+
+    const blob = new Blob(chunks, { type: mimeType });
+    if (!blob.size) {
+      dictState = 'idle';
+      renderDictBar();
+      return flash('No audio was recorded. Try speaking again.');
+    }
+
+    const selStart = input.selectionStart ?? input.value.length;
+    const selEnd = input.selectionEnd ?? input.value.length;
+    const before = input.value.slice(Math.max(0, selStart - 1500), selStart);
+    const after = input.value.slice(selEnd, selEnd + 1500);
+
+    dictState = 'transcribing';
+    renderDictBar();
+
+    let audioBase64;
+    try {
+      audioBase64 = await blobToBase64(blob);
+    } catch (err) {
+      if (seq !== dictationSeq) return;
+      dictState = 'idle';
+      renderDictBar();
+      return flash(err.message);
+    }
+    if (seq !== dictationSeq) return;
+
+    const ac1 = new AbortController();
+    dictAbort = ac1;
+    let raw = '';
+    try {
+      const res = await fetch(new URL('api/dictate', BASE), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ audioBase64, mimeType }),
+        signal: ac1.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (seq !== dictationSeq) return;
+      if (!res.ok) {
+        dictAbort = null;
+        dictState = 'idle';
+        renderDictBar();
+        if (data.code === 'not_configured') return openDictationSetup();
+        return flash(data.error || `Transcription failed (${res.status}).`);
+      }
+      raw = String(data.raw ?? '').trim();
+    } catch (err) {
+      if (seq !== dictationSeq) return;
+      dictAbort = null;
+      dictState = 'idle';
+      renderDictBar();
+      return flash(err?.message || 'Transcription failed.');
+    }
+
+    if (!raw) {
+      return finishDictation(seq, '', { notice: 'No speech was detected in the recording.', originChatId });
+    }
+    if (state.dictation?.cleanup === false) {
+      return finishDictation(seq, raw, { raw, cleaned: false, originChatId });
+    }
+
+    dictRaw = raw;
+    dictState = 'cleaning';
+    renderDictBar();
+    const ac2 = new AbortController();
+    dictAbort = ac2;
+    try {
+      const res = await fetch(new URL('api/dictate/clean', BASE), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ raw, before, after, chatId: originChatId }),
+        signal: ac2.signal,
+      });
+      if (seq !== dictationSeq) return;
+      if (!res.ok) {
+        return finishDictation(seq, raw, { raw, cleaned: false, notice: 'Used raw transcript (cleanup unavailable).', originChatId });
+      }
+      const data = await res.json().catch(() => null);
+      if (seq !== dictationSeq) return;
+      if (!data || typeof data.text !== 'string') {
+        return finishDictation(seq, raw, { raw, cleaned: false, notice: 'Used raw transcript (cleanup unavailable).', originChatId });
+      }
+      const notice = !data.cleaned && data.cleanupError ? `Used raw transcript (${data.cleanupError})` : null;
+      return finishDictation(seq, data.text, { raw, cleaned: Boolean(data.cleaned), notice, originChatId });
+    } catch {
+      if (seq !== dictationSeq) return;
+      return finishDictation(seq, raw, { raw, cleaned: false, notice: 'Used raw transcript (cleanup unavailable).', originChatId });
+    }
+  };
+  recorder.start();
 }
 
 // An always-on-top window, so the chat stays above a game or another app.
@@ -1440,6 +1972,7 @@ async function float() {
   pip.addEventListener('keydown', onShortcut, true);
   pip.addEventListener('pagehide', () => {
     setHistory(false);
+    cancelDictation();
     document.body.append(host);
     root.classList.toggle('full', companion);
   });
@@ -1447,6 +1980,7 @@ async function float() {
 
 // ---------- start ----------
 addEventListener('keydown', onShortcut, true);
+addEventListener('pagehide', cancelDictation);
 applyPrefs(prefs);
 fetch(new URL('prefs', BASE)).then((r) => r.json()).then((p) => unsaved || applyPrefs(p), () => {});
 addEventListener('focus', () => !main.hidden && !sheet && post({ t: 'git' })); // branches can change outside the chat

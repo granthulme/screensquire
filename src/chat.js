@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { AcpAgent } from './acp.js';
+import { getInstalledAgents } from './agents.js';
 import { dataDir, saveCapture } from './captures.js';
 import { diffTrees, snapshotTree } from './git.js';
 import { buildPrompt } from './prompt.js';
@@ -11,8 +12,8 @@ const IDLE_MS = 5 * 60_000;
 const ID = /^[0-9a-f-]{36}$/;
 
 export class Chat {
-  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns }); // at: when the user last wrote
+  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {} } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache }); // at: when the user last wrote
     this.clients = new Set();
     this.permissions = new Map();
     this.notes = []; // what happened outside the chat, told to the agent with the next message
@@ -21,7 +22,7 @@ export class Chat {
     this.lastUsed = Date.now();
   }
 
-  static restore(config, id, turns = null) {
+  static restore(config, id, turns = null, installedCache = {}) {
     if (!ID.test(id ?? '')) return null;
     const file = path.join(config.cwd, '.screensquire', 'chats', `${id}.json`);
     if (!existsSync(file)) return null;
@@ -33,7 +34,7 @@ export class Chat {
         Object.assign(saved, { agent: config.agent, sessionId: null, chosen: {} });
       }
       for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
-      return new Chat(config, { ...saved, turns });
+      return new Chat(config, { ...saved, turns, installedCache });
     } catch {
       return null;
     }
@@ -60,12 +61,23 @@ export class Chat {
     this.save();
   }
 
+  agentOptions() {
+    const { ttlMs, now } = this.installedCache;
+    const installed = getInstalledAgents(this.config, { ttlMs, now: now?.() });
+    const names = installed.length ? installed : Object.keys(this.config.agents);
+    const list = names.map((value) => ({ value, name: this.config.agents[value].label }));
+    if (this.agent && this.config.agents[this.agent] && !names.includes(this.agent)) {
+      list.push({ value: this.agent, name: `${this.config.agents[this.agent].label} (not installed)` });
+    }
+    return list;
+  }
+
   snapshot() {
     return {
       t: 'chat',
       id: this.id,
       agent: this.agent,
-      agents: Object.entries(this.config.agents).map(([value, a]) => ({ value, name: a.label })),
+      agents: this.agentOptions(),
       settings: this.acp?.settings ?? [],
       ready: Boolean(this.ready),
       busy: this.busy,
@@ -119,8 +131,8 @@ export class Chat {
     }
     this.fresh = !resumed;
     this.sessionId = sessionId;
-    // Model first: other settings can depend on it. The project-wide model only fits the default agent.
-    const isDefault = this.agent === this.config.agent;
+    // Model first: other settings can depend on it. The project-wide model only fits the default agent (not an auto-substituted one).
+    const isDefault = this.agent === this.config.agent && !this.config.autoAgent;
     const wanted = {
       model: spec.model ?? (isDefault ? this.config.model : null),
       mode: spec.mode ?? (isDefault ? this.config.mode : null),

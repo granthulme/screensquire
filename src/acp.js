@@ -7,6 +7,15 @@ process.on('exit', () => live.forEach((a) => a.kill()));
 
 // Set by a surrounding Claude Code session; they make a child Claude refuse to start or misreport itself.
 const NESTED_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_SESSION_ID'];
+// Never expose STT secrets to child agent processes.
+const SECRET_VARS = ['SCREENSQUIRE_STT_API_KEY'];
+
+export class ToolUseBlockedError extends Error {
+  constructor(message = 'Agent attempted to use a tool during a read-only pass.') {
+    super(message);
+    this.code = 'tool_use_blocked';
+  }
+}
 
 // Events: 'update' (session update), 'permission' ({ params, respond }), 'exit' (message)
 export class AcpAgent extends EventEmitter {
@@ -19,6 +28,7 @@ export class AcpAgent extends EventEmitter {
     this.closed = false;
     const env = { ...process.env, ...spec.env };
     for (const k of NESTED_VARS) delete env[k];
+    for (const k of SECRET_VARS) delete env[k];
     const win = process.platform === 'win32';
     // Own process group, so that npx and the agent below it stop together.
     this.proc = spawn(spec.command, spec.args, { cwd, env, stdio: 'pipe', detached: !win, shell: win });
@@ -185,3 +195,58 @@ AcpAgent.prototype.kill = function () {
     // already gone
   }
 };
+
+export async function askOnce(
+  spec,
+  { cwd, model = null, ignoreUnknownModel = false, text, timeoutMs = 120_000, signal, onTool = 'reset' },
+) {
+  if (signal?.aborted) throw new Error('Aborted');
+  const acp = new AcpAgent(spec, cwd);
+  let reply = '';
+  let blockedErr = null;
+  let modelFallback = false;
+
+  const abortWith = (err) => {
+    if (!blockedErr) blockedErr = err;
+    acp.kill();
+  };
+  const onAbort = () => abortWith(new Error('Aborted'));
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  acp.on('update', (u) => {
+    if (u.sessionUpdate === 'agent_message_chunk') {
+      reply += u.content?.text ?? '';
+    } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+      if (onTool === 'abort') abortWith(new ToolUseBlockedError());
+      else if (u.sessionUpdate === 'tool_call') reply = '';
+    }
+  });
+  acp.on('permission', ({ respond }) => {
+    respond(null);
+    if (onTool === 'abort') abortWith(new ToolUseBlockedError('Agent requested permission during a read-only pass.'));
+  });
+
+  const timer = setTimeout(() => abortWith(new Error('Timed out')), timeoutMs);
+  try {
+    await acp.open();
+    if (blockedErr) throw blockedErr;
+    const mode = acp.settings.find((s) => s.id === 'mode')?.options.find((o) => /^(plan|read-?only)$/i.test(o.value));
+    if (model) {
+      const modelSetting = acp.settings.find((s) => s.id === 'model');
+      const offered = modelSetting?.options.some((o) => o.value === model);
+      if (offered) await acp.set('model', model);
+      else if (ignoreUnknownModel) modelFallback = true;
+      else await acp.set('model', model);
+    }
+    if (mode) await acp.set('mode', mode.value);
+    const res = await acp.prompt([{ type: 'text', text }]);
+    if (blockedErr) throw blockedErr;
+    return { text: reply, stopReason: res?.stopReason, modelFallback };
+  } catch (err) {
+    throw blockedErr ?? err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    acp.kill();
+  }
+}

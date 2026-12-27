@@ -70,6 +70,7 @@ curl http://127.0.0.1:4747/api/capture -H "Authorization: Bearer $TOKEN" -d '{"a
 | Console, network requests, recent clicks | yes | |
 | localStorage and sessionStorage | yes | |
 | App state | if registered | if pushed |
+| Voice dictation | audio to configured STT server; transcript + nearby composer text + last 2 turns to active agent when cleanup is on | same |
 
 Click an attachment to see its exact data before sending. The message holds a summary; the full data is saved in `.screensquire/captures/`, where the agent can read it. That folder ignores itself in git.
 
@@ -92,7 +93,7 @@ if (import.meta.env.DEV) (window.__SCREENSQUIRE_STATE__ ??= {}).cart = () => use
 }
 ```
 
-You can also switch agent, model and permission mode in the chat box. Agents are reached through the [Agent Client Protocol](https://agentclientprotocol.com), so any agent that speaks it can be added.
+You can also switch agent, model and permission mode in the chat box. The agent menu lists only harnesses installed on this machine (checking `claude` / `codex` for wrapper commands, or the optional `detect` field on custom agents). When `agent` is omitted from `screensquire.config.json`, ScreenSquire automatically selects the first installed harness. Agents are reached through the [Agent Client Protocol](https://agentclientprotocol.com), so any agent that speaks it can be added.
 
 | Name | Needs | Checked |
 |---|---|---|
@@ -108,12 +109,24 @@ You can also switch agent, model and permission mode in the chat box. Agents are
 | Alt+Shift+S | Screenshot |
 | Alt+Shift+R | Region screenshot |
 | Alt+Shift+C | Start or stop a clip |
+| Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
 | Enter / Shift+Enter | Send / new line |
 
 All of them can be changed under **Settings** in the chat box, along with a light, dark or system theme. They are saved in `~/.config/screensquire/preferences.json` and apply to every project.
 
 These shortcuts work while the page or the chat window has focus. For a game or another app, bind the commands above in your desktop's settings instead.
+
+## Voice dictation
+
+Click **Mic** (or press `Alt+Shift+D`) to record audio and insert text at the cursor in the message box. Nothing is sent automatically.
+
+- **First-run setup**: No speech server URL is set by default. Clicking **Mic** without a configured server opens a setup sheet (before requesting microphone permission) where you can enter any OpenAI-compatible `/audio/transcriptions` server URL, model (default `whisper-large-v3`), optional API key, and language.
+- **Per-user storage**: Browser-entered dictation settings are saved in `~/.config/screensquire/dictation.json` (mode `0600`), with API keys scoped per server origin and never returned to the browser.
+- **Config & environment**: You can also configure `dictation` in `screensquire.config.json` or via environment variables (`SCREENSQUIRE_STT_URL`, `SCREENSQUIRE_STT_API_KEY`, `SCREENSQUIRE_STT_MODEL`, `SCREENSQUIRE_STT_LANGUAGE`, `SCREENSQUIRE_STT_CLEANUP`, `SCREENSQUIRE_STT_VOCABULARY`, `SCREENSQUIRE_STT_TIMEOUT_MS`). Vite apps also read `SCREENSQUIRE_STT_*` from `.env.local`.
+  - Local server example: `SCREENSQUIRE_STT_URL=http://127.0.0.1:8000/v1` (for example a local `faster-whisper` server).
+  - Hosted server example: `SCREENSQUIRE_STT_URL=https://api.openai.com/v1` with `SCREENSQUIRE_STT_API_KEY=...` in `.env.local` or the setup sheet.
+- **Transcript cleanup**: When enabled (`cleanup: true`), ScreenSquire runs a short-lived, read-only, tool-less pass through the active agent to clean up punctuation, filler words, and technical identifiers using the surrounding composer text. Choose a dedicated fast/light **Cleanup model** per agent under **Settings → Dictation**, or turn cleanup off (`cleanup: false`). If cleanup fails or is skipped via **Use raw text**, the raw Whisper transcript is inserted.
 
 ## Chat history
 
@@ -142,6 +155,7 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 - Pages on this computer connect by themselves. Through a tunnel or on a phone, the chat box asks for the token from `screensquire token`. Add the public hostname to `allowedHosts` first.
 - Password, token and key fields are removed before data leaves the page. This matches names and common formats, so it can miss some. **Images are not redacted.**
 - Page content is marked as data, not instructions, but a hostile page could still try to steer the agent. Prefer a permission mode that asks.
+- Avoid committing `dictation.apiKey` in `screensquire.config.json`; use the in-widget setup sheet (`~/.config/screensquire/dictation.json`, mode `0600`, scoped per server origin) or `SCREENSQUIRE_STT_API_KEY` in `.env.local`. `SCREENSQUIRE_STT_API_KEY` is stripped from spawned agent processes and never sent to the browser.
 
 ## Limits
 

@@ -6,7 +6,29 @@ import { WebSocketServer } from 'ws';
 import { toPlain } from '../widget/redact.js';
 import { parseDataUrl } from './captures.js';
 import { Chat } from './chat.js';
-import { loadConfig, loadToken, prefsFile, readPrefs, writePrefs } from './config.js';
+import {
+  dictationFile,
+  loadConfig,
+  loadToken,
+  prefsFile,
+  publicDictation,
+  readPrefs,
+  readUserDictation,
+  resolveEffectiveDictation,
+  urlOrigin,
+  validateDictationLayer,
+  writePrefs,
+  writeUserDictation,
+} from './config.js';
+import {
+  cleanTranscript,
+  DictationError,
+  MAX_AUDIO_BYTES,
+  MAX_CLEAN_BODY_BYTES,
+  MAX_DICTATE_BODY_BYTES,
+  MAX_RAW_CHARS,
+  transcribeAudio,
+} from './dictation.js';
 import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
 import { listChats } from './history.js';
 
@@ -39,6 +61,9 @@ export function createHub(options = {}) {
   const token = options.token ?? loadToken();
   const base = options.base ?? '';
   const prefsAt = options.prefsFile ?? prefsFile(); // read each time: hubs of other projects write it too
+  const dictationAt = options.dictationFile ?? dictationFile();
+  const installedCache = options.installedCache ?? {}; // { ttlMs, now }: how long the list of installed agents is kept
+  const getEffectiveDictation = () => resolveEffectiveDictation(config, dictationAt);
   const chats = new Map();
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
   const sockets = new Set();
@@ -100,11 +125,12 @@ export function createHub(options = {}) {
       return isLocalPage(req) ? reply(200, { token }) : reply(403, { error: 'Pairing needed' });
     }
     if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
+    const limit = route === '/api/dictate' ? MAX_DICTATE_BODY_BYTES : route === '/api/dictate/clean' ? MAX_CLEAN_BODY_BYTES : MAX_BYTES;
     const chunks = [];
     let size = 0;
     for await (const c of req) {
       size += c.length;
-      if (size > MAX_BYTES) return reply(413, { error: 'Too large' });
+      if (size > limit) return reply(413, { error: 'Too large' });
       chunks.push(c);
     }
     let body;
@@ -134,6 +160,74 @@ export function createHub(options = {}) {
       if (!['screen', 'clip'].includes(body.kind)) return reply(400, { error: 'kind must be "screen" or "clip"' });
       const shown = broadcast({ t: 'trigger', kind: body.kind });
       return reply(shown ? 200 : 409, shown ? { ok: true, shown } : { error: 'No chat is open to receive it' });
+    }
+    if (route === '/api/dictate') {
+      const effective = getEffectiveDictation();
+      if (!effective.url) return reply(400, { error: 'No speech server is configured.', code: 'not_configured' });
+      const b64 = typeof body.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      if (!b64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+        return reply(400, { error: 'Invalid or missing audio data.' });
+      }
+      const bytes = Buffer.from(b64, 'base64');
+      if (!bytes.length) return reply(400, { error: 'The recording is empty.' });
+      if (bytes.length > MAX_AUDIO_BYTES) return reply(413, { error: 'The recording is too long (15 MB limit).' });
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const result = await transcribeAudio(effective, { bytes, contentType: body.mimeType, signal: ac.signal });
+        if (!res.writableEnded) return reply(200, result);
+      } catch (err) {
+        if (ac.signal.aborted || res.writableEnded) return;
+        const status = err instanceof DictationError ? err.status : 502;
+        const payload = { error: err.message };
+        if (err instanceof DictationError && err.code) payload.code = err.code;
+        return reply(status, payload);
+      } finally {
+        res.off('close', onClose);
+      }
+      return;
+    }
+    if (route === '/api/dictate/clean') {
+      const raw = typeof body.raw === 'string' ? body.raw.trim() : '';
+      if (!raw) return reply(400, { error: 'Missing transcript text.' });
+      if (raw.length > MAX_RAW_CHARS) return reply(400, { error: 'Transcript text is too long.' });
+      const effective = getEffectiveDictation();
+      const chatId = typeof body.chatId === 'string' ? body.chatId : '';
+      const targetChat = chatId ? (chats.get(chatId) ?? Chat.restore(config, chatId, turns, installedCache)) : null;
+      const agentName = targetChat?.agent ?? config.agent;
+      const spec = config.agents[agentName];
+      if (!effective.cleanup || !spec) {
+        return reply(200, { text: raw, raw, cleaned: false });
+      }
+      const cleanupModel = readPrefs(prefsAt).cleanupModels?.[agentName] ?? null;
+      const recentMessages = (targetChat?.items ?? [])
+        .filter((it) => (it.type === 'user' || it.type === 'agent') && typeof it.text === 'string' && it.text.trim())
+        .slice(-2)
+        .map((it) => it.text.slice(0, 400));
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const result = await cleanTranscript(spec, {
+          projectCwd: config.cwd,
+          model: cleanupModel,
+          raw,
+          before: typeof body.before === 'string' ? body.before.slice(-1500) : '',
+          after: typeof body.after === 'string' ? body.after.slice(0, 1500) : '',
+          recentMessages,
+          vocabulary: effective.vocabulary,
+          signal: ac.signal,
+        });
+        if (!res.writableEnded) return reply(200, result);
+      } finally {
+        res.off('close', onClose);
+      }
+      return;
     }
     reply(404, { error: 'Not found' });
   }
@@ -168,14 +262,14 @@ export function createHub(options = {}) {
   }
 
   function openChat(id, agent) {
-    let chat = chats.get(id) ?? Chat.restore(config, id, turns);
-    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns });
+    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache);
+    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns, installedCache });
     chats.set(chat.id, chat);
     return chat;
   }
 
   function deleteChat(id) {
-    const chat = chats.get(id) ?? Chat.restore(config, id, turns);
+    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
     chat.delete();
@@ -327,7 +421,7 @@ export function createHub(options = {}) {
       if (last !== next && !last?.clients.size) last?.rest(); // or every chat looked at would keep an agent running
       chat = next;
       chat.clients.add(ws);
-      ws.send(JSON.stringify(chat.snapshot()));
+      ws.send(JSON.stringify({ ...chat.snapshot(), dictation: publicDictation(getEffectiveDictation()) }));
       if (!chat.busy) chat.start().catch((err) => chat.busy || chat.add({ type: 'error', text: err.message }));
     };
     const timer = setTimeout(() => authed || ws.close(4401, 'No token'), 5000);
@@ -349,7 +443,7 @@ export function createHub(options = {}) {
         if (m.t === 'new') join(openChat(null, m.agent ?? chat.agent));
         else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
         else if (m.t === 'open') {
-          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns)) throw new Error('That chat is no longer there.');
+          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache)) throw new Error('That chat is no longer there.');
           join(openChat(m.id));
         } else if (m.t === 'delete') deleteChat(m.id);
         else if (m.t === 'undelete') undeleteChat(m.id);
@@ -362,7 +456,44 @@ export function createHub(options = {}) {
         else if (m.t === 'answer') chat.answer(m.id, m.option);
         else if (m.t === 'set') await chat.set(m.id, m.value);
         else if (m.t === 'prefs') broadcast({ t: 'prefs', prefs: writePrefs(prefsAt, m.prefs) });
-        else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd) }));
+        else if (m.t === 'dictationConfig') {
+          try {
+            const incoming = m.config && typeof m.config === 'object' ? m.config : {};
+            const current = getEffectiveDictation();
+            const locked = current.locked ?? {};
+            const existingUser = readUserDictation(dictationAt);
+            const nextUser = { ...existingUser, ...(existingUser.apiKeys && { apiKeys: { ...existingUser.apiKeys } }) };
+            const toValidate = {};
+            for (const f of ['url', 'model', 'language', 'cleanup']) {
+              if (!locked[f] && incoming[f] !== undefined) toValidate[f] = incoming[f];
+            }
+            const validated = validateDictationLayer(toValidate, 'dictation setup');
+            for (const [k, v] of Object.entries(validated)) {
+              if (k === 'url' && v === null) delete nextUser.url;
+              else nextUser[k] = v;
+            }
+            const effectiveUrl = locked.url ? current.url : (nextUser.url ?? null);
+            const effectiveOrigin = urlOrigin(effectiveUrl);
+            if (!locked.apiKey) {
+              if (incoming.clearApiKey === true) {
+                if (effectiveOrigin && nextUser.apiKeys) {
+                  delete nextUser.apiKeys[effectiveOrigin];
+                  if (!Object.keys(nextUser.apiKeys).length) delete nextUser.apiKeys;
+                }
+              } else if (typeof incoming.apiKey === 'string' && incoming.apiKey.trim()) {
+                if (!effectiveOrigin) throw new Error('Set a speech server URL before saving an API key.');
+                nextUser.apiKeys ??= {};
+                nextUser.apiKeys[effectiveOrigin] = incoming.apiKey.trim();
+              }
+            }
+            writeUserDictation(dictationAt, nextUser);
+            const dictation = publicDictation(getEffectiveDictation());
+            ws.send(JSON.stringify({ t: 'dictationConfigSaved', dictation }));
+            broadcast({ t: 'dictation', dictation });
+          } catch (err) {
+            ws.send(JSON.stringify({ t: 'dictationConfigError', error: err.message }));
+          }
+        } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd), agents: chat.agentOptions() }));
         else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
         else if (m.t === 'commit') await gitAction(ws, () => commit(ws, chat, m));
         else if (m.t === 'fileRead' || m.t === 'fileWrite' || m.t === 'revertTurn') {

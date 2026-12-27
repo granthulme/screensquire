@@ -1,11 +1,21 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { cleanPrefs } from '../widget/prefs.js';
-import { AGENTS } from './agents.js';
+import { AGENTS, detectInstalledAgents } from './agents.js';
 
 export const CONFIG_FILE = 'screensquire.config.json';
+
+export const DEFAULT_DICTATION = {
+  url: null, // no default URL out of the box -> triggers setup sheet on first Mic click
+  model: 'whisper-large-v3',
+  apiKey: null,
+  language: 'en',
+  vocabulary: '',
+  timeoutMs: 100_000,
+  cleanup: true,
+};
 
 export const DEFAULTS = {
   agent: 'claude',
@@ -14,10 +24,234 @@ export const DEFAULTS = {
   host: '127.0.0.1',
   port: 4747,
   allowedHosts: [], // extra hostnames (no port) that may reach the hub, e.g. a tunnel
-  agents: {}, // overrides or additions: { name: { label, command, args, env, model, mode } }
+  agents: {}, // overrides or additions: { name: { label, command, args, env, model, mode, detect } }
+  dictation: { ...DEFAULT_DICTATION },
 };
 
-export function loadConfig(cwd, overrides = {}) {
+const LANG_RE = /^[A-Za-z0-9-]{2,16}$/;
+const TRUE_RE = /^(1|true|yes|on)$/i;
+const FALSE_RE = /^(0|false|no|off)$/i;
+
+function normalizeHttpUrl(raw, sourceLabel) {
+  if (raw === null || raw === '') return null;
+  if (typeof raw !== 'string') throw new Error(`Invalid dictation.url in ${sourceLabel}: must be an http:// or https:// URL`);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid dictation.url in ${sourceLabel}: must be an http:// or https:// URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid dictation.url in ${sourceLabel}: must be an http:// or https:// URL`);
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function urlOrigin(url) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateDictationLayer(raw, sourceLabel) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  if (raw.url !== undefined) out.url = normalizeHttpUrl(raw.url, sourceLabel);
+  if (raw.model !== undefined) {
+    if (typeof raw.model !== 'string' || !raw.model.trim() || raw.model.trim().length > 128) {
+      throw new Error(`Invalid dictation.model in ${sourceLabel}: must be a non-empty string (<= 128 chars)`);
+    }
+    out.model = raw.model.trim();
+  }
+  if (raw.apiKey !== undefined) {
+    if (raw.apiKey === null || raw.apiKey === '') out.apiKey = null;
+    else if (typeof raw.apiKey === 'string') out.apiKey = raw.apiKey.trim() || null;
+    else throw new Error(`Invalid dictation.apiKey in ${sourceLabel}: must be a string or null`);
+  }
+  if (raw.language !== undefined) {
+    if (typeof raw.language !== 'string') throw new Error(`Invalid dictation.language in ${sourceLabel}: must be a string`);
+    const lang = raw.language.trim();
+    if (lang !== '' && !LANG_RE.test(lang)) {
+      throw new Error(`Invalid dictation.language in ${sourceLabel}: must be blank or a language code (2-16 letters/digits/hyphens)`);
+    }
+    out.language = lang;
+  }
+  if (raw.vocabulary !== undefined) {
+    if (typeof raw.vocabulary !== 'string' || raw.vocabulary.length > 2000) {
+      throw new Error(`Invalid dictation.vocabulary in ${sourceLabel}: must be a string (<= 2000 chars)`);
+    }
+    out.vocabulary = raw.vocabulary;
+  }
+  if (raw.timeoutMs !== undefined) {
+    const n = Number(raw.timeoutMs);
+    if (!Number.isInteger(n) || n < 1_000 || n > 300_000) {
+      throw new Error(`Invalid dictation.timeoutMs in ${sourceLabel}: must be an integer between 1000 and 300000`);
+    }
+    out.timeoutMs = n;
+  }
+  if (raw.cleanup !== undefined) {
+    if (typeof raw.cleanup !== 'boolean') {
+      throw new Error(`Invalid dictation.cleanup in ${sourceLabel}: must be a boolean`);
+    }
+    out.cleanup = raw.cleanup;
+  }
+  return out;
+}
+
+function parseEnvDictation(env) {
+  const out = {};
+  const val = (k) => {
+    const v = env?.[k];
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+  };
+  const url = val('SCREENSQUIRE_STT_URL');
+  if (url !== undefined) out.url = normalizeHttpUrl(url, 'SCREENSQUIRE_STT_URL');
+  const apiKey = val('SCREENSQUIRE_STT_API_KEY');
+  if (apiKey !== undefined) out.apiKey = apiKey;
+  const model = val('SCREENSQUIRE_STT_MODEL');
+  if (model !== undefined) {
+    if (model.length > 128) throw new Error('Invalid dictation.model in SCREENSQUIRE_STT_MODEL: must be <= 128 chars');
+    out.model = model;
+  }
+  const language = val('SCREENSQUIRE_STT_LANGUAGE');
+  if (language !== undefined) {
+    if (!LANG_RE.test(language)) throw new Error('Invalid dictation.language in SCREENSQUIRE_STT_LANGUAGE');
+    out.language = language;
+  }
+  const vocabulary = env?.SCREENSQUIRE_STT_VOCABULARY;
+  if (typeof vocabulary === 'string' && vocabulary.trim() !== '') {
+    if (vocabulary.length > 2000) throw new Error('Invalid dictation.vocabulary in SCREENSQUIRE_STT_VOCABULARY: must be <= 2000 chars');
+    out.vocabulary = vocabulary;
+  }
+  const timeoutMs = val('SCREENSQUIRE_STT_TIMEOUT_MS');
+  if (timeoutMs !== undefined) {
+    const n = Number(timeoutMs);
+    if (!Number.isInteger(n) || n < 1_000 || n > 300_000) {
+      throw new Error('Invalid dictation.timeoutMs in SCREENSQUIRE_STT_TIMEOUT_MS: must be an integer between 1000 and 300000');
+    }
+    out.timeoutMs = n;
+  }
+  const cleanup = val('SCREENSQUIRE_STT_CLEANUP');
+  if (cleanup !== undefined) {
+    if (TRUE_RE.test(cleanup)) out.cleanup = true;
+    else if (FALSE_RE.test(cleanup)) out.cleanup = false;
+    else throw new Error('Invalid dictation.cleanup in SCREENSQUIRE_STT_CLEANUP: use true/false or 1/0');
+  }
+  return out;
+}
+
+export function sanitizeUserDictation(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  if (raw.url !== undefined) {
+    try {
+      out.url = normalizeHttpUrl(raw.url, 'dictation.json');
+    } catch {
+      // drop invalid url
+    }
+  }
+  if (typeof raw.model === 'string' && raw.model.trim() && raw.model.trim().length <= 128) {
+    out.model = raw.model.trim();
+  }
+  if (typeof raw.language === 'string') {
+    const lang = raw.language.trim();
+    if (lang === '' || LANG_RE.test(lang)) out.language = lang;
+  }
+  if (typeof raw.vocabulary === 'string' && raw.vocabulary.length <= 2000) {
+    out.vocabulary = raw.vocabulary;
+  }
+  if (raw.timeoutMs !== undefined) {
+    const n = Number(raw.timeoutMs);
+    if (Number.isInteger(n) && n >= 1_000 && n <= 300_000) out.timeoutMs = n;
+  }
+  if (typeof raw.cleanup === 'boolean') out.cleanup = raw.cleanup;
+  if (raw.apiKeys && typeof raw.apiKeys === 'object' && !Array.isArray(raw.apiKeys)) {
+    const keys = {};
+    for (const [orig, key] of Object.entries(raw.apiKeys)) {
+      const cleanOrig = urlOrigin(orig);
+      if (cleanOrig && cleanOrig === orig && typeof key === 'string' && key.trim()) {
+        keys[cleanOrig] = key.trim();
+      }
+    }
+    if (Object.keys(keys).length) out.apiKeys = keys;
+  }
+  return out;
+}
+
+export function resolveDictationConfig({ user = {}, project = {}, env = {}, override = {} } = {}) {
+  const fields = ['url', 'model', 'language', 'vocabulary', 'timeoutMs', 'cleanup'];
+  const layers = [
+    ['default', DEFAULT_DICTATION],
+    ['user', user],
+    ['project', project],
+    ['env', env],
+    ['override', override],
+  ];
+  const effective = {};
+  const locked = {};
+  for (const f of fields) {
+    let value = DEFAULT_DICTATION[f];
+    let lock = null;
+    for (const [name, layer] of layers) {
+      if (layer && layer[f] !== undefined) {
+        value = layer[f];
+        if (name === 'project' || name === 'env' || name === 'override') lock = name;
+      }
+    }
+    effective[f] = value;
+    locked[f] = lock;
+  }
+
+  // Key resolution: explicit managed layer wins; otherwise user key scoped to effective URL's origin.
+  const effectiveOrigin = urlOrigin(effective.url);
+  let apiKey = effectiveOrigin ? (user?.apiKeys?.[effectiveOrigin] ?? null) : null;
+  let apiKeyLock = null;
+  for (const [name, layer] of [
+    ['project', project],
+    ['env', env],
+    ['override', override],
+  ]) {
+    if (layer && layer.apiKey !== undefined) {
+      apiKey = layer.apiKey;
+      apiKeyLock = name;
+    }
+  }
+  effective.apiKey = apiKey;
+  locked.apiKey = apiKeyLock;
+
+  return { ...effective, locked };
+}
+
+export function publicDictation(effective) {
+  return {
+    url: effective.url ?? null,
+    model: effective.model ?? DEFAULT_DICTATION.model,
+    language: effective.language ?? DEFAULT_DICTATION.language,
+    vocabulary: effective.vocabulary ?? '',
+    cleanup: effective.cleanup !== false,
+    hasKey: Boolean(effective.apiKey),
+    locked: { ...(effective.locked ?? {}) },
+  };
+}
+
+export function resolveEffectiveDictation(config, userFilePath) {
+  const user = readUserDictation(userFilePath);
+  const layers = config.dictationLayers ?? {};
+  return resolveDictationConfig({
+    user,
+    project: layers.project,
+    env: layers.env,
+    override: layers.override,
+  });
+}
+
+export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
   const file = path.join(cwd, CONFIG_FILE);
   let fromFile = {};
   if (existsSync(file)) {
@@ -28,15 +262,38 @@ export function loadConfig(cwd, overrides = {}) {
     }
   }
   const given = Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined));
-  const config = { ...DEFAULTS, ...fromFile, ...given, cwd };
+  const projectDictation = validateDictationLayer(fromFile.dictation, CONFIG_FILE);
+  const envDictation = parseEnvDictation(env);
+  const overrideDictation = validateDictationLayer(given.dictation, 'plugin/options');
+  const dictationLayers = { project: projectDictation, env: envDictation, override: overrideDictation };
+
+  const config = { ...DEFAULTS, ...fromFile, ...given, cwd, env };
+  config.dictationLayers = dictationLayers;
+  config.dictation = resolveDictationConfig({
+    project: projectDictation,
+    env: envDictation,
+    override: overrideDictation,
+  });
+
   const agents = {};
-  for (const name of new Set([...Object.keys(AGENTS), ...Object.keys(config.agents)])) {
-    agents[name] = { label: name, args: [], ...AGENTS[name], ...config.agents[name] };
-    if (!agents[name].command) throw new Error(`Agent "${name}" has no command in ${CONFIG_FILE}`);
+  const customAgents = { ...fromFile.agents, ...given.agents };
+  for (const name of new Set([...Object.keys(AGENTS), ...Object.keys(customAgents)])) {
+    const custom = customAgents[name];
+    const merged = { label: name, args: [], ...AGENTS[name], ...custom };
+    if (custom?.command && !Object.hasOwn(custom, 'detect')) delete merged.detect;
+    if (!merged.command) throw new Error(`Agent "${name}" has no command in ${CONFIG_FILE}`);
+    agents[name] = merged;
   }
   config.agents = agents;
   if (!agents[config.agent]) {
     throw new Error(`Unknown agent "${config.agent}". Known agents: ${Object.keys(agents).join(', ')}`);
+  }
+
+  const explicitAgent = Boolean(given.agent || Object.hasOwn(fromFile, 'agent'));
+  const installed = detectInstalledAgents(config.agents, env, cwd);
+  if (!explicitAgent && installed.length > 0 && !installed.includes(config.agent)) {
+    config.autoAgent = { from: config.agent, to: installed[0] };
+    config.agent = installed[0];
   }
   return config;
 }
@@ -44,6 +301,7 @@ export function loadConfig(cwd, overrides = {}) {
 // Per user, outside every repository.
 const userDir = () => path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'screensquire');
 export const prefsFile = () => path.join(userDir(), 'preferences.json');
+export const dictationFile = () => path.join(userDir(), 'dictation.json');
 
 export function readPrefs(file) {
   try {
@@ -57,6 +315,28 @@ export function writePrefs(file, raw) {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, JSON.stringify(prefs, null, 2) + '\n');
   return prefs;
+}
+
+export function readUserDictation(file) {
+  try {
+    return sanitizeUserDictation(JSON.parse(readFileSync(file, 'utf8')));
+  } catch {
+    return {};
+  }
+}
+
+export function writeUserDictation(file, data) {
+  const clean = sanitizeUserDictation(data);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // ignore if filesystem does not support chmod
+    }
+  }
+  return clean;
 }
 
 export function loadToken() {

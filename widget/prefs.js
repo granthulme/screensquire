@@ -1,5 +1,11 @@
 // Preferences and key combinations. Shared by the widget and the hub, which stores them for every project.
-export const ACTIONS = { screen: 'Screenshot', region: 'Region screenshot', clip: 'Start or stop a clip', chat: 'Open or close the chat' };
+export const ACTIONS = {
+  screen: 'Screenshot',
+  region: 'Region screenshot',
+  clip: 'Start or stop a clip',
+  dictate: 'Start or stop voice dictation',
+  chat: 'Open or close the chat',
+};
 export const THEMES = { system: 'System', light: 'Light', dark: 'Dark' };
 export const ENTER_KEYS = ['Enter', 'Shift+Enter', 'Mod+Enter', 'Alt+Enter']; // Mod is Cmd on a Mac, Ctrl elsewhere
 
@@ -8,14 +14,16 @@ export const DEFAULT_PREFS = {
   theme: 'system',
   send: 'Enter',
   newline: 'Shift+Enter',
-  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', clip: 'Alt+Shift+KeyC', chat: 'Alt+Shift+KeyK' },
+  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
+  cleanupModels: {},
 };
 
 const COMBO = /^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?[A-Z][A-Za-z0-9]{0,24}$/;
+const AGENT_KEY = /^[A-Za-z0-9._-]{1,64}$/;
 
 // Keeps what is valid and fills the rest with defaults. An empty key means the shortcut is off.
 export function cleanPrefs(raw) {
-  const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys } };
+  const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys }, cleanupModels: {} };
   if (Object.hasOwn(THEMES, raw?.theme ?? '')) out.theme = raw.theme;
   if (ENTER_KEYS.includes(raw?.send) && ENTER_KEYS.includes(raw?.newline) && raw.send !== raw.newline) {
     out.send = raw.send;
@@ -24,6 +32,17 @@ export function cleanPrefs(raw) {
   for (const id of Object.keys(ACTIONS)) {
     const combo = raw?.keys?.[id];
     if (combo === '' || (typeof combo === 'string' && COMBO.test(combo))) out.keys[id] = combo;
+  }
+  if (raw?.cleanupModels && typeof raw.cleanupModels === 'object' && !Array.isArray(raw.cleanupModels)) {
+    let count = 0;
+    for (const [agent, model] of Object.entries(raw.cleanupModels)) {
+      if (count >= 50) break;
+      if (!AGENT_KEY.test(agent) || typeof model !== 'string') continue;
+      const trimmed = model.trim();
+      if (!trimmed || trimmed.length > 128) continue;
+      out.cleanupModels[agent] = trimmed;
+      count++;
+    }
   }
   return out;
 }

@@ -1,21 +1,42 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
-import { createHub } from './hub.js';
 import { loadConfig } from './config.js';
+import { createHub } from './hub.js';
 
 const BASE = '/__screensquire';
 
-// SCREENSQUIRE in the shell or .env.local: 1 turns it on, 0 turns it off, whatever the project says.
-function isOn(optIn, envDir) {
+function readLocalEnv(envDir) {
   const file = path.join(envDir, '.env.local');
-  const choice = process.env.SCREENSQUIRE ?? (existsSync(file) ? parseEnv(readFileSync(file, 'utf8')).SCREENSQUIRE : undefined);
+  if (!existsSync(file)) return {};
+  try {
+    return parseEnv(readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// SCREENSQUIRE in the shell or .env.local: 1 turns it on, 0 turns it off, whatever the project says.
+function isOn(optIn, localEnv) {
+  const choice = process.env.SCREENSQUIRE ?? localEnv.SCREENSQUIRE;
   return choice ? !/^(0|false|off|no)$/i.test(choice) : !optIn;
+}
+
+export function mergeViteEnv(envDir, baseEnv = process.env) {
+  const local = readLocalEnv(envDir);
+  const merged = { ...baseEnv };
+  for (const [k, v] of Object.entries(local)) {
+    if (k.startsWith('SCREENSQUIRE_STT_') && (merged[k] === undefined || merged[k] === '')) {
+      merged[k] = v;
+    }
+  }
+  return merged;
 }
 
 // Dev server only: production builds are untouched.
 export default function screensquire({ optIn = false, ...overrides } = {}) {
   let root;
+  let envDir;
   let on;
   return {
     name: 'screensquire',
@@ -23,11 +44,19 @@ export default function screensquire({ optIn = false, ...overrides } = {}) {
     config: () => ({ server: { watch: { ignored: ['**/.screensquire/**'] } } }),
     configResolved: (c) => {
       root = c.root;
-      on = isOn(optIn, c.envDir || root);
+      envDir = c.envDir || root;
+      on = isOn(optIn, readLocalEnv(envDir));
     },
     configureServer(server) {
       if (!on) return;
-      const hub = createHub({ config: loadConfig(overrides.cwd ?? root, overrides), base: BASE });
+      const mergedEnv = mergeViteEnv(envDir);
+      const config = loadConfig(overrides.cwd ?? root, overrides, { env: mergedEnv });
+      if (config.autoAgent) {
+        server.config.logger.info(
+          `[screensquire] Agent: ${config.agents[config.agent].label} (auto-selected because "${config.autoAgent.from}" is not installed)`,
+        );
+      }
+      const hub = createHub({ config, base: BASE });
       server.middlewares.use(hub.handle);
       server.httpServer?.on('upgrade', hub.upgrade);
       server.httpServer?.on('close', hub.close);
