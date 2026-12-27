@@ -7,7 +7,7 @@ import { toPlain } from '../widget/redact.js';
 import { parseDataUrl } from './captures.js';
 import { Chat } from './chat.js';
 import { loadConfig, loadToken, prefsFile, readPrefs, writePrefs } from './config.js';
-import { askForMessage, commitAndPush, readRepo, switchBranch } from './git.js';
+import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
 import { listChats } from './history.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
@@ -16,6 +16,7 @@ const FILES = {
   '/widget.js': new URL('../widget/widget.js', import.meta.url),
   '/context.js': new URL('../widget/context.js', import.meta.url),
   '/capture.js': new URL('../widget/capture.js', import.meta.url),
+  '/diff.js': new URL('../widget/diff.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
   '/redact.js': new URL('../widget/redact.js', import.meta.url),
@@ -42,6 +43,21 @@ export function createHub(options = {}) {
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
   const sockets = new Set();
   const appStates = {}; // latest state pushed by each native app
+  const activeTurns = new Set();
+  const turns = {
+    start(chatId) {
+      const t = { chatId, shared: activeTurns.size > 0 };
+      if (activeTurns.size > 0) for (const x of activeTurns) x.shared = true;
+      activeTurns.add(t);
+      return t;
+    },
+    isShared(t) {
+      return Boolean(t?.shared);
+    },
+    end(t) {
+      activeTurns.delete(t);
+    },
+  };
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BYTES });
   const idle = setInterval(() => chats.forEach((c) => c.releaseIfIdle()), 60_000);
   idle.unref();
@@ -152,14 +168,14 @@ export function createHub(options = {}) {
   }
 
   function openChat(id, agent) {
-    let chat = chats.get(id) ?? Chat.restore(config, id);
-    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent });
+    let chat = chats.get(id) ?? Chat.restore(config, id, turns);
+    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns });
     chats.set(chat.id, chat);
     return chat;
   }
 
   function deleteChat(id) {
-    const chat = chats.get(id) ?? Chat.restore(config, id);
+    const chat = chats.get(id) ?? Chat.restore(config, id, turns);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
     chat.delete();
@@ -179,21 +195,102 @@ export function createHub(options = {}) {
 
   // One git action at a time, and never while an agent is editing.
   let gitBusy = false;
-  async function gitAction(ws, run) {
-    const done = (error) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'gitDone', error }));
-    if (gitBusy) return done('Another git action is still running.');
-    if ([...chats.values()].some((c) => c.busy)) return done('The agent is still working. Stop it first, or wait.');
+  async function withGitLock(run) {
+    if (gitBusy) throw new GitOpError('busy', 'Another git action is still running.');
+    if ([...chats.values()].some((c) => c.busy)) throw new GitOpError('busy', 'The agent is still working. Stop it first, or wait.');
     gitBusy = true;
     try {
-      await run();
-      done();
-    } catch (err) {
-      done(err.message);
+      return await run();
     } finally {
       gitBusy = false;
       const repo = await readRepo(config.cwd).catch(() => null);
       broadcast({ t: 'git', repo });
     }
+  }
+  async function gitAction(ws, run) {
+    const done = (error) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'gitDone', error }));
+    try {
+      await withGitLock(run);
+      done();
+    } catch (err) {
+      done(err.message);
+    }
+  }
+
+  function findChangesItem(chat, itemId) {
+    const i = chat.items.findIndex((x) => x?.type === 'changes' && x?.id === itemId);
+    if (i < 0) throw new GitOpError('not_found', 'That diff card was not found.');
+    return { i, item: chat.items[i] };
+  }
+
+  function requireEditableFile(item, relPath) {
+    const fileIdx = item.files.findIndex((f) => f.path === relPath);
+    if (fileIdx < 0) throw new GitOpError('unsupported', 'That file is not part of this turn.');
+    const file = item.files[fileIdx];
+    if (file.risky || file.binary || file.symlink || file.submodule || file.truncated || file.status === 'D' || (item.reverted ?? []).includes(relPath)) {
+      throw new GitOpError('unsupported', 'This file cannot be edited inline.');
+    }
+    return { fileIdx, file };
+  }
+
+  function readTurnFile(chat, itemId, relPath) {
+    const { item } = findChangesItem(chat, itemId);
+    requireEditableFile(item, relPath);
+    return readFileForEdit(config.cwd, relPath, { before: item.before, after: item.after });
+  }
+
+  async function writeTurnFile(chat, itemId, relPath, { content, hash }) {
+    const { i, item } = findChangesItem(chat, itemId);
+    const { fileIdx, file: oldFile } = requireEditableFile(item, relPath);
+    const res = await writeFileEdit(config.cwd, relPath, {
+      content: String(content ?? ''),
+      expectedHash: String(hash ?? ''),
+      before: item.before,
+      after: item.after,
+    });
+    const files = item.files.slice();
+    files[fileIdx] = res.file;
+    const totalAdditions = (item.totalAdditions ?? 0) + (res.file.additions - oldFile.additions);
+    const totalDeletions = (item.totalDeletions ?? 0) + (res.file.deletions - oldFile.deletions);
+    chat.put(i, { ...item, after: res.after, files, totalAdditions, totalDeletions });
+    chat.save();
+    const noteText = `Edited \`${relPath}\` from the diff preview.`;
+    chat.note(noteText, `edit:${relPath}`);
+    for (const c of chats.values()) if (c !== chat && c.items.length) c.note(noteText, `edit:${relPath}`);
+    return res;
+  }
+
+  // Without `wanted`, reverts every file of the turn that can be.
+  async function revertTurn(chat, itemId, wanted) {
+    const { i, item } = findChangesItem(chat, itemId);
+    if (item.shared) throw new GitOpError('unsupported', 'This turn overlapped with another chat, so revert is disabled.');
+    const already = new Set(item.reverted ?? []);
+    let paths;
+    if (Array.isArray(wanted)) {
+      paths = [...new Set(wanted.map(String))];
+      for (const p of paths) {
+        const entry = item.files.find((f) => f.path === p);
+        if (!entry) throw new GitOpError('unsupported', `"${p}" is not part of this turn.`);
+        if (entry.submodule) throw new GitOpError('unsupported', `Submodule "${p}" cannot be reverted automatically.`);
+        if (already.has(p)) throw new GitOpError('unsupported', `"${p}" was already reverted.`);
+      }
+    } else {
+      if (item.filesTruncated) {
+        throw new GitOpError('unsupported', 'Too many files changed in this turn to revert all at once. Revert individual files or use git.');
+      }
+      paths = item.files.filter((f) => !f.submodule && !already.has(f.path)).map((f) => f.path);
+    }
+    if (!paths.length) throw new GitOpError('unsupported', 'There is nothing left to revert.');
+    const statuses = new Map(item.files.map((f) => [f.path, f.status]));
+    await revertPaths(config.cwd, { before: item.before, after: item.after, paths, statuses });
+    chat.put(i, { ...item, reverted: [...already, ...paths] });
+    chat.save();
+    const msg = paths.length === 1
+      ? `Reverted \`${paths[0]}\` to before that turn.`
+      : `Reverted ${paths.length} files to before that turn: ${paths.map((p) => `\`${p}\``).join(', ')}.`;
+    chat.tell(msg);
+    for (const c of chats.values()) if (c !== chat && c.items.length) c.tell(msg);
+    return paths;
   }
 
   async function changeBranch(chat, name, create) {
@@ -231,7 +328,7 @@ export function createHub(options = {}) {
       chat = next;
       chat.clients.add(ws);
       ws.send(JSON.stringify(chat.snapshot()));
-      if (!chat.busy) chat.start().catch((err) => chat.add({ type: 'error', text: err.message }));
+      if (!chat.busy) chat.start().catch((err) => chat.busy || chat.add({ type: 'error', text: err.message }));
     };
     const timer = setTimeout(() => authed || ws.close(4401, 'No token'), 5000);
     ws.on('close', () => {
@@ -252,7 +349,7 @@ export function createHub(options = {}) {
         if (m.t === 'new') join(openChat(null, m.agent ?? chat.agent));
         else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
         else if (m.t === 'open') {
-          if (!chats.has(m.id) && !Chat.restore(config, m.id)) throw new Error('That chat is no longer there.');
+          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns)) throw new Error('That chat is no longer there.');
           join(openChat(m.id));
         } else if (m.t === 'delete') deleteChat(m.id);
         else if (m.t === 'undelete') undeleteChat(m.id);
@@ -268,6 +365,27 @@ export function createHub(options = {}) {
         else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd) }));
         else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
         else if (m.t === 'commit') await gitAction(ws, () => commit(ws, chat, m));
+        else if (m.t === 'fileRead' || m.t === 'fileWrite' || m.t === 'revertTurn') {
+          const requestId = m.requestId;
+          const itemId = String(m.itemId ?? '');
+          const relPath = m.path !== undefined ? String(m.path) : undefined;
+          const send = (payload) => ws.readyState === 1 && ws.send(JSON.stringify(payload));
+          try {
+            // `chat` is passed as it is now: join() can move this socket to another chat before these finish.
+            if (m.t === 'fileRead') {
+              const { content, hash } = await readTurnFile(chat, itemId, relPath);
+              send({ t: 'fileData', requestId, itemId, path: relPath, content, hash });
+            } else if (m.t === 'fileWrite') {
+              const { hash } = await withGitLock(() => writeTurnFile(chat, itemId, relPath, m));
+              send({ t: 'fileSaved', requestId, itemId, path: relPath, hash });
+            } else {
+              const paths = await withGitLock(() => revertTurn(chat, itemId, m.paths));
+              send({ t: 'revertDone', requestId, itemId, paths });
+            }
+          } catch (err) {
+            send({ t: 'fileError', requestId, itemId, path: relPath, code: err.code ?? 'error', text: err.message });
+          }
+        }
       } catch (err) {
         fail(err);
         if (chat) ws.send(JSON.stringify({ t: 'status', busy: chat.busy, ready: Boolean(chat.ready), settings: chat.acp?.settings ?? [] }));

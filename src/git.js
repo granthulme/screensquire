@@ -1,14 +1,27 @@
 // Branches, commits and pushes for the project's repository.
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { parseHunks } from '../widget/diff.js';
 import { AcpAgent } from './acp.js';
 
 const MAX_DIFF = 60_000;
+export const MAX_TURN_FILES = 200;
+export const MAX_FILE_DIFF_BYTES = 16_000;
+export const MAX_TURN_DIFF_BYTES = 60_000;
+export const MAX_EDIT_BYTES = 256 * 1024;
 const MESSAGE_MS = 120_000;
 const LIKELY_SECRET = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519)|credentials[^/]*)$/i;
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export class GitOpError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
 
 function git(cwd, args, { input = '', env, ms = 30_000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -177,4 +190,438 @@ export async function askForMessage(spec, cwd, model, { stat, diff, recent }) {
   const text = reply.trim().replace(/^```[^\n]*\n([\s\S]*?)\n?```$/, '$1').trim().slice(0, 4000);
   if (!text) throw new Error('The agent returned no message, so nothing was committed. Type one and try again.');
   return text;
+}
+
+const toPosix = (p) => p.split(path.sep).join('/');
+const isInside = (target, base) => {
+  const rel = path.relative(base, target);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+const isInsideOrEqual = (target, base) => target === base || isInside(target, base);
+const safeLstat = (p) => {
+  try {
+    return lstatSync(p);
+  } catch {
+    return null;
+  }
+};
+
+async function withTempIndex(prefix, fn) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  const tmpIndex = path.join(dir, 'index');
+  const env = { GIT_INDEX_FILE: tmpIndex };
+  try {
+    return await fn({ tmpIndex, env });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export async function snapshotTree(cwd) {
+  const root = await attempt(cwd, ['rev-parse', '--show-toplevel']);
+  if (!root) return null;
+  return withTempIndex('screensquire-snap-', async ({ tmpIndex, env }) => {
+    const indexRel = await attempt(root, ['rev-parse', '--git-path', 'index']);
+    const realIndex = indexRel ? path.resolve(root, indexRel) : '';
+    let seeded = false;
+    if (realIndex && existsSync(realIndex)) {
+      try {
+        const st = statSync(realIndex);
+        copyFileSync(realIndex, tmpIndex);
+        utimesSync(tmpIndex, st.atime, st.mtime);
+        seeded = true;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+    }
+    if (!seeded) {
+      const hasHead = await attempt(root, ['rev-parse', '-q', '--verify', 'HEAD']);
+      if (hasHead) await git(root, ['read-tree', 'HEAD'], { env });
+    }
+    await git(root, ['add', '-A'], { env });
+    const tree = (await git(root, ['write-tree'], { env })).trim();
+    return { root, tree };
+  });
+}
+
+function parseRawZ(rawOut) {
+  const parts = rawOut.split('\0');
+  const map = new Map();
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i];
+    const filePath = parts[i + 1];
+    if (!meta || !filePath) continue;
+    const m = /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])/.exec(meta);
+    if (!m) continue;
+    map.set(filePath, { oldMode: m[1], newMode: m[2], oldSha: m[3], newSha: m[4], status: m[5], path: filePath });
+  }
+  return map;
+}
+
+function parseNumstatZ(numOut) {
+  const parts = numOut.split('\0');
+  const map = new Map();
+  for (const entry of parts) {
+    if (!entry) continue;
+    const tab1 = entry.indexOf('\t');
+    const tab2 = tab1 < 0 ? -1 : entry.indexOf('\t', tab1 + 1);
+    if (tab1 < 0 || tab2 < 0) continue;
+    const addStr = entry.slice(0, tab1);
+    const delStr = entry.slice(tab1 + 1, tab2);
+    const filePath = entry.slice(tab2 + 1);
+    const binary = addStr === '-' && delStr === '-';
+    map.set(filePath, {
+      additions: binary ? 0 : Number(addStr) || 0,
+      deletions: binary ? 0 : Number(delStr) || 0,
+      binary,
+    });
+  }
+  return map;
+}
+
+function hunkByteSize(hunk) {
+  let bytes = Buffer.byteLength(hunk.header, 'utf8');
+  for (const l of hunk.lines) bytes += Buffer.byteLength(l.text, 'utf8') + 2;
+  return bytes;
+}
+
+export async function diffTrees(root, before, after, { paths, maxFiles = MAX_TURN_FILES } = {}) {
+  if (before === after) return null;
+  const pathArgs = paths?.length ? ['--', ...paths] : [];
+  const [rawOut, numOut] = await Promise.all([
+    git(root, ['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-color', before, after, ...pathArgs]),
+    git(root, ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-color', before, after, ...pathArgs]),
+  ]);
+  const rawMap = parseRawZ(rawOut);
+  const numMap = parseNumstatZ(numOut);
+  const allPaths = [...rawMap.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (!allPaths.length) return null;
+
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  for (const p of allPaths) {
+    const num = numMap.get(p);
+    if (num) {
+      totalAdditions += num.additions;
+      totalDeletions += num.deletions;
+    }
+  }
+  const totalFiles = allPaths.length;
+  const filesTruncated = totalFiles > maxFiles;
+  const keptPaths = allPaths.slice(0, maxFiles);
+
+  let turnBytes = 0;
+  const files = [];
+  for (const filePath of keptPaths) {
+    const raw = rawMap.get(filePath);
+    const num = numMap.get(filePath) ?? { additions: 0, deletions: 0, binary: false };
+    const risky = LIKELY_SECRET.test(filePath);
+    const symlink = raw.newMode === '120000';
+    const submodule = raw.oldMode === '160000' || raw.newMode === '160000';
+    const binary = num.binary;
+    let hunks = [];
+    let truncated = false;
+
+    if (!risky && !binary && !submodule) {
+      if (turnBytes >= MAX_TURN_DIFF_BYTES) {
+        truncated = true;
+      } else {
+        const patch = await git(root, [
+          'diff', '--no-textconv', '--no-ext-diff', '--no-color', '--no-renames',
+          '--src-prefix=a/', '--dst-prefix=b/', '-U3', before, after, '--', filePath,
+        ]);
+        const parsed = parseHunks(patch);
+        let fileBytes = 0;
+        for (const h of parsed) {
+          const b = hunkByteSize(h);
+          if (fileBytes + b > MAX_FILE_DIFF_BYTES || turnBytes + b > MAX_TURN_DIFF_BYTES) {
+            truncated = true;
+            break;
+          }
+          hunks.push(h);
+          fileBytes += b;
+          turnBytes += b;
+        }
+      }
+    }
+
+    files.push({
+      path: filePath,
+      status: raw.status,
+      additions: num.additions,
+      deletions: num.deletions,
+      binary,
+      risky,
+      symlink,
+      submodule,
+      truncated,
+      hunks,
+    });
+  }
+
+  return { files, totalFiles, totalAdditions, totalDeletions, filesTruncated };
+}
+
+async function resolveRepoDirs(cwd) {
+  const root = await attempt(cwd, ['rev-parse', '--show-toplevel']);
+  if (!root) throw new GitOpError('unsupported', 'This project is not in a git repository.');
+  const realRoot = realpathSync(root);
+  const [gitDirRel, gitCommonRel] = await Promise.all([
+    git(root, ['rev-parse', '--git-dir']),
+    git(root, ['rev-parse', '--git-common-dir']),
+  ]);
+  const gitDir = realpathSync(path.resolve(root, gitDirRel.trim()));
+  const gitCommonDir = realpathSync(path.resolve(root, gitCommonRel.trim()));
+  return { root, realRoot, gitDir, gitCommonDir };
+}
+
+function validateRepoPath(dirs, relPath, { requireRealAncestors = false } = {}) {
+  if (typeof relPath !== 'string' || !relPath || relPath.includes('\0') || path.isAbsolute(relPath)) {
+    throw new GitOpError('unsupported', 'Invalid file path.');
+  }
+  const normalized = toPosix(relPath);
+  const segs = normalized.split('/');
+  if (segs.some((s) => s === '' || s === '.' || s === '..' || s === '.git')) {
+    throw new GitOpError('unsupported', 'Invalid file path.');
+  }
+  const candidate = path.resolve(dirs.realRoot, relPath);
+  if (!isInside(candidate, dirs.realRoot) || isInsideOrEqual(candidate, dirs.gitDir) || isInsideOrEqual(candidate, dirs.gitCommonDir)) {
+    throw new GitOpError('unsupported', 'Path is outside the repository.');
+  }
+
+  // Walk upward to the nearest existing ancestor and verify containment.
+  const ancestors = [];
+  let cur = path.dirname(candidate);
+  while (isInside(cur, dirs.realRoot)) {
+    ancestors.push(cur);
+    cur = path.dirname(cur);
+  }
+  let nearest = dirs.realRoot;
+  for (const a of ancestors) {
+    const st = safeLstat(a);
+    if (st) {
+      if (requireRealAncestors && !st.isDirectory()) {
+        throw new GitOpError('conflict', `Cannot restore "${normalized}" because an ancestor path is not a directory.`);
+      }
+      if (nearest === dirs.realRoot) nearest = a;
+    }
+  }
+  const realNearest = realpathSync(nearest);
+  if (!isInsideOrEqual(realNearest, dirs.realRoot) || isInsideOrEqual(realNearest, dirs.gitDir) || isInsideOrEqual(realNearest, dirs.gitCommonDir)) {
+    throw new GitOpError('unsupported', 'Path resolves outside the repository.');
+  }
+  return { candidate, relPath: normalized };
+}
+
+async function resolveSafeRepoFile(cwd, relPath) {
+  const dirs = await resolveRepoDirs(cwd);
+  const { candidate, relPath: normalized } = validateRepoPath(dirs, relPath);
+  if (LIKELY_SECRET.test(normalized)) {
+    throw new GitOpError('unsupported', 'Files that look like secrets cannot be edited inline.');
+  }
+  const st = safeLstat(candidate);
+  if (!st) throw new GitOpError('not_found', `File "${normalized}" was not found.`);
+  if (st.isDirectory()) throw new GitOpError('unsupported', 'Directories cannot be edited inline.');
+  let realPath;
+  try {
+    realPath = realpathSync(candidate);
+  } catch {
+    throw new GitOpError('unsupported', 'Broken symlinks cannot be edited inline.');
+  }
+  if (!isInside(realPath, dirs.realRoot) || isInsideOrEqual(realPath, dirs.gitDir) || isInsideOrEqual(realPath, dirs.gitCommonDir)) {
+    throw new GitOpError('unsupported', 'Path resolves outside the repository.');
+  }
+  const realRel = toPosix(path.relative(dirs.realRoot, realPath));
+  if (LIKELY_SECRET.test(realRel)) {
+    throw new GitOpError('unsupported', 'Files that look like secrets cannot be edited inline.');
+  }
+  if (st.isSymbolicLink()) {
+    throw new GitOpError('unsupported', 'Symlinks cannot be edited inline.');
+  }
+  return { dirs, root: dirs.realRoot, absPath: candidate, relPath: normalized };
+}
+
+async function assertTreeExists(root, sha) {
+  if (!sha || !/^[0-9a-f]{7,64}$/i.test(sha)) {
+    throw new GitOpError('unavailable', "This turn's saved git snapshot is no longer available.");
+  }
+  try {
+    await git(root, ['cat-file', '-e', `${sha}^{tree}`]);
+  } catch {
+    throw new GitOpError('unavailable', "This turn's saved git snapshot is no longer available.");
+  }
+}
+
+async function lsTreeEntries(root, treeSha, paths) {
+  const out = await git(root, ['ls-tree', '-z', treeSha, '--', ...paths]);
+  const map = new Map();
+  for (const entry of out.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, type, sha] = entry.slice(0, tab).split(' ');
+    const p = entry.slice(tab + 1);
+    map.set(p, { mode, type, sha });
+  }
+  return map;
+}
+
+async function checkMatchesAfter(dirs, afterTree, paths) {
+  await assertTreeExists(dirs.realRoot, afterTree);
+  for (const p of paths) validateRepoPath(dirs, p);
+  const now = await snapshotTree(dirs.realRoot);
+  if (!now) throw new GitOpError('unavailable', 'Could not inspect the repository.');
+  const rawOut = await git(dirs.realRoot, [
+    'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-color', afterTree, now.tree, '--', ...paths,
+  ]);
+  const stale = new Set(parseRawZ(rawOut).keys());
+  const afterEntries = await lsTreeEntries(dirs.realRoot, afterTree, paths);
+  for (const p of paths) {
+    const entry = afterEntries.get(p);
+    if (!entry || entry.type !== 'blob') {
+      if (safeLstat(path.resolve(dirs.realRoot, p))) stale.add(p);
+    }
+  }
+  if (stale.size > 0) {
+    throw new GitOpError('conflict', `Changed since this turn: ${[...stale].join(', ')}.`);
+  }
+}
+
+export async function readFileForEdit(cwd, relPath, { before, after }) {
+  const { dirs, root, absPath, relPath: normalized } = await resolveSafeRepoFile(cwd, relPath);
+  await assertTreeExists(root, before);
+  await checkMatchesAfter(dirs, after, [normalized]);
+  const buf = readFileSync(absPath);
+  if (buf.length > MAX_EDIT_BYTES) {
+    throw new GitOpError('unsupported', 'File is too large to edit inline.');
+  }
+  if (buf.includes(0)) {
+    throw new GitOpError('unsupported', 'Binary files cannot be edited inline.');
+  }
+  let content;
+  try {
+    content = UTF8_STRICT.decode(buf);
+  } catch {
+    throw new GitOpError('unsupported', 'Only UTF-8 text files can be edited inline.');
+  }
+  const hash = createHash('sha256').update(buf).digest('hex');
+  return { path: normalized, content, hash };
+}
+
+export async function writeFileEdit(cwd, relPath, { content, expectedHash, before, after }) {
+  const { dirs, root, absPath, relPath: normalized } = await resolveSafeRepoFile(cwd, relPath);
+  await assertTreeExists(root, before);
+  await assertTreeExists(root, after);
+  const newBuf = Buffer.from(content, 'utf8');
+  if (newBuf.length > MAX_EDIT_BYTES) {
+    throw new GitOpError('unsupported', 'File is too large to edit inline.');
+  }
+  const currentHash = createHash('sha256').update(readFileSync(absPath)).digest('hex');
+  if (currentHash !== expectedHash) {
+    throw new GitOpError('conflict', 'This file changed on disk since you opened it. Reload and try again.');
+  }
+  await checkMatchesAfter(dirs, after, [normalized]);
+  const afterEntry = (await lsTreeEntries(root, after, [normalized])).get(normalized);
+  if (!afterEntry || afterEntry.type !== 'blob' || afterEntry.mode === '120000' || afterEntry.mode === '160000') {
+    throw new GitOpError('unsupported', 'This file cannot be edited inline.');
+  }
+
+  // Prepare git blob, updated after-tree, and refreshed diff before touching disk.
+  const blobSha = (await git(root, ['hash-object', '-w', '--stdin', `--path=${normalized}`], { input: content })).trim();
+  const newAfter = await withTempIndex('screensquire-edit-', async ({ env }) => {
+    await git(root, ['read-tree', after], { env });
+    await git(root, ['update-index', '--cacheinfo', `${afterEntry.mode},${blobSha},${normalized}`], { env });
+    return (await git(root, ['write-tree'], { env })).trim();
+  });
+  const refreshed = await diffTrees(root, before, newAfter, { paths: [normalized] });
+  const file = refreshed?.files[0] ?? {
+    path: normalized,
+    status: 'M',
+    additions: 0,
+    deletions: 0,
+    binary: false,
+    risky: false,
+    symlink: false,
+    submodule: false,
+    truncated: false,
+    hunks: [],
+  };
+
+  // Re-check disk hash right before writing.
+  const recheckHash = createHash('sha256').update(readFileSync(absPath)).digest('hex');
+  if (recheckHash !== expectedHash) {
+    throw new GitOpError('conflict', 'This file changed on disk since you opened it. Reload and try again.');
+  }
+  writeFileSync(absPath, newBuf);
+  const hash = createHash('sha256').update(newBuf).digest('hex');
+  return { path: normalized, hash, after: newAfter, file };
+}
+
+export async function revertPaths(cwd, { before, after, paths, statuses = new Map() }) {
+  const dirs = await resolveRepoDirs(cwd);
+  if (!Array.isArray(paths) || !paths.length) {
+    throw new GitOpError('unsupported', 'No files selected to revert.');
+  }
+  const normalizedPaths = paths.map((p) => validateRepoPath(dirs, p).relPath);
+  await assertTreeExists(dirs.realRoot, before);
+  await assertTreeExists(dirs.realRoot, after);
+  await checkMatchesAfter(dirs, after, normalizedPaths);
+
+  const beforeEntries = await lsTreeEntries(dirs.realRoot, before, normalizedPaths);
+  const restorePaths = [];
+  const restoreShas = [];
+  const deletePaths = [];
+
+  for (const p of normalizedPaths) {
+    const entry = beforeEntries.get(p);
+    if (entry) {
+      if (entry.mode === '160000' || entry.type !== 'blob') {
+        throw new GitOpError('unsupported', `Cannot revert "${p}" automatically.`);
+      }
+      restorePaths.push(p);
+      restoreShas.push(entry.sha);
+    } else {
+      if (statuses.get(p) !== 'A') {
+        throw new GitOpError('unavailable', `Cannot revert "${p}" because its earlier version is unavailable.`);
+      }
+      deletePaths.push(p);
+    }
+  }
+
+  // Pre-checkout safety checks for every restore path before touching disk.
+  for (const p of restorePaths) {
+    validateRepoPath(dirs, p, { requireRealAncestors: true });
+    const st = safeLstat(path.resolve(dirs.realRoot, p));
+    if (st?.isDirectory()) {
+      throw new GitOpError('conflict', `Cannot revert "${p}" because a directory now exists at that path.`);
+    }
+  }
+
+  // Verify every referenced blob exists before touching disk.
+  if (restoreShas.length) {
+    const checkOut = await git(dirs.realRoot, ['cat-file', '--batch-check'], {
+      input: `${restoreShas.join('\n')}\n`,
+    });
+    if (checkOut.split('\n').some((l) => l.endsWith(' missing'))) {
+      throw new GitOpError('unavailable', "This turn's saved git objects are no longer available.");
+    }
+    await withTempIndex('screensquire-revert-', async ({ env }) => {
+      await git(dirs.realRoot, ['read-tree', before], { env });
+      await git(dirs.realRoot, ['checkout-index', '-f', '-z', '--stdin'], {
+        env,
+        input: `${restorePaths.join('\0')}\0`,
+      });
+    });
+  }
+
+  for (const p of deletePaths) {
+    const abs = path.resolve(dirs.realRoot, p);
+    const st = safeLstat(abs);
+    if (st?.isDirectory()) {
+      throw new GitOpError('conflict', `Cannot remove "${p}" because a directory now exists at that path.`);
+    }
+    if (st) rmSync(abs, { force: true });
+  }
+
+  return { reverted: normalizedPaths };
 }

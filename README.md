@@ -119,7 +119,13 @@ These shortcuts work while the page or the chat window has focus. For a game or 
 
 The side panel button at the left of the header lists this project's earlier chats, and the box grows sideways to make room. In a small window the list covers the chat instead. Search looks through titles and messages. Pick a chat to go on with it; the agent remembers it if it can resume sessions, and the chat says so if not.
 
-Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores. A deleted chat can be restored with **Undo** while the list is open. Its captures stay in `.screensquire/captures/`.
+Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores (including bounded diff hunks for changed files, excluding files that look like secrets). A deleted chat can be restored with **Undo** while the list is open. Its captures stay in `.screensquire/captures/`.
+
+## Reviewing, editing and reverting changes
+
+In a git project, each turn that edits files adds a collapsible changes card to the chat. Expand a file to inspect its diff, or click **Edit** on a hunk to tweak small UTF-8 text changes straight to disk (with live HMR and a coalesced note to the agent on the next prompt).
+
+Click **Revert** on a file or **Revert all** on the card to restore files to their state before that turn without disturbing your git staging area. Revert applies to git projects only: gitignored files and submodules are excluded, revert is disabled when turns from two chats overlap or (for **Revert all**) when a turn exceeds the file-list cap, and revert is refused if a file changed after that turn, switched between file and directory, or if git has garbage-collected the snapshot.
 
 ## Branches and commits
 

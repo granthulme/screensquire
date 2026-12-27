@@ -1,5 +1,6 @@
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
 import { collect, startRecording } from './context.js';
+import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
@@ -160,9 +161,53 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .seg button{padding:4px 10px;font-size:13px}.seg button[aria-pressed=true]{background:var(--act);color:#1b1505}
 .pair{padding:16px;display:flex;flex-direction:column;gap:10px}.pair input{background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:16px;width:100%}
 .pair p{margin:0}
+.changes{border:1px solid var(--line);border-radius:8px;background:var(--deep);overflow:hidden;font-size:12.5px}
+.changes-head{display:flex;align-items:center;gap:6px;padding:7px 9px;background:var(--soft);border-bottom:1px solid var(--line)}
+.changes-head strong{font-weight:600;color:var(--text)}
+.changes-counts{display:inline-flex;gap:5px;font:12px ui-monospace,monospace}.c-add{color:#4ade80}.c-del{color:#f87171}
+.root[data-theme=light] .c-add{color:#15803d}.root[data-theme=light] .c-del{color:#b91c1c}
+.changes-head .btn{margin-left:auto;padding:3px 8px;font-size:12px}
+.changes-note{padding:6px 9px;color:var(--dim);border-bottom:1px solid var(--line);font-size:12px}
+.changes-err{padding:6px 9px;color:var(--bad);border-bottom:1px solid var(--line);font-size:12px}
+.chg-file{border-bottom:1px solid var(--line)}.chg-file:last-child{border-bottom:0}
+.chg-file>summary{list-style:none;display:flex;align-items:center;gap:6px;padding:6px 9px;cursor:pointer;user-select:none}
+.chg-file>summary::-webkit-details-marker{display:none}
+.chg-file>summary:hover{background:var(--soft)}
+.chg-st{font:600 11px ui-monospace,monospace;width:14px;text-align:center;flex:none;color:var(--dim)}
+.chg-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px ui-monospace,monospace;color:var(--text)}
+.chg-tag{font-size:11px;color:var(--dim);flex:none}.chg-tag.ok{color:#4ade80}.root[data-theme=light] .chg-tag.ok{color:#15803d}
+.chg-file>summary .btn{padding:2px 7px;font-size:11.5px;flex:none}
+.chg-body{border-top:1px solid var(--line);background:var(--bg)}
+.chg-msg{padding:7px 9px;color:var(--dim);font-size:12px}
+.chg-hunk{border-bottom:1px solid var(--line)}.chg-hunk:last-child{border-bottom:0}
+.chg-hunk-head{display:flex;align-items:center;gap:6px;padding:4px 8px;background:var(--soft);color:var(--dim);font:11.5px ui-monospace,monospace}
+.chg-hunk-head span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chg-hunk-head .btn{padding:2px 7px;font-size:11px;flex:none}
+.chg-lines{margin:0;padding:4px 0;border:0;border-radius:0;background:transparent;max-height:240px;font:11.5px/1.45 ui-monospace,monospace;white-space:pre;overflow:auto}
+.chg-lines div{padding:0 8px}
+.chg-lines .l-add{background:rgba(74,222,128,.12)}.chg-lines .l-del{background:rgba(248,113,113,.14)}
+.root[data-theme=light] .chg-lines .l-add{background:rgba(22,163,74,.12)}.root[data-theme=light] .chg-lines .l-del{background:rgba(220,38,38,.12)}
+.chg-edit{padding:8px;display:flex;flex-direction:column;gap:6px;background:var(--bg)}
+.chg-edit textarea{font:12px/1.45 ui-monospace,monospace;min-height:72px;max-height:220px;white-space:pre;overflow:auto}
+.chg-edit .row{align-items:center}
+.chg-edit .error{font-size:12px;margin:0}
 `;
 
 const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null };
+const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
+const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
+const HUNK_GONE = 'This hunk no longer exists.';
+let fileReqSeq = 0;
+const nextFileReqId = () => `f-${++fileReqSeq}-${Date.now()}`;
+const uiFor = (chatId, itemId) => {
+  const key = `${chatId ?? ''}:${itemId}`;
+  let u = diffUi.get(key);
+  if (!u) {
+    u = { expanded: new Set(), editors: new Map(), saved: new Map(), cardError: null, reverting: new Set() };
+    diffUi.set(key, u);
+  }
+  return u;
+};
 let prefs = cleanPrefs(JSON.parse(load(localStorage, 'prefs') ?? 'null')); // a copy, until the hub answers
 let unsaved = false;
 let ws = null;
@@ -389,6 +434,27 @@ async function connect() {
     ws = null;
     state.ready = false;
     if (sheet?.go.disabled) sheet.done('The connection was lost. Check the branch and log before trying again.');
+    const affected = new Set();
+    for (const [reqId, req] of pendingFileReqs) {
+      pendingFileReqs.delete(reqId);
+      const u = diffUi.get(`${req.chatId}:${req.itemId}`);
+      if (!u) continue;
+      if (req.kind === 'revert') {
+        u.reverting.clear();
+        u.cardError = 'Connection lost. Try again when reconnected.';
+      } else {
+        const ed = u.editors.get(req.path);
+        if (ed) {
+          ed.saving = false;
+          ed.loading = false;
+          ed.error = 'Connection lost. Try again when reconnected.';
+        } else {
+          u.cardError = 'Connection lost. Try again when reconnected.';
+        }
+      }
+      if (req.chatId === state.chat) affected.add(req.itemId);
+    }
+    for (const id of affected) rerenderChangeCard(id);
     renderBar();
     if (e.code === 4401) {
       keep(localStorage, 'token', null);
@@ -434,8 +500,98 @@ function receive(m) {
     const isNew = m.i >= state.items.length;
     state.items[m.i] = m.item;
     if (isNew && state.items.length === 1) log.replaceChildren();
-    const el = renderItem(m.item);
-    stick(() => (log.children[m.i] ? log.children[m.i].replaceWith(el) : log.append(el)));
+    if (m.item?.type === 'changes' && log.children[m.i]) {
+      stick(() => replaceItemPreservingFocus(m.i, m.item));
+    } else {
+      const el = renderItem(m.item);
+      stick(() => (log.children[m.i] ? log.children[m.i].replaceWith(el) : log.append(el)));
+    }
+  } else if (m.t === 'fileData') {
+    const req = pendingFileReqs.get(m.requestId);
+    pendingFileReqs.delete(m.requestId);
+    if (!req) return;
+    const u = uiFor(req.chatId, req.itemId);
+    const item = state.chat === req.chatId ? state.items.find((x) => x.type === 'changes' && x.id === req.itemId) : null;
+    const file = item?.files?.find((f) => f.path === m.path);
+    if (!item || !file) return;
+    const hunk = file.hunks?.[req.hunkIndex];
+    if (!hunk) {
+      const ed = u.editors.get(m.path);
+      if (!ed) u.cardError = `${m.path}: ${HUNK_GONE}`;
+      else if (!ed.saving) Object.assign(ed, { conflict: true, error: HUNK_GONE });
+      rerenderChangeCard(req.itemId);
+      return;
+    }
+    const extracted = extractHunkForEdit(m.content, hunk);
+    if (!extracted.ok) {
+      u.editors.delete(m.path);
+      u.cardError = `${m.path}: Changed since this turn — reload or edit in your IDE.`;
+      rerenderChangeCard(req.itemId);
+      return;
+    }
+    u.cardError = null;
+    u.saved.delete(m.path);
+    u.editors.set(m.path, {
+      hunkIndex: req.hunkIndex,
+      originalHunkText: extracted.text,
+      fileContent: m.content,
+      fileHash: m.hash,
+      draftText: extracted.text,
+      loading: false,
+      saving: false,
+      error: null,
+      conflict: false,
+    });
+    u.expanded.add(m.path);
+    rerenderChangeCard(req.itemId, m.path);
+  } else if (m.t === 'fileSaved') {
+    const req = pendingFileReqs.get(m.requestId);
+    pendingFileReqs.delete(m.requestId);
+    const chatId = req?.chatId ?? state.chat;
+    const itemId = m.itemId ?? req?.itemId;
+    if (!itemId) return;
+    const u = uiFor(chatId, itemId);
+    u.editors.delete(m.path);
+    u.cardError = null;
+    u.saved.set(m.path, 'Saved');
+    if (chatId === state.chat) rerenderChangeCard(itemId);
+  } else if (m.t === 'revertDone') {
+    const req = pendingFileReqs.get(m.requestId);
+    pendingFileReqs.delete(m.requestId);
+    const chatId = req?.chatId ?? state.chat;
+    const itemId = m.itemId ?? req?.itemId;
+    if (!itemId) return;
+    const u = uiFor(chatId, itemId);
+    u.reverting.delete('*');
+    for (const p of m.paths ?? []) {
+      u.reverting.delete(p);
+      u.editors.delete(p);
+      u.saved.delete(p);
+    }
+    u.cardError = null;
+    if (chatId === state.chat) rerenderChangeCard(itemId);
+  } else if (m.t === 'fileError') {
+    const req = pendingFileReqs.get(m.requestId);
+    pendingFileReqs.delete(m.requestId);
+    const chatId = req?.chatId ?? state.chat;
+    const itemId = m.itemId ?? req?.itemId;
+    if (!itemId) return flash(m.text);
+    const u = uiFor(chatId, itemId);
+    if (req?.kind === 'revert') {
+      u.reverting.delete('*');
+      if (m.path) u.reverting.delete(m.path);
+      else u.reverting.clear();
+      u.cardError = m.text;
+    } else if (m.path && u.editors.has(m.path)) {
+      const ed = u.editors.get(m.path);
+      ed.saving = false;
+      ed.loading = false;
+      ed.error = m.text;
+      ed.conflict = m.code === 'conflict';
+    } else {
+      u.cardError = m.text;
+    }
+    if (chatId === state.chat) rerenderChangeCard(itemId);
   } else if (m.t === 'append') {
     state.items[m.i].text += m.text;
     stick(() => log.children[m.i]?.replaceWith(renderItem(state.items[m.i], log.children[m.i])));
@@ -543,9 +699,316 @@ function renderItem(item, old) {
     }
     case 'notice':
       return h('div', { className: 'notice', style: 'white-space:pre-wrap' }, ...inline(item.text));
+    case 'changes':
+      return renderChanges(item);
     default:
       return h('div', { className: 'error', textContent: item.text });
   }
+}
+
+function replaceItemPreservingFocus(index, item, focusEditPath = null) {
+  const oldEl = log.children[index];
+  let savedFocus = null;
+  const active = shadow.activeElement;
+  if (oldEl && active?.tagName === 'TEXTAREA' && active.dataset.editPath && oldEl.contains(active)) {
+    savedFocus = {
+      path: active.dataset.editPath,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      scrollTop: active.scrollTop,
+    };
+  }
+  const nextEl = renderItem(item);
+  if (oldEl) oldEl.replaceWith(nextEl);
+  else log.append(nextEl);
+  const targetPath = focusEditPath ?? savedFocus?.path;
+  if (targetPath) {
+    const ta = [...nextEl.querySelectorAll('textarea[data-edit-path]')].find((el) => el.dataset.editPath === targetPath);
+    if (ta) {
+      ta.focus({ preventScroll: true });
+      if (savedFocus && savedFocus.path === targetPath) {
+        ta.setSelectionRange(savedFocus.start, savedFocus.end);
+        ta.scrollTop = savedFocus.scrollTop;
+      }
+    }
+  }
+}
+
+function rerenderChangeCard(itemId, focusEditPath = null) {
+  const i = state.items.findIndex((x) => x.type === 'changes' && x.id === itemId);
+  if (i < 0) return;
+  replaceItemPreservingFocus(i, state.items[i], focusEditPath);
+}
+
+function syncChangeCards() {
+  const off = state.busy || ws?.readyState !== 1;
+  for (const card of log.querySelectorAll('.changes[data-item-id]')) {
+    const itemId = card.dataset.itemId;
+    const item = state.items.find((x) => x.type === 'changes' && x.id === itemId);
+    if (!item) continue;
+    const u = uiFor(state.chat, itemId);
+    for (const btn of card.querySelectorAll('button[data-changes-action]')) {
+      const action = btn.dataset.changesAction;
+      const p = btn.dataset.path;
+      if (action === 'revert-all') {
+        const anyLeft = item.files.some((f) => !f.submodule && !(item.reverted ?? []).includes(f.path));
+        btn.disabled = off || item.shared || item.filesTruncated || u.reverting.size > 0 || u.editors.size > 0 || !anyLeft;
+      } else if (action === 'revert-file') {
+        const isRev = (item.reverted ?? []).includes(p);
+        btn.disabled = off || item.shared || isRev || u.reverting.has('*') || u.reverting.has(p) || u.editors.has(p);
+      } else if (action === 'edit-hunk') {
+        btn.disabled = off || u.reverting.has('*') || u.reverting.has(p) || u.editors.has(p);
+      } else if (action === 'save-hunk') {
+        const ed = u.editors.get(p);
+        btn.disabled = off || !ed || ed.saving || ed.conflict;
+      } else if (action === 'reload-hunk') {
+        btn.disabled = off;
+      }
+    }
+  }
+}
+
+function requestHunkEdit(item, filePath, hunkIndex) {
+  const u = uiFor(state.chat, item.id);
+  const requestId = nextFileReqId();
+  pendingFileReqs.set(requestId, { chatId: state.chat, itemId: item.id, path: filePath, hunkIndex, kind: 'read' });
+  u.cardError = null;
+  if (!post({ t: 'fileRead', requestId, itemId: item.id, path: filePath })) {
+    pendingFileReqs.delete(requestId);
+    u.cardError = 'Not connected to the ScreenSquire hub.';
+    rerenderChangeCard(item.id);
+  }
+}
+
+function saveHunkEdit(item, file, ed) {
+  const hunk = file.hunks[ed.hunkIndex];
+  if (!hunk) return;
+  const spliced = applyHunkEdit(ed.fileContent, hunk, ed.draftText);
+  if (!spliced.ok) {
+    ed.conflict = true;
+    ed.error = 'This hunk changed — copy your text or Reload/Cancel.';
+    rerenderChangeCard(item.id);
+    return;
+  }
+  const requestId = nextFileReqId();
+  ed.saving = true;
+  ed.error = null;
+  pendingFileReqs.set(requestId, { chatId: state.chat, itemId: item.id, path: file.path, hunkIndex: ed.hunkIndex, kind: 'write' });
+  if (!post({ t: 'fileWrite', requestId, itemId: item.id, path: file.path, content: spliced.content, hash: ed.fileHash })) {
+    pendingFileReqs.delete(requestId);
+    ed.saving = false;
+    ed.error = 'Not connected to the ScreenSquire hub.';
+    rerenderChangeCard(item.id);
+    return;
+  }
+  rerenderChangeCard(item.id);
+}
+
+function requestRevert(item, paths) {
+  const u = uiFor(state.chat, item.id);
+  const requestId = nextFileReqId();
+  u.cardError = null;
+  if (paths) paths.forEach((p) => u.reverting.add(p));
+  else u.reverting.add('*');
+  pendingFileReqs.set(requestId, { chatId: state.chat, itemId: item.id, path: paths?.length === 1 ? paths[0] : undefined, kind: 'revert' });
+  const msg = paths ? { t: 'revertTurn', requestId, itemId: item.id, paths } : { t: 'revertTurn', requestId, itemId: item.id };
+  if (!post(msg)) {
+    pendingFileReqs.delete(requestId);
+    u.reverting.clear();
+    u.cardError = 'Not connected to the ScreenSquire hub.';
+  }
+  rerenderChangeCard(item.id);
+}
+
+function renderHunkEditor(item, file, ed, { canReload }) {
+  const off = state.busy || ws?.readyState !== 1;
+  const cancel = () => {
+    uiFor(state.chat, item.id).editors.delete(file.path);
+    rerenderChangeCard(item.id);
+  };
+  const ta = h('textarea', {
+    value: ed.draftText,
+    'aria-label': `Edit ${file.path} hunk ${ed.hunkIndex + 1}`,
+    oninput: () => {
+      ed.draftText = ta.value;
+    },
+    onkeydown: (e) => {
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
+        e.preventDefault();
+        if (!ed.saving && !ed.conflict) saveHunkEdit(item, file, ed);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancel();
+      }
+    },
+  });
+  ta.dataset.editPath = file.path;
+  const saveBtn = h('button', {
+    type: 'button',
+    className: 'btn main',
+    textContent: ed.saving ? 'Saving…' : 'Save',
+    disabled: off || ed.saving || ed.conflict,
+    onclick: () => saveHunkEdit(item, file, ed),
+  });
+  saveBtn.dataset.changesAction = 'save-hunk';
+  saveBtn.dataset.path = file.path;
+  const cancelBtn = h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: cancel });
+  let reloadBtn = null;
+  if (ed.conflict && canReload) {
+    reloadBtn = h('button', {
+      type: 'button',
+      className: 'btn',
+      textContent: 'Reload',
+      disabled: off,
+      onclick: () => requestHunkEdit(item, file.path, ed.hunkIndex),
+    });
+    reloadBtn.dataset.changesAction = 'reload-hunk';
+    reloadBtn.dataset.path = file.path;
+  }
+  return h('div', { className: 'chg-edit' },
+    ta,
+    ed.error ? h('div', { className: 'error', role: 'alert', textContent: ed.error }) : null,
+    h('div', { className: 'row' }, saveBtn, reloadBtn, cancelBtn));
+}
+
+function renderChanges(item) {
+  const u = uiFor(state.chat, item.id);
+  const off = state.busy || ws?.readyState !== 1;
+  const revertedSet = new Set(item.reverted ?? []);
+  const totalFiles = item.totalFiles ?? item.files.length;
+  const totalAdd = item.totalAdditions ?? item.files.reduce((a, f) => a + (f.additions ?? 0), 0);
+  const totalDel = item.totalDeletions ?? item.files.reduce((a, f) => a + (f.deletions ?? 0), 0);
+  const anyRevertible = item.files.some((f) => !f.submodule && !revertedSet.has(f.path));
+
+  const revertAllBtn = h('button', {
+    type: 'button',
+    className: 'btn',
+    textContent: u.reverting.has('*') ? 'Reverting…' : 'Revert all',
+    disabled: off || item.shared || item.filesTruncated || u.reverting.size > 0 || u.editors.size > 0 || !anyRevertible,
+    onclick: () => requestRevert(item, null),
+  });
+  revertAllBtn.dataset.changesAction = 'revert-all';
+
+  const fileRows = item.files.map((file) => {
+    const isReverted = revertedSet.has(file.path);
+    const ed = u.editors.get(file.path);
+    const canEdit = !file.risky && !file.binary && !file.symlink && !file.submodule && !file.truncated && file.status !== 'D' && !isReverted;
+    // Not while saving: the updated card arrives before `fileSaved`, and the user's own edit is no conflict.
+    if (ed && !ed.saving) {
+      const curHunk = file.hunks?.[ed.hunkIndex];
+      let problem = null;
+      if (!curHunk) problem = `${HUNK_GONE} Copy your text, then Cancel.`;
+      else if (!canEdit) problem = 'This file can no longer be edited here. Copy your text, then Cancel.';
+      else if (hunkNewSideText(curHunk) !== ed.originalHunkText) problem = 'This hunk changed — copy your text or Reload/Cancel.';
+      if (problem) Object.assign(ed, { conflict: true, error: problem });
+    }
+
+    const savedLabel = u.saved.get(file.path);
+    const tag = isReverted
+      ? h('span', { className: 'chg-tag', textContent: 'reverted' })
+      : savedLabel
+        ? h('span', { className: 'chg-tag ok', textContent: savedLabel })
+        : file.risky
+          ? h('span', { className: 'chg-tag', textContent: 'secret' })
+          : file.submodule
+            ? h('span', { className: 'chg-tag', textContent: 'Submodule: not reverted' })
+            : file.binary
+              ? h('span', { className: 'chg-tag', textContent: 'binary' })
+              : h('span', { className: 'changes-counts' },
+                  file.additions ? h('span', { className: 'c-add', textContent: `+${file.additions}` }) : null,
+                  file.deletions ? h('span', { className: 'c-del', textContent: `−${file.deletions}` }) : null);
+
+    let revertFileBtn = null;
+    if (!item.shared && !file.submodule && !isReverted) {
+      revertFileBtn = h('button', {
+        type: 'button',
+        className: 'btn',
+        textContent: u.reverting.has(file.path) ? 'Reverting…' : 'Revert',
+        disabled: off || u.reverting.has('*') || u.reverting.has(file.path) || u.editors.has(file.path),
+        onclick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          requestRevert(item, [file.path]);
+        },
+      });
+      revertFileBtn.dataset.changesAction = 'revert-file';
+      revertFileBtn.dataset.path = file.path;
+    }
+
+    const bodyNodes = [];
+    let editorShown = false;
+    if (file.risky) bodyNodes.push(h('div', { className: 'chg-msg', textContent: 'Diff hidden because this file may contain secrets.' }));
+    else if (file.submodule) bodyNodes.push(h('div', { className: 'chg-msg', textContent: 'Submodule: not reverted.' }));
+    else if (file.binary) bodyNodes.push(h('div', { className: 'chg-msg', textContent: 'Binary file — diff not shown.' }));
+    else if (!file.hunks?.length && !file.truncated) bodyNodes.push(h('div', { className: 'chg-msg', textContent: 'No text changes.' }));
+    else {
+      file.hunks.forEach((hunk, hunkIdx) => {
+        const isEditingThis = ed && ed.hunkIndex === hunkIdx;
+        let editBtn = null;
+        if (canEdit && !isEditingThis) {
+          editBtn = h('button', {
+            type: 'button',
+            className: 'btn',
+            textContent: 'Edit',
+            disabled: off || u.reverting.has('*') || u.reverting.has(file.path) || u.editors.has(file.path),
+            onclick: () => requestHunkEdit(item, file.path, hunkIdx),
+          });
+          editBtn.dataset.changesAction = 'edit-hunk';
+          editBtn.dataset.path = file.path;
+        }
+        const hunkHead = h('div', { className: 'chg-hunk-head' }, h('span', { textContent: hunk.header, title: hunk.header }), editBtn);
+
+        let hunkContent;
+        if (isEditingThis) {
+          hunkContent = renderHunkEditor(item, file, ed, { canReload: canEdit });
+          editorShown = true;
+        } else {
+          hunkContent = h('pre', { className: 'chg-lines' }, ...hunk.lines.map((l) =>
+            h('div', {
+              className: l.kind === '+' ? 'l-add' : l.kind === '-' ? 'l-del' : '',
+              textContent: `${l.kind}${l.text}`,
+            })));
+        }
+        bodyNodes.push(h('div', { className: 'chg-hunk' }, hunkHead, hunkContent));
+      });
+      if (file.truncated) {
+        bodyNodes.push(h('div', { className: 'chg-msg', textContent: 'Diff truncated — open in your editor to view or edit the full file.' }));
+      }
+    }
+    // Its hunk is gone, but the draft must stay visible and closable.
+    if (ed && !editorShown) bodyNodes.push(renderHunkEditor(item, file, ed, { canReload: false }));
+
+    const details = h('details', {
+      className: 'chg-file',
+      open: u.expanded.has(file.path),
+      ontoggle: () => {
+        if (details.open) u.expanded.add(file.path);
+        else u.expanded.delete(file.path);
+      },
+    },
+    h('summary', {},
+      h('span', { className: 'chg-st', textContent: file.status }),
+      h('span', { className: 'chg-path', textContent: file.path, title: file.path }),
+      tag,
+      revertFileBtn),
+    h('div', { className: 'chg-body' }, ...bodyNodes));
+    return details;
+  });
+
+  const moreCount = item.filesTruncated ? totalFiles - item.files.length : 0;
+  const card = h('div', { className: 'changes' },
+    h('div', { className: 'changes-head' },
+      h('strong', { textContent: `${totalFiles} ${totalFiles === 1 ? 'file' : 'files'} changed` }),
+      h('span', { className: 'changes-counts' },
+        totalAdd ? h('span', { className: 'c-add', textContent: `+${totalAdd}` }) : null,
+        totalDel ? h('span', { className: 'c-del', textContent: `−${totalDel}` }) : null),
+      revertAllBtn),
+    item.shared ? h('div', { className: 'changes-note', textContent: 'Includes changes from another chat — revert disabled.' }) : null,
+    u.cardError ? h('div', { className: 'changes-err', role: 'alert', textContent: u.cardError }) : null,
+    ...fileRows,
+    moreCount > 0 ? h('div', { className: 'changes-note', textContent: `and ${moreCount} more ${moreCount === 1 ? 'file' : 'files'} — Revert all is disabled when the list is incomplete.` }) : null);
+  card.dataset.itemId = item.id;
+  return card;
 }
 
 function pick(label, options, value, onchange, disabled) {
@@ -567,6 +1030,7 @@ function renderBar() {
   sendBtn.disabled = !connected;
   fab.classList.toggle('busy', state.busy);
   renderRepo();
+  syncChangeCards();
 }
 
 // ---------- git ----------

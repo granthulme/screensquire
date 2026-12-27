@@ -4,22 +4,24 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import path from 'node:path';
 import { AcpAgent } from './acp.js';
 import { dataDir, saveCapture } from './captures.js';
+import { diffTrees, snapshotTree } from './git.js';
 import { buildPrompt } from './prompt.js';
 
 const IDLE_MS = 5 * 60_000;
 const ID = /^[0-9a-f-]{36}$/;
 
 export class Chat {
-  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now() } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen, at }); // at: when the user last wrote
+  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns }); // at: when the user last wrote
     this.clients = new Set();
     this.permissions = new Map();
     this.notes = []; // what happened outside the chat, told to the agent with the next message
     this.busy = false;
+    this.cancelled = false;
     this.lastUsed = Date.now();
   }
 
-  static restore(config, id) {
+  static restore(config, id, turns = null) {
     if (!ID.test(id ?? '')) return null;
     const file = path.join(config.cwd, '.screensquire', 'chats', `${id}.json`);
     if (!existsSync(file)) return null;
@@ -31,7 +33,7 @@ export class Chat {
         Object.assign(saved, { agent: config.agent, sessionId: null, chosen: {} });
       }
       for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
-      return new Chat(config, saved);
+      return new Chat(config, { ...saved, turns });
     } catch {
       return null;
     }
@@ -220,24 +222,73 @@ export class Chat {
   async prompt(text, rawCaptures) {
     if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
     this.busy = true;
+    this.cancelled = false;
     this.lastUsed = this.at = Date.now();
+    let turn = null;
+    let before = null;
+    let reachedReady = false;
     try {
       const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, c));
       this.add({ type: 'user', text, thumbs: rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? '')) });
       this.status();
+      turn = this.turns?.start(this.id) ?? null;
+      before = await snapshotTree(this.config.cwd).catch(() => null);
+      if (this.cancelled) {
+        this.add({ type: 'notice', text: 'Stopped: cancelled' });
+        return;
+      }
       await this.start();
+      reachedReady = true;
+      if (this.cancelled) {
+        this.add({ type: 'notice', text: 'Stopped: cancelled' });
+        return;
+      }
       const images = this.acp.capabilities.promptCapabilities?.image === true;
-      const res = await this.acp.prompt(buildPrompt({ text, captures, first: this.fresh, images, notes: this.notes.splice(0) }));
+      const notes = this.notes.splice(0).map((n) => (typeof n === 'string' ? n : n.text));
+      const res = await this.acp.prompt(buildPrompt({ text, captures, first: this.fresh, images, notes }));
       this.fresh = false;
       if (res?.stopReason && res.stopReason !== 'end_turn') this.add({ type: 'notice', text: `Stopped: ${res.stopReason.replaceAll('_', ' ')}` });
     } catch (err) {
-      this.add({ type: 'error', text: err.message });
+      if (this.cancelled && !reachedReady) this.add({ type: 'notice', text: 'Stopped: cancelled' });
+      else this.add({ type: 'error', text: err.message });
     } finally {
-      this.busy = false;
-      this.cancelPermissions();
-      this.lastUsed = Date.now();
-      this.status();
-      this.save();
+      try {
+        if (before) {
+          const after = await snapshotTree(before.root);
+          const diff = after ? await diffTrees(before.root, before.tree, after.tree) : null;
+          if (diff?.files.length) {
+            const shared = turn ? this.turns.isShared(turn) : false;
+            this.add({
+              type: 'changes',
+              id: randomUUID(),
+              before: before.tree,
+              after: after.tree,
+              ...diff,
+              reverted: [],
+              ...(shared && { shared: true }),
+            });
+          }
+        }
+      } catch {
+        // Never prevent the chat from leaving the busy state.
+      } finally {
+        if (turn) this.turns.end(turn);
+        this.busy = false;
+        this.cancelPermissions();
+        this.lastUsed = Date.now();
+        this.status();
+        this.save();
+      }
+    }
+  }
+
+  note(text, key = null) {
+    if (key != null) {
+      const i = this.notes.findIndex((n) => typeof n === 'object' && n.key === key);
+      if (i >= 0) this.notes[i] = { text, key };
+      else this.notes.push({ text, key });
+    } else {
+      this.notes.push({ text, key: null });
     }
   }
 
@@ -249,6 +300,7 @@ export class Chat {
 
   cancel() {
     if (!this.busy) return;
+    this.cancelled = true;
     this.cancelPermissions();
     if (this.ready) this.acp.cancel();
     else this.acp?.kill();
