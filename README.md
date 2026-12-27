@@ -115,6 +115,12 @@ All of them can be changed under **Settings** in the chat box, along with a ligh
 
 These shortcuts work while the page or the chat window has focus. For a game or another app, bind the commands above in your desktop's settings instead.
 
+## Chat history
+
+The side panel button at the left of the header lists this project's earlier chats, and the box grows sideways to make room. In a small window the list covers the chat instead. Search looks through titles and messages. Pick a chat to go on with it; the agent remembers it if it can resume sessions, and the chat says so if not.
+
+Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores. A deleted chat can be restored with **Undo** while the list is open. Its captures stay in `.screensquire/captures/`.
+
 ## Branches and commits
 
 In a git project, a row under the header shows the branch being edited. Pick another to switch, or choose **New branch…**. Git refuses a switch that would overwrite uncommitted changes; otherwise they come along. A branch that is open in another worktree cannot be picked: start ScreenSquire in that folder.

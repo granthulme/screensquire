@@ -47,6 +47,8 @@ const ICONS = {
   commit: 'M12 3v5M12 16v5M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8',
   settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
   close: 'M6 6l12 12M18 6L6 18',
+  sidebar: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9.5 4v16',
+  trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -74,11 +76,30 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .fab.drag{cursor:grabbing}.fab.busy{outline:2px solid var(--link);outline-offset:2px}.fab img{width:100%;height:100%;display:block;pointer-events:none}
 .root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
 .root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
-.root{--gap:16px}.panel{position:fixed;right:var(--gap);bottom:var(--gap);width:min(390px,calc(100vw - 16px));height:min(600px,calc(100dvh - 32px));background:var(--bg);
-  border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;box-shadow:0 12px 40px #0008;z-index:2147483646;overflow:hidden}
+.root{--gap:16px;--w:min(390px,calc(100vw - 16px))}.panel{position:fixed;right:var(--gap);bottom:var(--gap);height:min(600px,calc(100dvh - 32px));background:var(--bg);
+  border:1px solid var(--line);border-radius:12px;display:flex;box-shadow:0 12px 40px #0008;z-index:2147483646;overflow:hidden}
+.chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - 2px);min-width:0}.full .chat{flex:1}
+.hist{position:absolute;inset:0;z-index:3;background:var(--bg);visibility:hidden;display:flex;justify-content:flex-end;overflow:hidden}.hist.open{visibility:visible}
+.hist>div{flex:none;width:100%;display:flex;flex-direction:column}
+.hist header{justify-content:space-between;padding-left:14px}.hist h2{margin:0;font-weight:600}
+.hist input{margin:8px;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:16px;min-width:0}.hist input::placeholder{color:var(--dim)}
+@media(min-width:481px){.hist input{font-size:13px}}
+.past{flex:1;overflow:auto;padding:0 8px 8px;overscroll-behavior:contain}
+.past h3{margin:0;padding:10px 8px 4px;font-size:12px;font-weight:500;color:var(--dim)}.past p{margin:24px 8px;text-align:center;font-size:13px;color:var(--dim)}
+.item{display:flex;align-items:center;gap:2px;min-height:50px;border-radius:8px;padding-right:4px}.item:hover,.item.now{background:var(--soft)}
+.item>.go{flex:1;min-width:0;padding:6px 4px 6px 8px;text-align:left;font-size:13px}
+.item span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.item span+span{font-size:12px;color:var(--dim)}.item span.live{color:var(--link)}
+.item .ic{color:var(--dim)}.item .ic svg{width:16px;height:16px}.item .ic:hover{color:var(--text);background:var(--line)}
+.item.gone{padding-left:8px;justify-content:space-between;font-size:13px;color:var(--dim)}.item.gone button{padding:6px 8px;color:var(--link)}
+/* With room beside the chat the box grows away from its corner, and the chat stays put. */
+@media(min-width:692px){.root:not(.full) .hist{position:static;width:0;transition:width .18s ease-out,visibility .18s}.root:not(.full) .hist.open{width:270px;transition:width .18s ease-out}
+  .root:not(.full) .hist>div{width:270px;border-right:1px solid var(--line)}.root:not(.full) .hist header .ic{display:none}
+  .root:not(.full)[data-x=left] .panel{flex-direction:row-reverse}.root:not(.full)[data-x=left] .hist{justify-content:flex-start}
+  .root:not(.full)[data-x=left] .hist>div{border-right:0;border-left:1px solid var(--line)}.root:not(.full)[data-x=left] .side svg{transform:scaleX(-1)}}
+@media(prefers-reduced-motion:reduce){.hist{transition:none!important}}
 .full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;border-radius:0;box-shadow:none}
 @media(max-width:480px){.root{--gap:8px}.panel{height:min(70dvh,600px)}}
-header{display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
+header{min-height:47px;display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
 .picks{display:flex;gap:4px;flex:1;min-width:0}
 select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:4px;font-size:12px;height:30px;text-overflow:ellipsis}
 .ic{width:30px;height:30px;display:grid;place-items:center;flex:none}
@@ -124,7 +145,7 @@ textarea::placeholder{color:var(--dim)}
 .pick canvas{position:absolute}.pick .box{position:absolute;border:2px solid var(--act);box-shadow:0 0 0 9999px #0008;pointer-events:none}
 .pick p{position:absolute;left:50%;top:12px;transform:translateX(-50%);margin:0;background:var(--bg);padding:6px 12px;border-radius:6px;white-space:nowrap;cursor:default}
 .sheet{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;padding:12px;gap:8px;z-index:2}
-.sheet pre{flex:1;max-height:none;margin:0}.sheet header{padding:0;border:0;justify-content:space-between}
+.sheet pre{flex:1;max-height:none;margin:0}.sheet header{min-height:0;padding:0;border:0;justify-content:space-between}
 .keys{display:inline-flex;gap:3px}
 kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 5px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--dim);font:500 11px/1 system-ui,sans-serif}
 .hints{display:grid;grid-template-columns:auto auto;gap:6px 14px;margin:14px 0 0;justify-content:center;align-items:center;text-align:left}
@@ -184,25 +205,99 @@ const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => attempt(to
 const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
-const main = h(
+const sideBtn = button('sidebar', 'Open chat history', () => setHistory(!historyOpen), 'ic side');
+const chatBox = h(
   'section',
-  { className: 'panel', 'aria-label': 'ScreenSquire' },
-  h('header', {}, picks, button('plus', 'New chat', () => post({ t: 'new' })), floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
+  { className: 'chat', 'aria-label': 'ScreenSquire' },
+  h('header', {}, sideBtn, picks, button('plus', 'New chat', () => {
+    setHistory(false);
+    post({ t: 'new' });
+  }), floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
   repoBar,
   log,
   h('footer', {}, chips, input, h('div', { className: 'bar' },
     screenBtn, regionBtn, clipBtn, button('settings', 'Settings', openSettings), sendBtn)),
 );
+const past = h('div', { className: 'past' });
+const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
+  clearTimeout(searching);
+  searching = setTimeout(askHistory, 150);
+} });
+const hist = h('aside', { className: 'hist', 'aria-label': 'Chat history', onkeydown: (e) => {
+  if (e.key === 'Escape' && !(e.target === search && search.value)) setHistory(false);
+} }, h('div', {}, h('header', {}, h('h2', { textContent: 'Chats' }), button('sidebar', 'Close chat history', () => setHistory(false))), search, past));
+const main = h('div', { className: 'panel', hidden: true }, hist, chatBox);
 root.append(fab, main, rec);
 
 function setOpen(open) {
   keep(sessionStorage, 'open', open ? '1' : null);
+  if (!open) setHistory(false);
   main.hidden = !open;
   fab.hidden = open || companion;
   if (open) {
     connect();
     input.focus();
   }
+}
+
+// ---------- history ----------
+let historyOpen = false;
+let searching = 0;
+let chatList = [];
+const removed = new Set(); // deleted while the list is open, so it can offer to undo
+const askHistory = () => post({ t: 'history', query: search.value }) || past.replaceChildren(h('p', { textContent: 'Not connected to the hub.' }));
+function setHistory(open) {
+  if (open === historyOpen) return;
+  historyOpen = open;
+  hist.classList.toggle('open', open);
+  sideBtn.title = open ? 'Close chat history' : 'Open chat history';
+  sideBtn.setAttribute('aria-label', sideBtn.title);
+  sideBtn.setAttribute('aria-expanded', String(open));
+  coverChat();
+  if (open) {
+    removed.clear();
+    search.value = '';
+    askHistory();
+    if (!matchMedia('(pointer:coarse)').matches) search.focus({ preventScroll: true }); // no keyboard popping up on a phone
+  } else if (!main.hidden) sideBtn.focus();
+}
+// In a small window the list lies over the chat, which must then not take focus.
+const coverChat = () => (chatBox.inert = historyOpen && getComputedStyle(hist).position === 'absolute');
+sideBtn.setAttribute('aria-expanded', 'false');
+addEventListener('resize', coverChat);
+
+function renderHistory() {
+  const now = new Date();
+  const dayStart = (back) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - back).getTime();
+  const [today, yesterday] = [dayStart(0), dayStart(1)];
+  const dayOf = (at) => (at >= today ? 'Today' : at >= yesterday ? 'Yesterday' : 'Earlier');
+  const when = (at) => {
+    const d = new Date(at);
+    if (at >= yesterday) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric', ...(d.getFullYear() !== now.getFullYear() && { year: 'numeric' }) });
+  };
+  const row = (c) => {
+    if (removed.has(c.id)) return h('div', { className: 'item gone' }, 'Chat deleted', h('button', { type: 'button', textContent: 'Undo', 'data-id': c.id, onclick: () => post({ t: 'undelete', id: c.id }) }));
+    const current = c.id === state.chat;
+    const live = { working: 'Working', asking: 'Needs your answer' }[c.state];
+    return h('div', { className: current ? 'item now' : 'item' },
+      h('button', { type: 'button', className: 'go', title: c.title, 'aria-current': String(current), onclick: () => {
+        if (!current && !post({ t: 'open', id: c.id })) return askHistory();
+        setHistory(false);
+        input.focus();
+      } }, h('span', { textContent: c.title }), h('span', { className: live ? 'live' : '', textContent: `${c.agent}, ${live ?? when(c.at)}` })),
+      h('button', { type: 'button', className: 'ic', title: 'Delete chat', 'aria-label': `Delete chat: ${c.title}`, 'data-id': c.id, onclick: () => post({ t: 'delete', id: c.id }) }, icon('trash')));
+  };
+  const focused = past.contains(shadow.activeElement) && shadow.activeElement.dataset.id;
+  let day = null;
+  past.replaceChildren(...chatList.flatMap((c) => {
+    const next = dayOf(c.at);
+    const head = next === day ? [] : [h('h3', { textContent: next })];
+    day = next;
+    return [...head, row(c)];
+  }));
+  if (!chatList.length) past.append(h('p', { textContent: search.value.trim() ? 'No chats match your search.' : 'No chats in this project yet.' }));
+  if (focused) past.querySelector(`[data-id="${focused}"]`)?.focus();
 }
 
 // ---------- moving the button ----------
@@ -350,6 +445,15 @@ function receive(m) {
   } else if (m.t === 'git') {
     state.repo = m.repo;
     renderRepo();
+  } else if (m.t === 'history') {
+    if (!historyOpen || m.query !== search.value) return; // an answer to an older search
+    chatList = m.chats;
+    renderHistory();
+  } else if (m.t === 'deleted' || m.t === 'undeleted') {
+    if (m.t === 'deleted') removed.add(m.id);
+    else removed.delete(m.id);
+    if (m.t === 'deleted' && m.id === state.chat) post({ t: 'new' });
+    if (historyOpen) renderHistory();
   } else if (m.t === 'prefs') applyPrefs(m.prefs);
   else if (m.t === 'gitStep') sheet?.step(m.text);
   else if (m.t === 'gitDone') {
@@ -523,7 +627,7 @@ function openSheet(title, submitText, onsubmit, ...content) {
     },
   };
   sheet = me;
-  main.append(form);
+  chatBox.append(form);
   return me;
 }
 
@@ -576,7 +680,7 @@ function preview(d) {
   const sheet = h('div', { className: 'sheet' },
     h('header', {}, 'Data sent with this capture', button('close', 'Close', () => sheet.remove())),
     h('pre', { textContent: JSON.stringify(d.context, null, 2), tabIndex: 0 }));
-  main.append(sheet);
+  chatBox.append(sheet);
 }
 
 // ---------- preferences and shortcuts ----------
@@ -696,7 +800,7 @@ function openSettings() {
     },
   };
   settings = me;
-  main.append(el);
+  chatBox.append(el);
   me.draw();
   body.querySelector('button').focus();
 }
@@ -862,6 +966,7 @@ function send() {
 // An always-on-top window, so the chat stays above a game or another app.
 async function float() {
   if (host.ownerDocument !== document) return host.ownerDocument.defaultView.close();
+  setHistory(false);
   const pip = await window.documentPictureInPicture.requestWindow({ width: 400, height: 620 });
   pip.document.title = 'ScreenSquire';
   pip.document.body.style.margin = '0';
@@ -870,6 +975,7 @@ async function float() {
   applyTheme();
   pip.addEventListener('keydown', onShortcut, true);
   pip.addEventListener('pagehide', () => {
+    setHistory(false);
     document.body.append(host);
     root.classList.toggle('full', companion);
   });

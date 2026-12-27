@@ -8,6 +8,7 @@ import { parseDataUrl } from './captures.js';
 import { Chat } from './chat.js';
 import { loadConfig, loadToken, prefsFile, readPrefs, writePrefs } from './config.js';
 import { askForMessage, commitAndPush, readRepo, switchBranch } from './git.js';
+import { listChats } from './history.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
 const require = createRequire(import.meta.url);
@@ -38,6 +39,7 @@ export function createHub(options = {}) {
   const base = options.base ?? '';
   const prefsAt = options.prefsFile ?? prefsFile(); // read each time: hubs of other projects write it too
   const chats = new Map();
+  const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
   const sockets = new Set();
   const appStates = {}; // latest state pushed by each native app
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BYTES });
@@ -156,6 +158,25 @@ export function createHub(options = {}) {
     return chat;
   }
 
+  function deleteChat(id) {
+    const chat = chats.get(id) ?? Chat.restore(config, id);
+    if (!chat) return;
+    if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
+    chat.delete();
+    chats.delete(id);
+    deleted.set(id, chat);
+    broadcast({ t: 'deleted', id });
+  }
+
+  function undeleteChat(id) {
+    const chat = deleted.get(id);
+    if (!chat) return;
+    chat.undelete();
+    deleted.delete(id);
+    chats.set(id, chat);
+    broadcast({ t: 'undeleted', id });
+  }
+
   // One git action at a time, and never while an agent is editing.
   let gitBusy = false;
   async function gitAction(ws, run) {
@@ -204,7 +225,9 @@ export function createHub(options = {}) {
     let authed = false;
     const fail = (err) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'error', text: err.message }));
     const join = (next) => {
-      chat?.clients.delete(ws);
+      const last = chat;
+      last?.clients.delete(ws);
+      if (last !== next && !last?.clients.size) last?.rest(); // or every chat looked at would keep an agent running
       chat = next;
       chat.clients.add(ws);
       ws.send(JSON.stringify(chat.snapshot()));
@@ -227,6 +250,12 @@ export function createHub(options = {}) {
           return join(openChat(m.chat));
         }
         if (m.t === 'new') join(openChat(null, m.agent ?? chat.agent));
+        else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
+        else if (m.t === 'open') {
+          if (!chats.has(m.id) && !Chat.restore(config, m.id)) throw new Error('That chat is no longer there.');
+          join(openChat(m.id));
+        } else if (m.t === 'delete') deleteChat(m.id);
+        else if (m.t === 'undelete') undeleteChat(m.id);
         else if (m.t === 'prompt') {
           if (gitBusy) throw new Error('A git action is still running. Send again when it is done.');
           const captures = (m.captures ?? []).slice(0, 10);

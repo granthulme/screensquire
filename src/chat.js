@@ -1,6 +1,6 @@
 // One conversation: its transcript, its agent process and the browser sockets watching it.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { AcpAgent } from './acp.js';
 import { dataDir, saveCapture } from './captures.js';
@@ -10,8 +10,8 @@ const IDLE_MS = 5 * 60_000;
 const ID = /^[0-9a-f-]{36}$/;
 
 export class Chat {
-  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {} } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen });
+  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now() } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at }); // at: when the user last wrote
     this.clients = new Set();
     this.permissions = new Map();
     this.notes = []; // what happened outside the chat, told to the agent with the next message
@@ -25,7 +25,11 @@ export class Chat {
     if (!existsSync(file)) return null;
     try {
       const saved = JSON.parse(readFileSync(file, 'utf8'));
-      if (!config.agents[saved.agent]) return null;
+      saved.at ??= statSync(file).mtimeMs;
+      if (!config.agents[saved.agent]) {
+        saved.items.push({ type: 'notice', text: `The agent “${saved.agent}” is no longer set up here. A new one continues, and does not remember the messages above.` });
+        Object.assign(saved, { agent: config.agent, sessionId: null, chosen: {} });
+      }
       for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
       return new Chat(config, saved);
     } catch {
@@ -33,9 +37,25 @@ export class Chat {
     }
   }
 
+  get file() {
+    return path.join(dataDir(this.config.cwd, 'chats'), `${this.id}.json`);
+  }
+
   save() {
-    const { id, agent, items, sessionId, chosen } = this;
-    writeFileSync(path.join(dataDir(this.config.cwd, 'chats'), `${id}.json`), JSON.stringify({ id, agent, items, sessionId, chosen }));
+    if (this.deleted) return;
+    const { id, agent, items, sessionId, chosen, at } = this;
+    writeFileSync(this.file, JSON.stringify({ id, agent, items, sessionId, chosen, at }));
+  }
+
+  delete() {
+    this.deleted = true;
+    rmSync(this.file, { force: true });
+    this.starting?.then(() => this.rest(), () => {});
+  }
+
+  undelete() {
+    this.deleted = false;
+    this.save();
   }
 
   snapshot() {
@@ -200,7 +220,7 @@ export class Chat {
   async prompt(text, rawCaptures) {
     if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
     this.busy = true;
-    this.lastUsed = Date.now();
+    this.lastUsed = this.at = Date.now();
     try {
       const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, c));
       this.add({ type: 'user', text, thumbs: rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? '')) });
@@ -237,6 +257,15 @@ export class Chat {
   // Frees the agent process; the next message resumes the session.
   releaseIfIdle() {
     if (this.acp && !this.busy && !this.clients.size && (!this.items.length || Date.now() - this.lastUsed > IDLE_MS)) this.stop();
+  }
+
+  // Ends an idle agent at once; opening the chat again resumes the session.
+  rest() {
+    if (!this.ready || this.busy) return;
+    const { acp } = this;
+    this.acp = this.starting = null;
+    this.ready = false;
+    acp.kill();
   }
 
   stop() {

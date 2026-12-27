@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -120,6 +120,59 @@ test('a chat survives a page reload, an agent crash and a hub restart', async ()
   } finally {
     await second.close();
   }
+});
+
+test('earlier chats are listed, searched, reopened, deleted and restored', async () => {
+  const c = client();
+  const first = (await c.until((m) => m.t === 'chat')).id;
+  await c.until(isReady);
+  c.send({ t: 'prompt', text: 'Paint the\n shed Purple' });
+  await c.until(agentText);
+  await c.until(isReady);
+  c.send({ t: 'new' });
+  const second = (await c.until((m) => m.t === 'chat')).id;
+  const list = async (query) => {
+    c.send({ t: 'history', query });
+    return (await c.until((m) => m.t === 'history')).chats;
+  };
+  const [top, ...rest] = await list('');
+  assert.deepEqual([top.id, top.title, top.agent, top.text], [first, 'Paint the shed Purple', 'Fake', undefined]);
+  assert.ok(!rest.some((x) => x.id === second)); // nothing said in it yet
+  assert.deepEqual((await list('shed purple')).map((x) => x.id), [first]);
+  assert.deepEqual(await list('no such words'), []);
+  c.send({ t: 'open', id: first });
+  assert.equal((await c.until((m) => m.t === 'chat')).items[0].text, 'Paint the\n shed Purple');
+  await c.until(isReady);
+  c.send({ t: 'prompt', text: 'wait' });
+  await c.until((m) => m.t === 'status' && m.busy);
+  assert.equal((await list(''))[0].state, 'working');
+  c.send({ t: 'delete', id: first });
+  assert.match((await c.until((m) => m.t === 'error')).text, /still working/);
+  c.send({ t: 'cancel' });
+  await c.until(isReady);
+  const file = path.join(cwd, '.screensquire/chats', `${first}.json`);
+  c.send({ t: 'delete', id: first });
+  await c.until((m) => m.t === 'deleted' && m.id === first);
+  assert.ok(!existsSync(file));
+  assert.deepEqual(await list('shed purple'), []);
+  c.send({ t: 'undelete', id: first });
+  await c.until((m) => m.t === 'undeleted');
+  assert.ok(existsSync(file));
+  c.send({ t: 'open', id: '../../package' });
+  assert.match((await c.until((m) => m.t === 'error')).text, /no longer there/);
+  c.ws.close();
+});
+
+test('a chat whose agent was removed from the config still opens', async () => {
+  const id = '00000000-0000-4000-8000-000000000000';
+  writeFileSync(path.join(cwd, '.screensquire/chats', `${id}.json`), JSON.stringify({ id, agent: 'retired', items: [{ type: 'user', text: 'old one' }], sessionId: 'x', chosen: {} }));
+  const c = client();
+  await c.until(isReady);
+  c.send({ t: 'open', id });
+  const chat = await c.until((m) => m.t === 'chat');
+  assert.deepEqual([chat.agent, chat.items[0].text, chat.items[1].type], ['fake', 'old one', 'notice']);
+  await c.until(isReady);
+  c.ws.close();
 });
 
 test('a missing agent program is explained', async () => {
