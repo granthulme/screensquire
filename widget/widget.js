@@ -158,6 +158,7 @@ textarea::placeholder{color:var(--dim)}
 .help-wrap[data-open] .tooltip{pointer-events:auto}
 .tooltip-box{background:var(--deep);color:var(--text);border:1px solid var(--link);border-radius:8px;padding:9px 10px;font-size:12px;line-height:1.45;box-shadow:0 8px 24px #000a;display:flex;flex-direction:column;gap:6px}
 .tooltip-box p{margin:0}.tooltip-box strong{font-weight:600;color:var(--text)}.tooltip-box code{font-size:11.5px;overflow-wrap:anywhere}
+.dict-status{font-size:13px;overflow-wrap:anywhere}
 .field-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.field-check input{accent-color:var(--act)}
 .rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
 .pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
@@ -209,7 +210,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .chg-edit .error{font-size:12px;margin:0}
 `;
 
-const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null };
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null };
 const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
 const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
 const HUNK_GONE = 'This hunk no longer exists.';
@@ -479,6 +480,8 @@ async function connect() {
       if (req.chatId === state.chat) affected.add(req.itemId);
     }
     for (const id of affected) rerenderChangeCard(id);
+    dictationSheet?.lost();
+    settings?.lost();
     renderBar();
     if (e.code === 4401) {
       keep(localStorage, 'token', null);
@@ -534,7 +537,14 @@ function receive(m) {
     renderLog();
     post({ t: 'git' });
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
+    if (settings && !state.diagnostics) post({ t: 'diagnostics' }); // opened while there was no connection
     settings?.draw();
+  } else if (m.t === 'diagnostics') {
+    state.diagnostics = m.diagnostics;
+    settings?.draw();
+  } else if (m.t === 'capturesPruned') {
+    if (m.diagnostics) state.diagnostics = m.diagnostics;
+    settings?.pruned(m);
   } else if (m.t === 'dictation') {
     state.dictation = m.dictation;
     settings?.draw();
@@ -1256,10 +1266,70 @@ function onShortcut(e) {
   } else if (!e.repeat) RUN[id]();
 }
 
+// A button loses the focus while it is disabled. Gives it back, unless the user went elsewhere.
+function refocus(el) {
+  const page = host.ownerDocument;
+  if (!page.activeElement || page.activeElement === page.body) el?.focus();
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let n = bytes;
+  let u = 0;
+  while (n >= 1024 && u < units.length - 1) {
+    n /= 1024;
+    u++;
+  }
+  return `${u && n < 10 ? n.toFixed(1) : Math.round(n)} ${units[u]}`;
+}
+
+function describePrune(r) {
+  if (r.skippedReason === 'unsafe_path') return 'Pruning skipped: .screensquire/captures is not a real directory.';
+  if (r.skippedReason === 'unreadable') return 'Pruning skipped: could not read .screensquire/captures.';
+  if (r.removedCount > 0) {
+    const failed = r.failedCount > 0 ? ` Could not remove ${plural(r.failedCount, 'capture')}.` : '';
+    const kept = r.overLimit && r.protectedCount > 0 ? ` Still over the limit: ${plural(r.protectedCount, 'capture')} protected.` : '';
+    return `Removed ${plural(r.removedCount, 'capture')} (${formatBytes(r.freedBytes)} freed).${failed}${kept}`;
+  }
+  if (r.failedCount > 0) return `Could not remove ${plural(r.failedCount, 'capture')}.`;
+  if (r.overLimit) return `At limit (${plural(r.protectedCount, 'capture')} protected by active chats, Undo, or because they are less than 5 minutes old).`;
+  return 'Nothing to prune.';
+}
+
 let settings = null;
 function openSettings() {
   settings?.close();
   let note = '';
+  let pruning = false;
+  let pruneNote = null; // { text, bad }
+  const prune = () => {
+    pruning = post({ t: 'pruneCaptures' });
+    pruneNote = pruning ? null : { text: 'Not connected to the ScreenSquire hub.', bad: true };
+    me.draw();
+  };
+  const finishPrune = (next) => {
+    pruning = false;
+    pruneNote = next;
+    me.draw();
+    refocus(body.querySelector('[data-id="prune"]'));
+  };
+  const diagnosticsRows = () => {
+    const d = state.diagnostics;
+    if (!d) return [h('p', { textContent: ws?.readyState === 1 ? 'Loading…' : 'Not connected to the ScreenSquire hub.' })];
+    const c = d.captures;
+    const stored = c.unsafePath ? '.screensquire/captures is not a real directory.'
+      : c.unreadable ? 'Could not read .screensquire/captures.'
+        : `${plural(c.count, 'capture')} (${formatBytes(c.bytes)})`;
+    const installed = d.agents.filter((a) => a.installed);
+    return [
+      row(stored, h('button', { type: 'button', className: 'btn', 'data-id': 'prune', disabled: pruning, textContent: 'Prune now', title: 'Remove captures beyond the limits', onclick: prune })),
+      h('p', { role: 'status', textContent: pruning ? 'Pruning…' : (pruneNote?.text ?? ''), style: pruneNote?.bad ? 'color:var(--bad)' : '', hidden: !pruning && !pruneNote }),
+      row('Agents', h('span', { textContent: `${installed.length}/${d.agents.length} installed` })),
+      ...(installed.length ? [h('p', { textContent: installed.map((a) => a.label).join(', ') })] : []),
+      row('Hub', h('span', { textContent: `v${d.version} · Node ${d.node}` })),
+    ];
+  };
   const body = h('div', { className: 'settings' });
   const el = h('div', { className: 'sheet' }, h('header', {}, 'Settings', button('close', 'Close', () => me.close())), body);
   const row = (name, control) => h('div', { className: 'set' }, h('span', { textContent: name }), control);
@@ -1295,6 +1365,8 @@ function openSettings() {
       listening = settings = null;
       el.remove();
     },
+    pruned: ({ result, error }) => finishPrune(error ? { text: error, bad: true } : { text: describePrune(result) }),
+    lost: () => pruning && finishPrune({ text: 'Connection lost. Try again when reconnected.', bad: true }),
     draw: () => {
       const focused = shadow.activeElement?.getAttribute('aria-label');
       const keyRow = (id) => {
@@ -1340,6 +1412,8 @@ function openSettings() {
           note = '';
           savePrefs(DEFAULT_PREFS);
         } })),
+        h('h3', { textContent: 'Diagnostics' }),
+        ...diagnosticsRows(),
       );
       const again = active ? `[data-id="${active}"]` : focused ? `[aria-label="${CSS.escape(focused)}"]` : null;
       if (again) body.querySelector(again)?.focus();
@@ -1347,6 +1421,7 @@ function openSettings() {
   };
   settings = me;
   chatBox.append(el);
+  post({ t: 'diagnostics' });
   me.draw();
   body.querySelector('button').focus();
 }
@@ -1533,6 +1608,76 @@ function openDictationSetup() {
   const cleanIn = h('input', { type: 'checkbox', checked: d.cleanup !== false, disabled: Boolean(locked.cleanup) });
   const errEl = h('p', { className: 'error', role: 'alert', hidden: true });
   const saveBtn = h('button', { type: 'submit', className: 'btn main', textContent: 'Save' });
+  const statusEl = h('p', { className: 'dict-status', role: 'status', hidden: true });
+  const testBtn = h('button', { type: 'button', className: 'btn', textContent: 'Test connection', onclick: () => testConnection() });
+
+  // The typed URL and what is wrong with it, if anything.
+  const readUrl = () => {
+    const url = urlIn.value.trim();
+    if (!url) return { error: 'Enter a speech server URL (http:// or https://).' };
+    try {
+      if (!['http:', 'https:'].includes(new URL(url).protocol)) throw new Error();
+    } catch {
+      return { error: 'Speech server URL must start with http:// or https://.' };
+    }
+    return { url };
+  };
+
+  let testAbort = null;
+  let testSeq = 0;
+  const showTest = (text, color) => {
+    statusEl.textContent = text;
+    statusEl.style.color = `var(${color})`;
+    statusEl.hidden = false;
+  };
+  // An answer for values that are no longer in the form must not be shown.
+  const invalidateTest = () => {
+    testSeq++;
+    testAbort?.abort();
+    testAbort = null;
+    statusEl.hidden = true;
+    statusEl.textContent = '';
+    testBtn.disabled = false;
+  };
+  const testConnection = async () => {
+    invalidateTest();
+    const seq = ++testSeq;
+    const draft = {};
+    if (!locked.url) {
+      const { url, error } = readUrl();
+      if (error) return showTest(error, '--bad');
+      draft.url = url;
+    }
+    if (!token) return showTest('Not connected to the ScreenSquire hub.', '--bad');
+    if (!locked.model) draft.model = modelIn.value.trim() || 'whisper-large-v3';
+    if (!locked.apiKey) {
+      if (clearKey.checked) draft.clearApiKey = true;
+      else if (keyIn.value.trim()) draft.apiKey = keyIn.value.trim();
+    }
+    const ac = (testAbort = new AbortController());
+    testBtn.disabled = true;
+    showTest('Testing…', '--dim');
+    let text;
+    let color = '--bad';
+    try {
+      const res = await fetch(new URL('api/dictate/test', BASE), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify(draft),
+        signal: ac.signal,
+      });
+      const data = await res.json();
+      text = data.message ?? data.error ?? 'The connection test failed.';
+      if (data.ok) color = data.reachableOnly || data.keyWithheld || data.modelFound === false ? '--dim' : '--add';
+    } catch {
+      text = 'Could not reach the ScreenSquire hub.';
+    }
+    if (seq !== testSeq) return;
+    testAbort = null;
+    testBtn.disabled = false;
+    refocus(testBtn);
+    showTest(text, color);
+  };
 
   let tipSeq = 0;
   const openTips = new Set();
@@ -1600,6 +1745,8 @@ function openDictationSetup() {
     }
     keyIn.placeholder = d.hasKey && nextOrig === currentOrigin ? 'Saved for this server (leave blank to keep)' : 'Optional API key';
   };
+  for (const el of [urlIn, modelIn, keyIn]) el.addEventListener('input', invalidateTest);
+  clearKey.addEventListener('change', invalidateTest);
 
   const form = h('form', {
     className: 'sheet',
@@ -1618,15 +1765,9 @@ function openDictationSetup() {
       if (ws?.readyState !== 1) return me.fail('Not connected to the ScreenSquire hub.');
       const cfg = {};
       if (!locked.url) {
-        const rawUrl = urlIn.value.trim();
-        if (!rawUrl) return me.fail('Enter a speech server URL (http:// or https://).');
-        try {
-          const parsed = new URL(rawUrl);
-          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error();
-        } catch {
-          return me.fail('Speech server URL must start with http:// or https://.');
-        }
-        cfg.url = rawUrl;
+        const { url, error } = readUrl();
+        if (error) return me.fail(error);
+        cfg.url = url;
       }
       if (!locked.model) cfg.model = modelIn.value.trim() || 'whisper-large-v3';
       if (!locked.language) cfg.language = langIn.value.trim();
@@ -1648,10 +1789,12 @@ function openDictationSetup() {
   h('label', { className: 'field-check' }, cleanIn, 'Clean up transcripts with active agent'),
   locked.cleanup ? h('small', { textContent: lockNote(locked.cleanup), style: 'color:var(--dim);font-size:11.5px' }) : null,
   errEl,
-  h('div', { className: 'row', style: 'margin-top:auto' }, saveBtn, h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: () => me.close() })));
+  statusEl,
+  h('div', { className: 'row', style: 'margin-top:auto' }, saveBtn, testBtn, h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: () => me.close() })));
 
   const me = {
     close: () => {
+      invalidateTest();
       dictationSheet = null;
       form.remove();
     },
@@ -1664,6 +1807,7 @@ function openDictationSetup() {
       errEl.textContent = msg;
       errEl.hidden = false;
     },
+    lost: () => saveBtn.disabled && me.fail('The connection was lost. Try again when reconnected.'),
   };
   dictationSheet = me;
   chatBox.append(form);

@@ -8,6 +8,8 @@ import { askOnce } from './acp.js';
 export const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 export const MAX_DICTATE_BODY_BYTES = 21 * 1024 * 1024;
 export const MAX_CLEAN_BODY_BYTES = 256 * 1024;
+export const MAX_TEST_BODY_BYTES = 16 * 1024;
+export const MAX_MODELS_RESPONSE_BYTES = 512 * 1024;
 export const MAX_RAW_CHARS = 20_000;
 const MAX_SURROUNDING_CHARS = 1_500;
 
@@ -91,6 +93,85 @@ export async function transcribeAudio(dictationConfig, { bytes, contentType, sig
     throw new DictationError(502, 'The speech server sent an unexpected reply.', 'bad_reply');
   }
   return { raw: data.text.trim() };
+}
+
+// The body as text, or null when it is larger than `max`.
+async function readBounded(res, max) {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString('utf8');
+    size += value.length;
+    if (size > max) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+}
+
+// Asks the server for its models. A server problem is a result, not an exception, and no result holds the key or what the server said.
+export async function testSpeechServer(dictationConfig, { signal, keyWithheld = false } = {}) {
+  const { url, model, apiKey } = dictationConfig ?? {};
+  if (!/^https?:\/\//i.test(url ?? '')) {
+    throw new DictationError(400, 'Enter a speech server URL (http:// or https://).', 'not_configured');
+  }
+  const timeoutMs = Math.min(dictationConfig.timeoutMs ?? 15_000, 15_000);
+  const signals = [AbortSignal.timeout(timeoutMs)];
+  if (signal) signals.push(signal);
+  const combined = AbortSignal.any(signals);
+  const withheld = keyWithheld && { keyWithheld: true };
+
+  const started = performance.now();
+  const elapsed = () => Math.round(performance.now() - started);
+  let res;
+  let latencyMs;
+  let bodyText = null;
+  try {
+    res = await fetch(`${url.replace(/\/+$/, '')}/models`, {
+      headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+      redirect: 'manual', // a redirect's target must get neither a request nor the key
+      signal: combined,
+    });
+    latencyMs = elapsed();
+    if (res.ok) bodyText = await readBounded(res, MAX_MODELS_RESPONSE_BYTES);
+    else res.body?.cancel().catch(() => {});
+  } catch (err) {
+    latencyMs = elapsed();
+    if (signal?.aborted) return { ok: false, code: 'cancelled', latencyMs, message: 'Connection test cancelled.' };
+    if (err?.name === 'TimeoutError') return { ok: false, code: 'timeout', latencyMs, message: 'The speech server took too long to respond.' };
+    return { ok: false, code: 'unreachable', latencyMs, message: 'Could not reach the speech server. Is it running?' };
+  }
+
+  const { status } = res;
+  const reachable = (message) => ({ ok: true, reachableOnly: true, ...withheld, status, latencyMs, modelsCount: null, modelFound: null, message });
+  if (status >= 300 && status < 400) {
+    return { ok: false, code: 'redirected', status, latencyMs, message: 'The server redirected this request. Enter its final URL, for example with https://.' };
+  }
+  if (status === 401 || status === 403) {
+    if (keyWithheld) return reachable('Reached the server; the managed API key is only sent after you save this URL.');
+    return { ok: false, code: 'auth_failed', status, latencyMs, message: 'Server reached, but authentication failed. Check your API key.' };
+  }
+  if (status === 404 || status === 405) {
+    return reachable('Server reached, but it does not list models, so the URL path and model could not be checked. If dictation fails, check that the URL ends in /v1.');
+  }
+  if (!res.ok) return { ok: false, code: 'upstream_error', ...withheld, status, latencyMs, message: `Speech server returned HTTP ${status}.` };
+
+  let data = null;
+  try {
+    data = JSON.parse(bodyText);
+  } catch {
+    // not JSON: reported below
+  }
+  if (!Array.isArray(data?.data)) return reachable(`Connected (${latencyMs} ms), but the server returned an unrecognized /models format.`);
+  const modelFound = Boolean(model) && data.data.some((m) => m?.id === model);
+  const message = modelFound
+    ? `Connected (${latencyMs} ms) — model "${model}" found.`
+    : `Connected (${latencyMs} ms), but model "${model}" was not listed.`;
+  return { ok: true, ...withheld, status, latencyMs, modelsCount: data.data.length, modelFound, message };
 }
 
 // ---------- cleanup validation helpers ----------

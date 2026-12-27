@@ -124,6 +124,7 @@ These shortcuts work while the page or the chat window has focus. For a game or 
 Click **Mic** (or press `Alt+Shift+D`) to record audio and insert text at the cursor in the message box. Nothing is sent automatically.
 
 - **First-run setup**: No speech server URL is set by default. Clicking **Mic** without a configured server opens a setup sheet (before requesting microphone permission) where you can enter any OpenAI-compatible `/audio/transcriptions` server URL, model (default `whisper-large-v3`), optional API key, and language. Hover or click the `?` icons next to **Speech server URL** and **API key** in the setup sheet for quick setup tips.
+- **Test connection**: Checks the URL, model and API key in the setup sheet before you save, by asking the server for its model list (`GET <url>/models`). Servers without that list, such as `whisper-server`, are reported as reached but not fully checked. Redirects are not followed, and a saved or managed key is only sent to the server it belongs to.
 - **Per-user storage**: Browser-entered dictation settings are saved in `~/.config/screensquire/dictation.json` (mode `0600`), with API keys scoped per server origin and never returned to the browser.
 - **Config & environment**: You can also configure `dictation` in `screensquire.config.json` or via environment variables (`SCREENSQUIRE_STT_URL`, `SCREENSQUIRE_STT_API_KEY`, `SCREENSQUIRE_STT_MODEL`, `SCREENSQUIRE_STT_LANGUAGE`, `SCREENSQUIRE_STT_CLEANUP`, `SCREENSQUIRE_STT_VOCABULARY`, `SCREENSQUIRE_STT_TIMEOUT_MS`). Vite apps also read `SCREENSQUIRE_STT_*` from `.env.local`.
 - **Transcript cleanup**: When enabled (`cleanup: true`), ScreenSquire runs a short-lived, read-only, tool-less pass through the active agent to clean up punctuation, filler words, and technical identifiers using the surrounding composer text. Choose a dedicated fast/light **Cleanup model** per agent under **Settings → Dictation**, or turn cleanup off (`cleanup: false`). If cleanup fails or is skipped via **Use raw text**, the raw Whisper transcript is inserted.
@@ -175,7 +176,31 @@ Then set **Speech server URL** to `http://127.0.0.1:8000/v1` and leave **API key
 
 The side panel button at the left of the header lists this project's earlier chats, and the box grows sideways to make room. In a small window the list covers the chat instead. Search looks through titles and messages. Pick a chat to go on with it; the agent remembers it if it can resume sessions, and the chat says so if not.
 
-Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores (including bounded diff hunks for changed files, excluding files that look like secrets). A deleted chat can be restored with **Undo** while the list is open. Its captures stay in `.screensquire/captures/`.
+Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores (including bounded diff hunks for changed files, excluding files that look like secrets). A deleted chat can be restored with **Undo** while the list is open. Its captures are kept until the hub stops, when Undo is no longer possible, and are then removed from `.screensquire/captures/`. If the hub did not stop normally, the next one that starts removes them. Chats saved by versions before captures were tracked do not list theirs, so those captures follow the normal limits below.
+
+### Capture storage
+
+Screenshots, clips and their data are kept within limits, set in `screensquire.config.json` or the plugin options:
+
+```json
+{
+  "captures": { "maxCount": 200, "maxBytes": 262144000, "maxAgeDays": 14 }
+}
+```
+
+These are the defaults; `0` disables a limit. The oldest captures go first, and those that no chat refers to go before the others. Captures of a chat that is open or working, of a deleted chat that can still be restored, and those less than 5 minutes old are never removed by the limits, so storage can be over a limit for a while. Limits are checked a minute after the hub starts, a minute after a message with captures, and every hour.
+
+If several hubs run on the same project, one cannot see which chats are open in another, so it can remove captures older than 5 minutes from a chat that is open there when a limit is exceeded.
+
+## Diagnostics
+
+**Settings → Diagnostics** shows how much space captures take, which agents are installed, and the ScreenSquire and Node versions. **Prune now** applies the capture limits at once, with the same protections.
+
+The same summary, with git, dictation and chat counts, is available over HTTP. It holds no keys or tokens:
+
+```sh
+curl http://127.0.0.1:4747/api/health -H "Authorization: Bearer $(screensquire token)"
+```
 
 ## Reviewing, editing and reverting changes
 

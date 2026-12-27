@@ -17,6 +17,13 @@ export const DEFAULT_DICTATION = {
   cleanup: true,
 };
 
+export const DEFAULT_CAPTURES = {
+  maxCount: 200, // 0 disables count cap
+  maxBytes: 250 * 1024 * 1024, // 250 MB; 0 disables size cap
+  maxAgeDays: 14, // 0 disables age cap
+};
+const CAPTURE_LIMITS = { maxCount: 1_000_000, maxBytes: 100 * 1024 * 1024 * 1024, maxAgeDays: 36_500 };
+
 export const DEFAULTS = {
   agent: 'claude',
   model: null, // null keeps the agent's own default
@@ -26,6 +33,7 @@ export const DEFAULTS = {
   allowedHosts: [], // extra hostnames (no port) that may reach the hub, e.g. a tunnel
   agents: {}, // overrides or additions: { name: { label, command, args, env, model, mode, detect } }
   dictation: { ...DEFAULT_DICTATION },
+  captures: { ...DEFAULT_CAPTURES }, // how much of .screensquire/captures/ is kept
 };
 
 const LANG_RE = /^[A-Za-z0-9-]{2,16}$/;
@@ -100,6 +108,23 @@ export function validateDictationLayer(raw, sourceLabel) {
       throw new Error(`Invalid dictation.cleanup in ${sourceLabel}: must be a boolean`);
     }
     out.cleanup = raw.cleanup;
+  }
+  return out;
+}
+
+export function validateCapturesConfig(raw, sourceLabel) {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid captures in ${sourceLabel}: must be an object`);
+  }
+  const out = {};
+  for (const [field, max] of Object.entries(CAPTURE_LIMITS)) {
+    const val = raw[field];
+    if (val === undefined) continue;
+    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > max) {
+      throw new Error(`Invalid captures.${field} in ${sourceLabel}: must be an integer between 0 and ${max} (0 = unlimited)`);
+    }
+    out[field] = val;
   }
   return out;
 }
@@ -266,8 +291,11 @@ export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
   const envDictation = parseEnvDictation(env);
   const overrideDictation = validateDictationLayer(given.dictation, 'plugin/options');
   const dictationLayers = { project: projectDictation, env: envDictation, override: overrideDictation };
+  const projectCaptures = validateCapturesConfig(fromFile.captures, CONFIG_FILE);
+  const overrideCaptures = validateCapturesConfig(given.captures, 'plugin/options');
 
   const config = { ...DEFAULTS, ...fromFile, ...given, cwd, env };
+  config.captures = { ...DEFAULT_CAPTURES, ...projectCaptures, ...overrideCaptures };
   config.dictationLayers = dictationLayers;
   config.dictation = resolveDictationConfig({
     project: projectDictation,

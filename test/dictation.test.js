@@ -14,7 +14,7 @@ import {
   resolveEffectiveDictation,
   writeUserDictation,
 } from '../src/config.js';
-import { cleanTranscript, transcribeAudio, validateCleanedTranscript } from '../src/dictation.js';
+import { cleanTranscript, MAX_MODELS_RESPONSE_BYTES, testSpeechServer, transcribeAudio, validateCleanedTranscript } from '../src/dictation.js';
 import { startHub } from '../src/hub.js';
 import { mergeViteEnv } from '../src/vite.js';
 import { cleanPrefs } from '../widget/prefs.js';
@@ -68,7 +68,11 @@ function startMockStt(handler) {
       resolve({
         url: `http://127.0.0.1:${port}/v1`,
         origin: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => server.close(r)),
+        close: () => {
+          const closed = new Promise((r) => server.close(r));
+          server.closeAllConnections(); // or an idle keep-alive connection holds it open for seconds
+          return closed;
+        },
       });
     });
   });
@@ -294,11 +298,11 @@ test('cleanTranscript validates output, resolves relative custom agents, and han
 });
 
 // Runs `run(hub, dir)` against a hub with its own project, preferences and dictation file.
-async function withHub(overrides, run) {
+async function withHub(overrides, run, env = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-hub-one-'));
   try {
     const hub = await startHub({
-      config: loadConfig(dir, { port: 0, agent: 'fake', ...overrides(dir) }, { env: { PATH: process.env.PATH } }),
+      config: loadConfig(dir, { port: 0, agent: 'fake', ...overrides(dir) }, { env: { PATH: process.env.PATH, ...env } }),
       token: 'secret',
       prefsFile: path.join(dir, 'prefs.json'),
       dictationFile: path.join(dir, 'user-dictation.json'),
@@ -546,4 +550,167 @@ test('hub dictation: first-run setup, per-origin apiKeys, slow success vs discon
     await sttB.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const MODELS = JSON.stringify({ data: [{ id: 'whisper-1' }, { id: 'other' }] });
+// A speech server that answers every request with `status` and `body`, and records it.
+async function modelsServer(t, { status = 200, body = MODELS, headers = {}, answer } = {}) {
+  const requests = [];
+  const server = await startMockStt((req, res) => {
+    requests.push({ method: req.method, url: req.url, auth: req.headers.authorization ?? null });
+    if (answer) return answer(req, res);
+    res.writeHead(status, headers).end(body);
+  });
+  t.after(() => server.close());
+  return Object.assign(server, { requests });
+}
+
+test('testSpeechServer finds the model, and sends the key without returning it', async (t) => {
+  const stt = await modelsServer(t);
+  const found = await testSpeechServer({ url: `${stt.url}/`, model: 'whisper-1', apiKey: 'sk-hidden' });
+  assert.deepEqual(stt.requests, [{ method: 'GET', url: '/v1/models', auth: 'Bearer sk-hidden' }]);
+  assert.deepEqual([found.ok, found.status, found.modelsCount, found.modelFound, found.reachableOnly], [true, 200, 2, true, undefined]);
+  assert.match(found.message, /^Connected \(\d+ ms\) — model "whisper-1" found\.$/);
+  assert.equal(JSON.stringify(found).includes('sk-hidden'), false);
+
+  const missing = await testSpeechServer({ url: stt.url, model: 'nope' });
+  assert.deepEqual([missing.ok, missing.modelFound], [true, false]);
+  assert.match(missing.message, /model "nope" was not listed/);
+  assert.equal(stt.requests[1].auth, null);
+  await assert.rejects(testSpeechServer({ url: 'ftp://x' }), { status: 400 });
+});
+
+test('testSpeechServer accepts a server whose /models answer it does not know', async (t) => {
+  const big = JSON.stringify({ data: [{ id: 'whisper-1', pad: 'x'.repeat(MAX_MODELS_RESPONSE_BYTES) }] });
+  for (const body of ['<html>', '{"models":[]}', 'null', '', big]) {
+    const stt = await modelsServer(t, { body });
+    const r = await testSpeechServer({ url: stt.url, model: 'whisper-1' });
+    assert.deepEqual([r.ok, r.reachableOnly, r.modelFound, r.modelsCount], [true, true, null, null]);
+    assert.match(r.message, /unrecognized \/models format/);
+  }
+});
+
+test('testSpeechServer tells errors apart', async (t) => {
+  for (const [status, code] of [[401, 'auth_failed'], [403, 'auth_failed'], [429, 'upstream_error'], [500, 'upstream_error']]) {
+    const stt = await modelsServer(t, { status, body: 'upstream says sk-leak' });
+    const r = await testSpeechServer({ url: stt.url, model: 'm', apiKey: 'k' });
+    assert.deepEqual([r.ok, r.code, r.status], [false, code, status]);
+    assert.equal(JSON.stringify(r).includes('sk-leak'), false);
+  }
+  for (const status of [401, 403]) {
+    const stt = await modelsServer(t, { status, body: '' });
+    const r = await testSpeechServer({ url: stt.url, model: 'm' }, { keyWithheld: true });
+    assert.deepEqual([r.ok, r.reachableOnly, r.keyWithheld], [true, true, true]);
+    assert.match(r.message, /only sent after you save/);
+  }
+  for (const status of [404, 405]) {
+    const stt = await modelsServer(t, { status, body: '' });
+    const r = await testSpeechServer({ url: stt.url, model: 'm' });
+    assert.deepEqual([r.ok, r.reachableOnly, r.modelFound, r.status], [true, true, null, status]);
+    assert.match(r.message, /does not list models.*ends in \/v1/);
+  }
+  const closed = await startMockStt(() => {});
+  await closed.close();
+  assert.equal((await testSpeechServer({ url: closed.url, model: 'm' })).code, 'unreachable');
+});
+
+test('testSpeechServer does not follow redirects', async (t) => {
+  const target = await modelsServer(t);
+  for (const status of [301, 302, 307, 308]) {
+    const stt = await modelsServer(t, { status, body: '', headers: { location: `${target.url}/models` } });
+    const r = await testSpeechServer({ url: stt.url, model: 'whisper-1', apiKey: 'sk-hidden' });
+    assert.deepEqual([r.ok, r.code, r.status], [false, 'redirected', status]);
+  }
+  assert.deepEqual(target.requests, []);
+});
+
+test('testSpeechServer times out or is cancelled, before and during the reply', async (t) => {
+  const silent = await modelsServer(t, { answer: () => {} });
+  const stalled = await modelsServer(t, { answer: (req, res) => res.writeHead(200).write('{"data":[') });
+  for (const { url } of [silent, stalled]) {
+    assert.equal((await testSpeechServer({ url, model: 'm', timeoutMs: 80 })).code, 'timeout');
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    assert.equal((await testSpeechServer({ url, model: 'm' }, { signal: ac.signal })).code, 'cancelled');
+  }
+});
+
+test('/api/dictate/test answers 400 to bad input and 200 to a failed probe', async (t) => {
+  const stt = await modelsServer(t, { status: 500, body: '' });
+  await withHub(() => ({ agents: { fake: fakeSpec } }), async (hub, dir) => {
+    const call = (body) => postJson(hub, '/api/dictate/test', body);
+    const none = await call({});
+    assert.equal(none.status, 400);
+    assert.match((await none.json()).error, /Enter a speech server URL/);
+    for (const bad of [{ url: 'ftp://x' }, { url: 5 }, { url: '' }, { url: stt.url, model: '' }, { url: stt.url, apiKey: 5 }]) {
+      assert.equal((await call(bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.deepEqual(stt.requests, []);
+    const failed = await call({ url: stt.url, model: 'm', apiKey: 'typed' });
+    assert.equal(failed.status, 200);
+    assert.equal((await failed.json()).code, 'upstream_error');
+    assert.equal(stt.requests[0].auth, 'Bearer typed');
+    assert.equal(existsSync(path.join(dir, 'user-dictation.json')), false); // testing saves nothing
+
+    const url = `${hub.url}/api/dictate/test`;
+    const headers = { authorization: 'Bearer secret' };
+    assert.equal((await fetch(url, { headers })).status, 405);
+    assert.equal((await fetch(url, { method: 'POST', body: '{}' })).status, 401);
+    assert.equal((await fetch(url, { method: 'POST', headers, body: '{nope' })).status, 400);
+    assert.equal((await fetch(url, { method: 'POST', headers, body: JSON.stringify({ model: 'x'.repeat(16 * 1024) }) })).status, 413);
+  });
+});
+
+test('/api/dictate/test keeps to a locked URL and model', async (t) => {
+  const managed = await modelsServer(t);
+  const other = await modelsServer(t);
+  await withHub(() => ({ agents: { fake: fakeSpec }, dictation: { url: managed.url, model: 'whisper-1' } }), async (hub) => {
+    const r = await (await postJson(hub, '/api/dictate/test', { url: other.url, model: 'nope' })).json();
+    assert.equal(r.modelFound, true);
+    assert.equal(managed.requests.length, 1);
+    assert.deepEqual(other.requests, []);
+  });
+});
+
+test('/api/dictate/test sends a saved key only to the server it was saved for', async (t) => {
+  const [a, b, c] = [await modelsServer(t), await modelsServer(t), await modelsServer(t)];
+  await withHub(() => ({ agents: { fake: fakeSpec } }), async (hub, dir) => {
+    writeUserDictation(path.join(dir, 'user-dictation.json'), { url: a.url, apiKeys: { [a.origin]: 'key-a', [b.origin]: 'key-b' } });
+    const call = (body) => postJson(hub, '/api/dictate/test', body);
+    await call({});
+    await call({ url: b.url, apiKey: '' });
+    await call({ url: c.url });
+    await call({ url: a.url, clearApiKey: true });
+    assert.deepEqual(a.requests.map((r) => r.auth), ['Bearer key-a', null]);
+    assert.deepEqual(b.requests.map((r) => r.auth), ['Bearer key-b']);
+    assert.deepEqual(c.requests.map((r) => r.auth), [null]);
+  });
+});
+
+test('/api/dictate/test withholds a managed key from another server', async (t) => {
+  const saved = await modelsServer(t);
+  const draft = await modelsServer(t, { status: 401, body: '' });
+  await withHub(() => ({ agents: { fake: fakeSpec } }), async (hub, dir) => {
+    writeUserDictation(path.join(dir, 'user-dictation.json'), { url: saved.url, model: 'whisper-1' });
+    const call = async (body) => (await postJson(hub, '/api/dictate/test', body)).json();
+    const other = await call({ url: draft.url, apiKey: 'typed-but-locked' });
+    assert.deepEqual([other.ok, other.keyWithheld], [true, true]);
+    assert.deepEqual(draft.requests.map((r) => r.auth), [null]);
+    const same = await call({ url: saved.url });
+    assert.deepEqual([same.modelFound, same.keyWithheld], [true, undefined]);
+    assert.deepEqual(saved.requests.map((r) => r.auth), ['Bearer env-key']);
+  }, { SCREENSQUIRE_STT_API_KEY: 'env-key' });
+});
+
+test('/api/dictate/test stops asking the server when the client leaves', async (t) => {
+  let dropped = false;
+  const stt = await modelsServer(t, { answer: (req, res) => res.on('close', () => (dropped = true)) });
+  await withHub(() => ({ agents: { fake: fakeSpec } }), async (hub) => {
+    const ac = new AbortController();
+    const rejected = assert.rejects(postJson(hub, '/api/dictate/test', { url: stt.url }, ac.signal), { name: 'AbortError' });
+    await eventually(() => stt.requests.length, 'the probe to start');
+    ac.abort();
+    await rejected;
+    await eventually(() => dropped, 'the probe to be dropped', 3000);
+  });
 });

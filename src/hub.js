@@ -1,10 +1,23 @@
-import { timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { toPlain } from '../widget/redact.js';
-import { parseDataUrl } from './captures.js';
+import { getInstalledAgents } from './agents.js';
+import {
+  CAPTURE_ID_RE,
+  dataDir,
+  exceedsLimits,
+  listCaptureDirs,
+  measureCaptures,
+  parseDataUrl,
+  pruneCaptures,
+  pruneResult,
+  verifySafeSubdir,
+} from './captures.js';
 import { Chat } from './chat.js';
 import {
   dictationFile,
@@ -27,6 +40,8 @@ import {
   MAX_CLEAN_BODY_BYTES,
   MAX_DICTATE_BODY_BYTES,
   MAX_RAW_CHARS,
+  MAX_TEST_BODY_BYTES,
+  testSpeechServer,
   transcribeAudio,
 } from './dictation.js';
 import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
@@ -34,6 +49,11 @@ import { listChats } from './history.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
 const require = createRequire(import.meta.url);
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const PRUNE_DELAY_MS = 60_000;
+const HOURLY_MS = 60 * 60_000;
+const OWNER_LEASE_MS = 24 * HOURLY_MS;
+const CHAT_ID = /^[0-9a-f-]{36}$/;
 const FILES = {
   '/widget.js': new URL('../widget/widget.js', import.meta.url),
   '/context.js': new URL('../widget/context.js', import.meta.url),
@@ -55,6 +75,26 @@ const hostname = (host) => {
   }
 };
 const isLoopback = (name) => name === 'localhost' || name.endsWith('.localhost') || name === '127.0.0.1' || name === '[::1]';
+
+const liveHubInstances = new Set(); // hubs running in this process
+
+// Whether the hub that deleted a chat still runs, so the delete can still be undone there.
+// The time checks come first: after a crash or reboot another program can have the same process ID.
+function isOwnerAlive(record, { now = Date.now(), bootAt = now - os.uptime() * 1000 } = {}) {
+  const ts = record.refreshedAt ?? record.deletedAt;
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts < bootAt || now - ts > OWNER_LEASE_MS) return false;
+  if (record.ownerPid === process.pid) return liveHubInstances.has(record.instanceId);
+  if (!Number.isInteger(record.ownerPid) || record.ownerPid <= 0) return false;
+  try {
+    process.kill(record.ownerPid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+const validCaptureIds = (ids) => (Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && CAPTURE_ID_RE.test(id)) : []);
+const captureIdsOf = (items) => (Array.isArray(items) ? items.flatMap((it) => (it?.type === 'user' ? validCaptureIds(it.captureIds) : [])) : []);
 
 // Returns { handle, upgrade, close, url } so it can run alone or inside another dev server under `base`.
 export function createHub(options = {}) {
@@ -88,6 +128,174 @@ export function createHub(options = {}) {
   const idle = setInterval(() => chats.forEach((c) => c.releaseIfIdle()), 60_000);
   idle.unref();
 
+  // ---------- capture storage ----------
+  const hubInstanceId = randomUUID();
+  const chatCaptureCache = new Map(); // file -> { mtimeMs, size, captureIds }, so only changed chats are read again
+  let closed = false;
+  let pruneDebounceTimer = null;
+  const quietly = (run) => {
+    try {
+      return run();
+    } catch {
+      return undefined; // cleaning up must never take the host dev server down
+    }
+  };
+
+  // A deleted chat's captures are noted on disk, so they are removed even if this hub never gets to close.
+  function writeDeletedRecord(chatId, record) {
+    if (!CHAT_ID.test(chatId) || !verifySafeSubdir(config.cwd, 'deleted').safe) return;
+    const file = path.join(dataDir(config.cwd, 'deleted'), `${chatId}.json`);
+    const temp = `${file}.${randomUUID()}.tmp`; // renamed into place, so another hub never reads half a record
+    try {
+      writeFileSync(temp, JSON.stringify({ ...record, chatId, captureIds: validCaptureIds(record.captureIds) }), { flag: 'wx' });
+      renameSync(temp, file);
+    } catch (err) {
+      rmSync(temp, { force: true });
+      throw err;
+    }
+  }
+  function removeDeletedRecord(chatId) {
+    const { exists, safe, dir } = verifySafeSubdir(config.cwd, 'deleted');
+    if (exists && safe && CHAT_ID.test(chatId)) rmSync(path.join(dir, `${chatId}.json`), { force: true });
+  }
+  const ownRecord = (chat) => ({
+    captureIds: captureIdsOf(chat.items),
+    ownerPid: process.pid,
+    instanceId: hubInstanceId,
+    deletedAt: chat.deletedAt,
+    refreshedAt: Date.now(),
+  });
+  function noteDeleted(chat) {
+    const record = ownRecord(chat);
+    if (record.captureIds.length) quietly(() => writeDeletedRecord(chat.id, record));
+  }
+
+  function readDeletedRecords() {
+    const { exists, safe, dir } = verifySafeSubdir(config.cwd, 'deleted');
+    const found = new Map();
+    if (!exists || !safe) return found;
+    for (const name of quietly(() => readdirSync(dir)) ?? []) {
+      const chatId = name.slice(0, -'.json'.length);
+      if (!name.endsWith('.json') || !CHAT_ID.test(chatId)) continue;
+      quietly(() => {
+        const file = path.join(dir, name);
+        if (!lstatSync(file).isFile()) return;
+        const record = JSON.parse(readFileSync(file, 'utf8'));
+        if (record && typeof record === 'object') found.set(chatId, { chatId, captureIds: validCaptureIds(record.captureIds), record, onDisk: true });
+      });
+    }
+    return found;
+  }
+
+  // Sorts deleted chats into those that can still be restored somewhere (protected) and those that cannot (finalized).
+  // `includeOwn` is for closing, when this hub's own deleted chats can no longer be restored either.
+  function collectDeletedRecords({ includeOwn = false, extraDeletedChats = [] } = {}) {
+    const candidates = readDeletedRecords();
+    if (includeOwn) {
+      for (const chat of extraDeletedChats) {
+        const record = ownRecord(chat);
+        if (record.captureIds.length && !candidates.has(chat.id)) {
+          candidates.set(chat.id, { chatId: chat.id, captureIds: record.captureIds, record, onDisk: false });
+        }
+      }
+    }
+    const protectedIds = new Set();
+    const orphanIds = new Set();
+    const finalized = [];
+    for (const c of candidates.values()) {
+      const own = c.record.instanceId === hubInstanceId;
+      // Asked before looking for the chat's file: a live hub writes the record first and removes the file after.
+      if (own ? !includeOwn : isOwnerAlive(c.record)) {
+        c.captureIds.forEach((id) => protectedIds.add(id));
+      } else if (existsSync(path.join(config.cwd, '.screensquire', 'chats', `${c.chatId}.json`))) {
+        quietly(() => removeDeletedRecord(c.chatId)); // the chat is there after all
+      } else {
+        finalized.push(c);
+        c.captureIds.forEach((id) => orphanIds.add(id));
+      }
+    }
+    return { protectedIds, orphanIds, finalized };
+  }
+
+  // Drops the records that are dealt with, and keeps the others for a later try.
+  function settleDeletedRecords(finalized, result) {
+    for (const c of finalized) {
+      quietly(() => {
+        if (result.skippedReason !== null) {
+          if (!c.onDisk) writeDeletedRecord(c.chatId, c.record);
+          return;
+        }
+        const failed = c.captureIds.filter((id) => result.failedIds.includes(id));
+        if (failed.length) writeDeletedRecord(c.chatId, { ...c.record, captureIds: failed });
+        else removeDeletedRecord(c.chatId);
+      });
+    }
+  }
+
+  function savedChatCaptures() {
+    const dir = path.join(config.cwd, '.screensquire', 'chats');
+    const names = existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith('.json')) : [];
+    const files = new Set(names.map((name) => path.join(dir, name)));
+    for (const file of chatCaptureCache.keys()) if (!files.has(file)) chatCaptureCache.delete(file);
+    for (const file of files) {
+      // A chat that is half-written right now keeps what was known of it.
+      quietly(() => {
+        const { mtimeMs, size } = statSync(file);
+        const known = chatCaptureCache.get(file);
+        if (known?.mtimeMs === mtimeMs && known.size === size) return;
+        chatCaptureCache.set(file, { mtimeMs, size, captureIds: captureIdsOf(JSON.parse(readFileSync(file, 'utf8')).items) });
+      });
+    }
+    return [...chatCaptureCache.values()].flatMap((c) => c.captureIds);
+  }
+  function captureOwners(del, { includeOwn = false } = {}) {
+    const open = [...chats.values()];
+    const kept = open.filter((c) => c.busy || c.clients.size > 0);
+    if (!includeOwn) kept.push(...deleted.values());
+    const idsOf = (list) => list.flatMap((c) => captureIdsOf(c.items));
+    return {
+      protectedIds: new Set([...idsOf(kept), ...del.protectedIds]),
+      referencedIds: new Set([...idsOf(open), ...savedChatCaptures()]),
+    };
+  }
+
+  // Removes only the captures of chats deleted for good, whatever the limits are.
+  function purgeDeletedRecords({ includeOwn = false, extraDeletedChats = [] } = {}) {
+    const del = collectDeletedRecords({ includeOwn, extraDeletedChats });
+    if (!del.finalized.length) return;
+    const noLimits = { maxCount: 0, maxBytes: 0, maxAgeDays: 0 };
+    const result = pruneCaptures(config.cwd, noLimits, { ...captureOwners(del, { includeOwn }), orphanIds: del.orphanIds });
+    settleDeletedRecords(del.finalized, result);
+  }
+
+  // `force` runs now instead of at the scheduled moment. It does not weaken any protection.
+  function runCapturePrune({ force = false } = {}) {
+    if (closed) return pruneResult();
+    if (force) clearTimeout(pruneDebounceTimer);
+    const listing = listCaptureDirs(config.cwd);
+    if (!listing.ok) return pruneResult([], listing.skippedReason);
+    const del = collectDeletedRecords({ includeOwn: false });
+    if (!del.orphanIds.size && !exceedsLimits(config.captures, listing.entries)) return pruneResult(listing.entries);
+    const result = pruneCaptures(config.cwd, config.captures, { ...captureOwners(del), orphanIds: del.orphanIds, graceMs: 5 * 60_000 });
+    settleDeletedRecords(del.finalized, result);
+    return result;
+  }
+  function scheduleCapturePrune() {
+    if (closed) return;
+    clearTimeout(pruneDebounceTimer);
+    pruneDebounceTimer = setTimeout(() => quietly(runCapturePrune), PRUNE_DELAY_MS);
+    pruneDebounceTimer.unref();
+  }
+
+  liveHubInstances.add(hubInstanceId);
+  quietly(purgeDeletedRecords);
+  scheduleCapturePrune(); // not at once, so open tabs are back in their chats before the limits apply
+  const hourlyPruneTimer = setInterval(() => {
+    deleted.forEach(noteDeleted); // renews the lease on chats that can still be restored
+    quietly(runCapturePrune);
+  }, HOURLY_MS);
+  hourlyPruneTimer.unref();
+
   const goodToken = (given) => {
     const a = Buffer.from(String(given ?? ''));
     const b = Buffer.from(token);
@@ -116,17 +324,72 @@ export function createHub(options = {}) {
     return live.length;
   };
 
+  // Holds no secrets: it is shown in the chat box and served by /api/health.
+  async function buildDiagnostics() {
+    const installed = getInstalledAgents(config, { ttlMs: installedCache.ttlMs, now: installedCache.now?.() });
+    const repo = await readRepo(config.cwd).catch(() => null);
+    const eff = getEffectiveDictation();
+    const capStats = measureCaptures(config.cwd);
+    return {
+      version: PACKAGE_VERSION,
+      node: process.version,
+      agent: config.agent,
+      agents: Object.entries(config.agents).map(([id, spec]) => ({ id, label: spec.label, installed: installed.includes(id) })),
+      git: repo ? { branch: repo.branch, dirty: repo.files.length, github: repo.github ?? null } : null,
+      dictation: {
+        configured: Boolean(eff.url),
+        origin: urlOrigin(eff.url),
+        model: eff.model,
+        hasKey: Boolean(eff.apiKey),
+        cleanup: eff.cleanup !== false,
+      },
+      captures: { ...capStats, limits: config.captures },
+      chats: { open: chats.size, busy: [...chats.values()].filter((c) => c.busy).length },
+    };
+  }
+
+  // What to test: the form's values where they are not locked, else the saved ones. Throws on invalid input.
+  // A stored or managed key only ever goes to the origin it belongs to.
+  function resolveDictationTest(body) {
+    const effective = getEffectiveDictation();
+    const locked = effective.locked ?? {};
+    const given = (field) => validateDictationLayer({ [field]: body[field] }, 'dictation test')[field];
+    const url = locked.url || body.url === undefined ? effective.url : given('url');
+    if (!url) throw new Error('Enter a speech server URL (http:// or https://).');
+    const model = locked.model || body.model === undefined ? effective.model : given('model');
+    const targetOrigin = urlOrigin(url);
+    let apiKey = null;
+    let keyWithheld = false;
+    if (locked.apiKey) {
+      const sameOrigin = Boolean(effective.url && targetOrigin && targetOrigin === urlOrigin(effective.url));
+      if (sameOrigin) apiKey = effective.apiKey;
+      else keyWithheld = Boolean(effective.apiKey);
+    } else if (body.clearApiKey !== true) {
+      const typed = body.apiKey === undefined ? null : given('apiKey');
+      apiKey = typed ?? (targetOrigin ? (readUserDictation(dictationAt).apiKeys?.[targetOrigin] ?? null) : null);
+    }
+    return { settings: { ...effective, url, model, apiKey }, keyWithheld };
+  }
+
   async function api(req, res, route) {
     const reply = (code, body) => {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
     };
+    if (route === '/api/health') {
+      if (req.method !== 'GET') return reply(405, { error: 'Use GET' });
+      if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
+      const diagnostics = await buildDiagnostics();
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(diagnostics));
+    }
     if (req.method !== 'POST') return reply(405, { error: 'Use POST' });
     if (route === '/token') {
       return isLocalPage(req) ? reply(200, { token }) : reply(403, { error: 'Pairing needed' });
     }
     if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
-    const limit = route === '/api/dictate' ? MAX_DICTATE_BODY_BYTES : route === '/api/dictate/clean' ? MAX_CLEAN_BODY_BYTES : MAX_BYTES;
+    const limits = { '/api/dictate': MAX_DICTATE_BODY_BYTES, '/api/dictate/clean': MAX_CLEAN_BODY_BYTES, '/api/dictate/test': MAX_TEST_BODY_BYTES };
+    const limit = limits[route] ?? MAX_BYTES;
     const chunks = [];
     let size = 0;
     for await (const c of req) {
@@ -186,6 +449,26 @@ export function createHub(options = {}) {
         const payload = { error: err.message };
         if (err instanceof DictationError && err.code) payload.code = err.code;
         return reply(status, payload);
+      } finally {
+        res.off('close', onClose);
+      }
+      return;
+    }
+    if (route === '/api/dictate/test') {
+      let probe;
+      try {
+        probe = resolveDictationTest(body);
+      } catch (err) {
+        return reply(400, { error: err.message });
+      }
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const result = await testSpeechServer(probe.settings, { signal: ac.signal, keyWithheld: probe.keyWithheld });
+        if (!ac.signal.aborted) return reply(200, result);
       } finally {
         res.off('close', onClose);
       }
@@ -274,6 +557,8 @@ export function createHub(options = {}) {
     const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
+    chat.deletedAt = Date.now();
+    noteDeleted(chat); // before the chat's file goes, or a crash in between would lose track of its captures
     chat.delete();
     chats.delete(id);
     deleted.set(id, chat);
@@ -284,6 +569,7 @@ export function createHub(options = {}) {
     const chat = deleted.get(id);
     if (!chat) return;
     chat.undelete();
+    quietly(() => removeDeletedRecord(id));
     deleted.delete(id);
     chats.set(id, chat);
     broadcast({ t: 'undeleted', id });
@@ -454,6 +740,7 @@ export function createHub(options = {}) {
           const captures = (m.captures ?? []).slice(0, 10);
           if (Object.keys(appStates).length) captures.forEach((c) => (c.context = { ...c.context, pushedState: appStates }));
           await chat.prompt(String(m.text ?? ''), captures);
+          if (captures.length) scheduleCapturePrune();
         } else if (m.t === 'cancel') chat.cancel();
         else if (m.t === 'answer') chat.answer(m.id, m.option);
         else if (m.t === 'set') await chat.set(m.id, m.value);
@@ -496,7 +783,17 @@ export function createHub(options = {}) {
             ws.send(JSON.stringify({ t: 'dictationConfigError', error: err.message }));
           }
         } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd), agents: chat.agentOptions() }));
-        else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
+        else if (m.t === 'diagnostics') ws.send(JSON.stringify({ t: 'diagnostics', diagnostics: await buildDiagnostics() }));
+        else if (m.t === 'pruneCaptures') {
+          let reply; // always sent, or the button would stay disabled
+          try {
+            const result = runCapturePrune({ force: true });
+            reply = { result, diagnostics: await buildDiagnostics() };
+          } catch (err) {
+            reply = { error: err.message, diagnostics: await buildDiagnostics().catch(() => null) };
+          }
+          ws.send(JSON.stringify({ t: 'capturesPruned', ...reply }));
+        } else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
         else if (m.t === 'commit') await gitAction(ws, () => commit(ws, chat, m));
         else if (m.t === 'fileRead' || m.t === 'fileWrite' || m.t === 'revertTurn') {
           const requestId = m.requestId;
@@ -534,10 +831,18 @@ export function createHub(options = {}) {
   }
 
   function close() {
+    if (closed) return;
+    closed = true;
     clearInterval(idle);
+    clearInterval(hourlyPruneTimer);
+    clearTimeout(pruneDebounceTimer);
+    liveHubInstances.delete(hubInstanceId);
     chats.forEach((c) => c.stop());
     sockets.forEach((ws) => ws.terminate());
     wss.close();
+    // Undo ends here, so the captures of deleted chats can go.
+    quietly(() => purgeDeletedRecords({ includeOwn: true, extraDeletedChats: [...deleted.values()] }));
+    deleted.clear();
   }
 
   return { config, token, handle, upgrade, close };

@@ -241,7 +241,10 @@ export class Chat {
     let reachedReady = false;
     try {
       const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, c));
-      this.add({ type: 'user', text, thumbs: rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? '')) });
+      const captureIds = captures.map((c) => c.id);
+      const thumbs = rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? ''));
+      this.add({ type: 'user', text, thumbs, ...(captureIds.length && { captureIds }) });
+      this.save(); // now, so after a crash, or from another hub, it is still known which captures this chat owns
       this.status();
       turn = this.turns?.start(this.id) ?? null;
       before = await snapshotTree(this.config.cwd).catch(() => null);

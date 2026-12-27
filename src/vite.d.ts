@@ -28,6 +28,15 @@ export interface DictationOptions {
   cleanup?: boolean;
 }
 
+export interface CapturesOptions {
+  /** Most captures to keep in `.screensquire/captures/`. `0` disables this limit. Default: 200. */
+  maxCount?: number;
+  /** Most disk space for captures, in bytes. `0` disables this limit. Default: 262144000 (250 MB). */
+  maxBytes?: number;
+  /** Days to keep a capture. `0` disables this limit. Default: 14. */
+  maxAgeDays?: number;
+}
+
 export interface ScreenSquireOptions {
   /** For shared projects: stay off until a developer sets SCREENSQUIRE=1 in `.env.local`. */
   optIn?: boolean;
@@ -45,6 +54,8 @@ export interface ScreenSquireOptions {
   agents?: Record<string, Partial<AgentOptions>>;
   /** Voice dictation speech server and cleanup options. */
   dictation?: DictationOptions;
+  /** How many saved captures are kept, and for how long. */
+  captures?: CapturesOptions;
 }
 
 export default function screensquire(options?: ScreenSquireOptions): Plugin;

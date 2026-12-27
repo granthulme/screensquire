@@ -17,7 +17,7 @@ src/
   agents.js         Built-in ACP harness registry + PATH/executable detection (`getInstalledAgents`)
   config.js         Config loading (`screensquire.config.json`), user prefs & dictation config merging
   dictation.js      OpenAI-compatible `/audio/transcriptions` client + contained headless ACP cleanup
-  captures.js       Data-URL parsing & `.screensquire/captures/` persistence
+  captures.js       Data-URL parsing, `.screensquire/captures/` persistence, listing, measurement & symlink-safe pruning (limits + deleted-chat orphan cleanup)
   git.js            Branch switching, commit/push, git-tree turn snapshots, inline edits, safe revert
   history.js        `.screensquire/chats/` listing and search with mtime caching
   prompt.js         Prompt assembly with randomized data tags (`<app-data-*>`) against prompt injection
