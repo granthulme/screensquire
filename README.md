@@ -239,6 +239,56 @@ These are the defaults; `0` disables a limit. The oldest captures go first, and 
 
 If several hubs run on the same project, one cannot see which chats are open in another, so it can remove captures older than 5 minutes from a chat that is open there when a limit is exceeded.
 
+## Live MCP server
+
+ScreenSquire includes a built-in, zero-dependency **Model Context Protocol (MCP)** server so both in-chat ACP agents and external clients (Claude Code, Antigravity, Cursor, Codex, etc.) can inspect and optionally interact with your running, authenticated browser tab without launching a separate headless browser.
+
+### Tools and access modes
+
+Configure access in **Settings → MCP server**:
+
+- **Off**: exposes zero tools (`tools/list` is empty; `tools/call` returns an error without reaching the page).
+- **Read-only** *(default)*: enables the 5 inspection tools — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, and `capture_screenshot`.
+- **Full**: adds the 3 interactive tools — `interact_element`, `navigate_page`, and `scroll_page`.
+- **Custom**: choose any subset of the 8 tools individually.
+
+Your setting is stored in `~/.config/screensquire/mcp.json` (mode `0600`) independently of `preferences.json`. A missing file defaults to **Read-only** (`autoAttach: true`); a damaged or unreadable file fails closed to **Off**. Resetting general preferences never loosens MCP access.
+
+### Project restrictions (restrict-only)
+
+Projects can cap MCP access in `screensquire.config.json` or the Vite plugin's `mcp` option:
+
+```json
+{
+  "mcp": {
+    "mode": "read-only",
+    "autoAttach": false,
+    "tools": { "capture_screenshot": false }
+  }
+}
+```
+
+Project and plugin config can **only restrict** (intersect with) each developer's own setting — never raise access above what the developer chose.
+
+### Built-in auto-attach and external clients
+
+- **Auto-attach**: When enabled, ScreenSquire automatically attaches its live MCP server under the distinct name `screensquire-live` to new ACP chat sessions (using Streamable HTTP when the agent advertises `mcpCapabilities.http`, or the local `screensquire mcp` stdio bridge otherwise). Restrictions take effect immediately; newly enabled tools appear in new chat sessions.
+- **Panel-closed presence**: While MCP is enabled, open app tabs keep a lightweight presence connection to the hub so external MCP clients can reach the live page even when the chat panel is closed (without spawning an agent process).
+- **Stdio setup (recommended, zero secrets in config)**: Open **Settings → MCP server → Setup…** to copy the `.mcp.json` snippet or Claude Code CLI command:
+  ```sh
+  claude mcp add screensquire -- npx -y screensquire mcp --url http://127.0.0.1:4747/mcp
+  ```
+  `screensquire mcp` reads `~/.config/screensquire/token` locally and only connects to loopback URLs unless `--allow-remote` is passed.
+- **Streamable HTTP**: Clients that speak MCP Streamable HTTP directly can POST to `http://127.0.0.1:4747/mcp` (or `http://<vite-origin>/__screensquire/mcp` under Vite) with `Authorization: Bearer $(screensquire token)`.
+- **Self-signed HTTPS dev servers**: Certificate verification is never disabled. Set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` in your environment before starting ScreenSquire and your MCP client/agent (covering both external clients and auto-attach).
+
+### MCP security boundaries
+
+- No arbitrary JavaScript evaluation (`eval`) exists — only the 8 allowlisted tools.
+- `interact_element` blocks `[data-screensquire]` UI, redacts password/secret fields, refuses ambiguous selectors unless `selectorSteps` is provided, and refuses cross-origin, non-`http(s)`, `target="_blank"`, and ScreenSquire internal (`/__screensquire/`) links/forms.
+- `navigate_page` is strictly same-origin `http(s)` outside ScreenSquire internal routes; `back` and `forward` are gated by the browser Navigation API (`canGoBack`/`canGoForward`).
+- All outputs are redacted in the page and path-sanitized (keys and values) by the hub before returning to the client.
+
 ## Diagnostics
 
 **Settings → Diagnostics** shows how much space captures take, which agents are installed, and the ScreenSquire and Node versions. **Prune now** applies the capture limits at once, with the same protections.

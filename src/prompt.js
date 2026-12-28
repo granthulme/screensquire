@@ -80,7 +80,9 @@ export function summarise(c) {
   }
   const failed = (c.network ?? []).filter((x) => x.error || x.status >= 400).slice(-8);
   if (failed.length) out.push('Failed requests:', ...failed.map((x) => `- ${x.method} ${line(x.url, 200)} -> ${line(x.error ?? x.status, 100)}`));
-  if (c.actions?.length) out.push('Last user actions:', ...c.actions.slice(-6).map((x) => `- ${x.type} ${line(x.target ?? '', 160)}`));
+  if (c.actions?.length) {
+    out.push('Last user actions:', ...c.actions.slice(-6).map((x) => `- ${x.by === 'agent' ? '[agent] ' : ''}${x.type} ${line(x.target ?? '', 160)}`));
+  }
   if (c.appState) out.push(`App state provided for: ${line(Object.keys(c.appState).join(', '))}`);
   return out.join('\n');
 }

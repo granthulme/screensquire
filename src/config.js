@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { cleanPrefs } from '../widget/prefs.js';
+import { DEFAULT_MCP, DEFAULT_MCP_TOOLS, MCP_MODES, MCP_TOOL_IDS, OFF_MCP, OFF_MCP_TOOLS, cleanPrefs, resolveEffectiveMcp } from '../widget/prefs.js';
 import { AGENTS, detectInstalledAgents } from './agents.js';
 
 export const CONFIG_FILE = 'screensquire.config.json';
@@ -34,6 +34,7 @@ export const DEFAULTS = {
   agents: {}, // overrides or additions: { name: { label, command, args, env, model, mode, detect } }
   dictation: { ...DEFAULT_DICTATION },
   captures: { ...DEFAULT_CAPTURES }, // how much of .screensquire/captures/ is kept
+  mcp: null, // live-page MCP server: a project can only restrict what the user allows
 };
 
 const LANG_RE = /^[A-Za-z0-9-]{2,16}$/;
@@ -108,6 +109,39 @@ export function validateDictationLayer(raw, sourceLabel) {
       throw new Error(`Invalid dictation.cleanup in ${sourceLabel}: must be a boolean`);
     }
     out.cleanup = raw.cleanup;
+  }
+  return out;
+}
+
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+// A project, plugin or user MCP layer. Throws on anything invalid, naming where it came from.
+export function validateMcpLayer(raw, sourceLabel, { requireCustomTools = true } = {}) {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainObject(raw)) throw new Error(`Invalid mcp in ${sourceLabel}: must be an object`);
+  const out = {};
+  if (raw.mode !== undefined) {
+    if (typeof raw.mode !== 'string' || !Object.hasOwn(MCP_MODES, raw.mode)) {
+      throw new Error(`Invalid mcp.mode in ${sourceLabel}: must be one of ${Object.keys(MCP_MODES).join(', ')}`);
+    }
+    out.mode = raw.mode;
+  }
+  if (raw.autoAttach !== undefined) {
+    if (typeof raw.autoAttach !== 'boolean') throw new Error(`Invalid mcp.autoAttach in ${sourceLabel}: must be a boolean`);
+    out.autoAttach = raw.autoAttach;
+  }
+  if (raw.tools !== undefined) {
+    if (!isPlainObject(raw.tools)) throw new Error(`Invalid mcp.tools in ${sourceLabel}: must be an object of tool names to booleans`);
+    const tools = {};
+    for (const [id, value] of Object.entries(raw.tools)) {
+      if (!MCP_TOOL_IDS.includes(id)) throw new Error(`Invalid mcp.tools in ${sourceLabel}: unknown tool "${id}"`);
+      if (typeof value !== 'boolean') throw new Error(`Invalid mcp.tools.${id} in ${sourceLabel}: must be a boolean`);
+      tools[id] = value;
+    }
+    out.tools = tools;
+  }
+  if (out.mode === 'custom' && requireCustomTools && !out.tools) {
+    throw new Error(`Invalid mcp in ${sourceLabel}: mode "custom" needs a tools object`);
   }
   return out;
 }
@@ -293,10 +327,12 @@ export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
   const dictationLayers = { project: projectDictation, env: envDictation, override: overrideDictation };
   const projectCaptures = validateCapturesConfig(fromFile.captures, CONFIG_FILE);
   const overrideCaptures = validateCapturesConfig(given.captures, 'plugin/options');
+  const mcpLayers = { project: validateMcpLayer(fromFile.mcp, CONFIG_FILE), override: validateMcpLayer(given.mcp, 'plugin/options') };
 
   const config = { ...DEFAULTS, ...fromFile, ...given, cwd, env };
   config.captures = { ...DEFAULT_CAPTURES, ...projectCaptures, ...overrideCaptures };
   config.dictationLayers = dictationLayers;
+  config.mcpLayers = mcpLayers;
   config.dictation = resolveDictationConfig({
     project: projectDictation,
     env: envDictation,
@@ -330,6 +366,53 @@ export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
 const userDir = () => path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'screensquire');
 export const prefsFile = () => path.join(userDir(), 'preferences.json');
 export const dictationFile = () => path.join(userDir(), 'dictation.json');
+export const mcpFile = () => path.join(userDir(), 'mcp.json');
+export const tokenFile = () => path.join(userDir(), 'token');
+
+// The user's MCP choice. None saved yet means Read-only; a file that cannot be read or makes no sense means Off.
+export function readUserMcp(file) {
+  if (!existsSync(file)) return { ...DEFAULT_MCP, tools: { ...DEFAULT_MCP_TOOLS }, damaged: false };
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const layer = validateMcpLayer(raw, 'mcp.json', { requireCustomTools: false });
+    if (layer.mode === undefined || layer.autoAttach === undefined) throw new Error('mcp.json needs mode and autoAttach');
+    return { mode: layer.mode, autoAttach: layer.autoAttach, tools: { ...OFF_MCP_TOOLS, ...layer.tools }, damaged: false };
+  } catch {
+    return { ...OFF_MCP, tools: { ...OFF_MCP_TOOLS }, damaged: true };
+  }
+}
+
+export function writeUserMcp(file, policy) {
+  const layer = validateMcpLayer(policy, 'mcp settings', { requireCustomTools: false });
+  const clean = {
+    mode: layer.mode ?? DEFAULT_MCP.mode,
+    autoAttach: layer.autoAttach ?? DEFAULT_MCP.autoAttach,
+    tools: { ...OFF_MCP_TOOLS, ...layer.tools },
+  };
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(clean, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    renameSync(temp, file);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // ignore if filesystem does not support chmod
+    }
+  }
+  return clean;
+}
+
+export function resolveEffectiveMcpConfig(config, userFilePath) {
+  const user = readUserMcp(userFilePath);
+  const effective = resolveEffectiveMcp({ user, project: config.mcpLayers?.project ?? {}, override: config.mcpLayers?.override ?? {} });
+  return { ...effective, damaged: user.damaged };
+}
 
 export function readPrefs(file) {
   try {

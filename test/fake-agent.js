@@ -22,8 +22,27 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   const ok = (result) => out({ id: m.id, result });
   if (m.method === 'initialize') {
     if (slowInitMs > 0) await new Promise((r) => setTimeout(r, slowInitMs));
-    ok({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {} } } });
+    const mcpHttp = process.env.FAKE_AGENT_MCP_HTTP === '1';
+    ok({
+      protocolVersion: 1,
+      agentCapabilities: {
+        promptCapabilities: { image: true },
+        sessionCapabilities: { resume: {} },
+        ...(mcpHttp && { mcpCapabilities: { http: true } }),
+      },
+    });
   } else if (m.method === 'session/new' || m.method === 'session/resume') {
+    if (process.env.FAKE_AGENT_MCP_LOG_FILE) {
+      writeFileSync(
+        process.env.FAKE_AGENT_MCP_LOG_FILE,
+        JSON.stringify({
+          method: m.method,
+          mcpServers: m.params?.mcpServers ?? [],
+          envToken: process.env.SCREENSQUIRE_TOKEN ?? null,
+          envTokenFile: process.env.SCREENSQUIRE_TOKEN_FILE ?? null,
+        }),
+      );
+    }
     ok({
       ...(m.method === 'session/new' && { sessionId: 's1' }),
       models: { currentModelId: model, availableModels: [{ modelId: 'small', name: 'Small' }, { modelId: 'big', name: 'Big' }] },

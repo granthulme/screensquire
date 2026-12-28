@@ -1,11 +1,13 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, formatSourceHint, getProblems, latestProblemId, onProblem, startRecording, verifyElementPath } from './context.js';
+import { collect, componentName, formatSourceHint, getProblems, latestProblemId, onNavigation, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
-import { copyControl, h, icon, plural, wordmark } from './dom.js';
+import { copyControl, copyText, h, icon, plural, wordmark } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
+import { executeMcpTool, pageInfo } from './mcp.js';
 import { PICKER_CSS, deepElementAt, pickElement } from './picker.js';
-import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
+import { ACTIONS, DEFAULT_MCP, DEFAULT_PREFS, ENTER_KEYS, MCP_MODES, MCP_TOOLS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels, resolveEffectiveMcp } from './prefs.js';
+import { redactText } from './redact.js';
 import { formatSourceLocation } from './stack.js';
 import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, createTriage, problemSignature } from './triage.js';
 import {
@@ -222,9 +224,45 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .chg-edit textarea{font:12px/1.45 ui-monospace,monospace;min-height:72px;max-height:220px;white-space:pre;overflow:auto}
 .chg-edit .row{align-items:center}
 .chg-edit .error{font-size:12px;margin:0}
+.mcp-pill{font-size:11px;padding:2px 7px;border-radius:999px;background:var(--soft);border:1px solid var(--link);color:var(--link);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:140px}
+.settings .field-head{margin:12px 0 2px}.settings .field-head h3{margin:0}
+.mcp-banner{font-size:12px;padding:6px 8px;border-radius:6px;background:var(--soft);border:1px solid var(--line);color:var(--dim);margin:2px 0 4px}
+.mcp-banner.bad{border-color:var(--bad);color:var(--bad)}
+.mcp-tools{display:flex;flex-direction:column;gap:5px;margin:4px 0 6px}
+.mcp-tools-group{font-size:11.5px;font-weight:600;color:var(--dim);margin-top:4px}
+.mcp-tool-row{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;cursor:pointer}
+.mcp-tool-row input{accent-color:var(--act);margin-top:2px;flex:none}
+.mcp-tool-meta{display:flex;flex-direction:column;gap:1px;min-width:0}
+.mcp-tool-desc{font-size:11.5px;color:var(--dim)}
+.mcp-tool-cap{font-size:11.5px;color:var(--bad)}
+.mcp-details{margin:2px 0 4px}
+.mcp-details>summary{font-size:12.5px;color:var(--link);cursor:pointer;padding:2px 0;user-select:none}
+.mcp-sheet-body{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;min-height:0}
+.mcp-status-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:var(--soft);border:1px solid var(--line);font-size:12px;flex-wrap:wrap}
+.mcp-badge{font-weight:600;font-size:11.5px;padding:1px 6px;border-radius:999px;border:1px solid var(--line)}
+.mcp-badge.on{color:var(--add);border-color:var(--add)}.mcp-badge.off{color:var(--dim)}
+.mcp-snippet{display:flex;flex-direction:column;gap:4px}
+.mcp-snippet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--dim)}
+.mcp-snippet-actions{display:inline-flex;align-items:center;gap:6px;flex:none}
+.mcp-snippet pre{margin:0;max-height:140px;font-size:11.5px;flex:none}
+.mcp-steps{display:flex;flex-direction:column;gap:3px;font-size:12px;margin:2px 0}
+.mcp-step-ok{color:var(--add)}.mcp-step-bad{color:var(--bad)}.mcp-step-dim{color:var(--dim)}
 `;
 
-const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null };
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null, mcp: null };
+const savedPageId = !companion ? load(sessionStorage, 'pageId') : null;
+if (!companion) keep(sessionStorage, 'pageId', null);
+let pageId = !companion ? (savedPageId || crypto.randomUUID()) : null;
+let hubClockOffsetMs = 0;
+const getHubNow = () => Date.now() + hubClockOffsetMs;
+const syncHubClock = (serverNow) => {
+  if (typeof serverNow === 'number' && Number.isFinite(serverNow)) hubClockOffsetMs = serverNow - Date.now();
+};
+const cancelledMcpReqs = new Set();
+let chatJoined = false;
+let mcpSheet = null;
+let lastPresenceProbeAt = 0;
+let presenceProbing = false;
 const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
 const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
 const HUNK_GONE = 'This hunk no longer exists.';
@@ -355,6 +393,17 @@ function updateDockBtn() {
   dockBtn.replaceChildren(icon(name));
 }
 const sideBtn = button('sidebar', 'Open chat history', () => setHistory(!historyOpen), 'ic side');
+const mcpPill = h('span', { className: 'mcp-pill', role: 'status', hidden: true });
+let mcpPillTimer = null;
+function showMcpActivity(toolName) {
+  mcpPill.textContent = `MCP: ${toolName}`;
+  mcpPill.hidden = false;
+  clearTimeout(mcpPillTimer);
+  mcpPillTimer = setTimeout(() => {
+    mcpPill.hidden = true;
+    mcpPill.textContent = '';
+  }, 2000);
+}
 const chatBox = h(
   'section',
   { className: 'chat', 'aria-label': 'ScreenSquire' },
@@ -362,6 +411,7 @@ const chatBox = h(
     h('div', { className: 'brandbar' },
       sideBtn,
       wordmark({ trail: false }),
+      mcpPill,
       h('div', { className: 'win-actions' }, settingsBtn, dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false)))),
     h('div', { className: 'ctrl' },
       picks,
@@ -397,7 +447,7 @@ function setOpen(open) {
   main.hidden = !open;
   fab.hidden = open || companion;
   if (open) {
-    connect();
+    connect({ join: true });
     input.focus();
   }
 }
@@ -547,22 +597,75 @@ async function getToken() {
   return res ? load(localStorage, 'token') : undefined; // undefined: hub unreachable
 }
 
-async function connect() {
-  if (ws) return;
-  ws = {}; // reserves the slot while the token loads
+const currentPageMeta = () => ({
+  pageId,
+  url: redactText(location.href),
+  title: document.title,
+  visible: document.visibilityState === 'visible',
+  visibilityState: document.visibilityState,
+  focused: document.hasFocus(),
+  mcp: 1,
+});
+const sendTabMeta = () => {
+  if (!companion && ws?.readyState === 1) post({ t: 'tabMeta', ...currentPageMeta() });
+};
+const wantsMcpPresence = () => !companion && Boolean(state.mcp?.enabled);
+
+async function initPresence({ force = false } = {}) {
+  if (companion || ws || !main.hidden || presenceProbing) return;
+  if (!force && Date.now() - lastPresenceProbeAt < 3000) return;
+  lastPresenceProbeAt = Date.now();
+  presenceProbing = true;
+  try {
+    const tok = await getToken();
+    if (!tok) return;
+    token = tok;
+    const res = await fetch(new URL('api/mcp/state', BASE), { headers: { authorization: `Bearer ${tok}` } }).catch(() => null);
+    if (!res?.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data?.mcp) state.mcp = data.mcp;
+    if (state.mcp?.enabled && !ws && main.hidden) connect({ join: false });
+  } finally {
+    presenceProbing = false;
+  }
+}
+
+async function connect({ join = true } = {}) {
+  if (ws) {
+    if (join) {
+      if (ws.readyState === 1 && !chatJoined) post({ t: 'joinChat', chat: state.chat });
+      else if (ws.pendingJoin === false) ws.pendingJoin = true;
+    }
+    return;
+  }
+  const slot = { pendingJoin: join };
+  ws = slot; // reserves the slot while the token loads
   token = await getToken();
   if (!token) {
     ws = null;
+    if (!slot.pendingJoin && main.hidden && !companion) return;
     if (token === null) return askToken();
     return reconnect();
   }
+  const shouldJoin = Boolean(slot.pendingJoin || !main.hidden || companion);
   const url = new URL('ws', BASE);
   url.protocol = url.protocol.replace('http', 'ws');
   const socket = (ws = new WebSocket(url));
-  socket.onopen = () => socket.send(JSON.stringify({ t: 'hello', token, chat: state.chat }));
+  socket.onopen = () => {
+    const joinNow = Boolean(shouldJoin || !main.hidden || companion);
+    socket.send(
+      JSON.stringify({
+        t: 'hello',
+        token,
+        ...(joinNow ? { chat: state.chat } : { join: false }),
+        ...(!companion && { page: currentPageMeta() }),
+      }),
+    );
+  };
   socket.onmessage = (e) => receive(JSON.parse(e.data));
   socket.onclose = (e) => {
     ws = null;
+    chatJoined = false;
     state.ready = false;
     for (const reqId of pendingSourceReqs.keys()) settleSourceReq(reqId, null);
     if (sheet?.go.disabled) sheet.done('The connection was lost. Check the branch and log before trying again.');
@@ -588,18 +691,22 @@ async function connect() {
     }
     for (const id of affected) rerenderChangeCard(id);
     dictationSheet?.lost();
+    mcpSheet?.lost();
     settings?.lost();
     renderBar();
     if (e.code === 4401) {
       keep(localStorage, 'token', null);
-      askToken('That token was not accepted.');
+      if (companion || !main.hidden) askToken('That token was not accepted.');
     } else reconnect();
   };
 }
 
 function reconnect() {
-  if (retry === 1) showEmpty('Cannot reach the ScreenSquire hub. Start it in your project with: screensquire');
-  setTimeout(() => (companion || !main.hidden || state.busy) && connect(), Math.min(10000, 500 * 2 ** retry++));
+  if (retry === 1 && (companion || !main.hidden)) showEmpty('Cannot reach the ScreenSquire hub. Start it in your project with: screensquire');
+  setTimeout(
+    () => (companion || !main.hidden || state.busy || wantsMcpPresence()) && connect({ join: companion || !main.hidden }),
+    Math.min(10000, 500 * 2 ** retry++),
+  );
 }
 
 function askToken(problem) {
@@ -642,7 +749,63 @@ function settleSourceReq(reqId, answer) {
 
 function receive(m) {
   retry = 0;
-  if (m.t === 'chat') {
+  if (m.t === 'presence') {
+    if (typeof m.pageId === 'string' && m.pageId) pageId = m.pageId;
+    syncHubClock(m.serverNow);
+    if (m.mcp !== undefined) state.mcp = m.mcp;
+    if (!main.hidden && !chatJoined) post({ t: 'joinChat', chat: state.chat });
+    settings?.draw();
+    mcpSheet?.draw();
+  } else if (m.t === 'mcp') {
+    state.mcp = m.mcp;
+    settings?.draw();
+    mcpSheet?.draw();
+    if (!companion && main.hidden && !chatJoined && !m.mcp?.enabled && ws?.readyState === 1) {
+      lastPresenceProbeAt = 0;
+      ws.close(1000, 'MCP disabled');
+    }
+  } else if (m.t === 'mcpConfigSaved') {
+    state.mcp = m.mcp;
+    settings?.draw();
+    mcpSheet?.draw();
+  } else if (m.t === 'mcpConfigError') {
+    flash(m.error || 'Could not update MCP settings.');
+  } else if (m.t === 'mcpPing') {
+    syncHubClock(m.serverNow);
+    post({ t: 'mcpPong', reqId: m.reqId, page: pageInfo(pageId) });
+  } else if (m.t === 'mcpCancel') {
+    if (m.reqId) {
+      cancelledMcpReqs.add(m.reqId);
+      if (cancelledMcpReqs.size > 200) cancelledMcpReqs.delete(cancelledMcpReqs.values().next().value);
+    }
+  } else if (m.t === 'mcpCall') {
+    executeMcpTool({
+      tool: m.tool,
+      args: m.args,
+      pageId,
+      hubBaseHref: BASE.href,
+      expiresAt: m.expiresAt,
+      getHubNow,
+      isCancelled: () => cancelledMcpReqs.has(m.reqId),
+      effectiveTools: m.effectiveTools,
+      getPolicy: () => state.mcp,
+      getTriageGroups: () => triage.list(),
+      isOverlayActive: () => modalActive,
+      enqueueMcpCapture,
+      hide,
+      onActivity: showMcpActivity,
+    }).then(
+      (result) => {
+        if (!cancelledMcpReqs.has(m.reqId)) post({ t: 'mcpResult', reqId: m.reqId, ok: true, result });
+      },
+      (err) => {
+        if (!cancelledMcpReqs.has(m.reqId)) post({ t: 'mcpResult', reqId: m.reqId, ok: false, error: err?.message || String(err) });
+      },
+    );
+  } else if (m.t === 'chat') {
+    chatJoined = true;
+    if (typeof m.pageId === 'string' && m.pageId) pageId = m.pageId;
+    syncHubClock(m.serverNow);
     const switched = state.chat && state.chat !== m.id;
     Object.assign(state, {
       chat: m.id,
@@ -653,6 +816,7 @@ function receive(m) {
       busy: m.busy,
       items: m.items,
       ...(m.dictation !== undefined && { dictation: m.dictation }),
+      ...(m.mcp !== undefined && { mcp: m.mcp }),
     });
     if (switched) {
       cancelDictation();
@@ -672,6 +836,7 @@ function receive(m) {
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
     if (settings && !state.diagnostics) post({ t: 'diagnostics' }); // opened while there was no connection
     settings?.draw();
+    mcpSheet?.draw();
   } else if (m.t === 'sourceResolved') {
     settleSourceReq(String(m.reqId), m);
   } else if (m.t === 'diagnostics') {
@@ -1528,8 +1693,66 @@ function describePrune(r) {
   return 'Nothing to prune.';
 }
 
+let helpTipSeq = 0;
+function createHelpTips(container) {
+  const openTips = new Set();
+  const closeTips = (except = null) => {
+    for (const wrap of [...openTips]) {
+      if (wrap === except) continue;
+      delete wrap.dataset.open;
+      wrap.querySelector('.help-btn')?.setAttribute('aria-expanded', 'false');
+      openTips.delete(wrap);
+    }
+  };
+  container.addEventListener('click', (e) => {
+    if (!e.composedPath().some((n) => n?.classList?.contains?.('help-wrap'))) closeTips();
+  });
+  container.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openTips.size) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeTips();
+    }
+  });
+  const helpTip = (label, paragraphs) => {
+    const tipId = `ss-tip-${++helpTipSeq}`;
+    const btn = h('button', {
+      type: 'button',
+      className: 'help-btn',
+      'aria-label': `Help: ${label}`,
+      'aria-describedby': tipId,
+      'aria-expanded': 'false',
+      onclick: (e) => {
+        e.stopPropagation();
+        const isOpen = 'open' in wrap.dataset;
+        closeTips(isOpen ? null : wrap);
+        if (isOpen) {
+          delete wrap.dataset.open;
+          btn.setAttribute('aria-expanded', 'false');
+          openTips.delete(wrap);
+        } else {
+          wrap.dataset.open = '';
+          btn.setAttribute('aria-expanded', 'true');
+          openTips.add(wrap);
+        }
+      },
+    }, icon('help'));
+    const tip = h('div', { id: tipId, role: 'tooltip', className: 'tooltip' },
+      h('div', { className: 'tooltip-box' }, ...paragraphs.map((parts) => h('p', {}, ...parts))));
+    const wrap = h('span', { className: 'help-wrap' }, btn, tip);
+    return wrap;
+  };
+  return { helpTip, closeTips, openTips };
+}
+
+function mcpStateOrDefault() {
+  if (state.mcp) return state.mcp;
+  return { ...resolveEffectiveMcp({ user: DEFAULT_MCP }), endpoint: new URL('mcp', BASE).href, connectedPages: companion ? 0 : 1, damaged: false };
+}
+
 function openSettings() {
   micMenu?.close();
+  mcpSheet?.close();
   settings?.close();
   const sizeText = h('span', { 'data-panel-size': '' });
   const resetSizeBtn = h('button', {
@@ -1565,11 +1788,14 @@ function openSettings() {
       h('p', { role: 'status', textContent: pruning ? 'Pruning…' : (pruneNote?.text ?? ''), style: pruneNote?.bad ? 'color:var(--bad)' : '', hidden: !pruning && !pruneNote }),
       row('Agents', h('span', { textContent: `${installed.length}/${d.agents.length} installed` })),
       ...(installed.length ? [h('p', { textContent: installed.map((a) => a.label).join(', ') })] : []),
+      ...(d.mcp ? [row('MCP server', h('span', { textContent: d.mcp.enabled ? `${plural(d.mcp.effectiveToolsCount, 'tool')} · ${plural(d.mcp.connectedPages, 'page')}` : 'Off' }))] : []),
       row('Hub', h('span', { textContent: `v${d.version} · Node ${d.node}` })),
     ];
   };
   const body = h('div', { className: 'settings' });
   const el = h('div', { className: 'sheet' }, h('header', {}, 'Settings', button('close', 'Close', () => me.close())), body);
+  const { helpTip, closeTips } = createHelpTips(el);
+  let customToolsOpen = false;
   const row = (name, control) => h('div', { className: 'set' }, h('span', { textContent: name }), control);
   const enterPick = (name, id, other) => {
     const options = ENTER_KEYS.map((value) => ({ value, name: keyLabels(value, MAC).join(' + ') }));
@@ -1665,6 +1891,110 @@ function openSettings() {
         } })),
         row('Cleanup model', cleanupSelect),
         ...(!modelSetting?.options?.length ? [h('p', { textContent: 'Cleanup model choices appear once the active agent reports its models.' })] : []),
+        ...(() => {
+          const mcp = mcpStateOrDefault();
+          const user = mcp.user ?? DEFAULT_MCP;
+          const effSet = new Set(mcp.effectiveTools ?? []);
+          const restrictedTools = mcp.restrictedTools ?? {};
+          const capLabel = (by) => (by === 'override' ? '(off by plugin options)' : '(off by project config)');
+          const mcpHelp = helpTip('MCP server', [
+            [h('strong', { textContent: 'Why set it up: ' }), 'Gives coding agents live access to this running, authenticated browser tab — DOM, React/Vue/Svelte source file:line, runtime errors, live screenshots, and optional interactions — without spinning up a separate headless browser.'],
+            [h('strong', { textContent: 'Built-in chats: ' }), 'With Auto-attach enabled, ScreenSquire automatically attaches its live MCP server (', h('code', { textContent: 'screensquire-live' }), ') to new chat sessions.'],
+            [h('strong', { textContent: 'External clients: ' }), 'Click ', h('strong', { textContent: 'Setup…' }), ' to copy Stdio or Streamable HTTP config for Claude Code, Antigravity, Cursor, or Codex. Your setting is stored in ', h('code', { textContent: '~/.config/screensquire/mcp.json' }), '; project config can only restrict access, never raise it.'],
+          ]);
+          const modeButtons = Object.entries(MCP_MODES).map(([mode, label]) =>
+            h('button', {
+              type: 'button',
+              textContent: label,
+              'aria-label': `MCP access: ${label}`,
+              'aria-pressed': String(user.mode === mode),
+              'data-id': `mcp-mode-${mode}`,
+              onclick: () => {
+                closeTips();
+                post({ t: 'mcpConfig', config: { mode } });
+              },
+            }),
+          );
+          const summaryText = !mcp.enabled
+            ? (mcp.restrictionSummary ? `0 tools enabled (${mcp.restrictionSummary}).` : 'MCP server is off — no tools are exposed.')
+            : `${plural(effSet.size, 'tool')} enabled${mcp.restrictionSummary ? ` (${mcp.restrictionSummary})` : ''}.`;
+          const renderToolGroup = (title, tier) => {
+            const list = MCP_TOOLS.filter((t) => t.tier === tier);
+            return [
+              h('div', { className: 'mcp-tools-group', textContent: title }),
+              ...list.map((tool) => {
+                const isChecked = user.mode === 'custom'
+                  ? Boolean(user.tools?.[tool.id])
+                  : user.mode === 'full' || (user.mode === 'read-only' && tool.tier === 'read');
+                const cappedBy = restrictedTools[tool.id];
+                const cb = h('input', {
+                  type: 'checkbox',
+                  'data-id': `mcp-tool-${tool.id}`,
+                  'aria-label': tool.label,
+                  checked: isChecked,
+                  onchange: (e) => {
+                    const baseTools = user.mode === 'custom'
+                      ? { ...(user.tools ?? {}) }
+                      : Object.fromEntries(MCP_TOOLS.map((t) => [t.id, user.mode === 'full' || (user.mode === 'read-only' && t.tier === 'read')]));
+                    baseTools[tool.id] = e.target.checked;
+                    post({ t: 'mcpConfig', config: { mode: 'custom', tools: baseTools } });
+                  },
+                });
+                return h('label', { className: 'mcp-tool-row' },
+                  cb,
+                  h('span', { className: 'mcp-tool-meta' },
+                    h('span', {}, tool.label, cappedBy ? ' ' : null, cappedBy ? h('span', { className: 'mcp-tool-cap', textContent: capLabel(cappedBy) }) : null),
+                    h('span', { className: 'mcp-tool-desc', textContent: tool.description }),
+                  ),
+                );
+              }),
+            ];
+          };
+          const toolsBox = h('div', { className: 'mcp-tools' },
+            ...renderToolGroup('Read-only tools', 'read'),
+            ...renderToolGroup('Interactive tools', 'write'),
+          );
+          const toolsSection = user.mode === 'off'
+            ? null
+            : user.mode === 'custom'
+              ? toolsBox
+              : h('details', {
+                  className: 'mcp-details',
+                  open: customToolsOpen,
+                  ontoggle: (e) => { customToolsOpen = e.target.open; },
+                }, h('summary', { textContent: 'Customize individual tools' }), toolsBox);
+          const autoAttachCap = mcp.autoAttachRestrictedBy ? ` ${capLabel(mcp.autoAttachRestrictedBy)}` : '';
+          return [
+            h('div', { className: 'field-head' }, h('h3', { textContent: 'MCP server' }), mcpHelp),
+            mcp.damaged ? h('div', { className: 'mcp-banner bad', role: 'alert', textContent: '~/.config/screensquire/mcp.json could not be read — MCP defaulted to Off until you choose a mode.' }) : null,
+            mcp.restrictionSummary ? h('div', { className: 'mcp-banner', 'data-mcp-restriction': '', textContent: mcp.restrictionSummary }) : null,
+            row('Access', h('div', { className: 'seg', role: 'group', 'aria-label': 'MCP access level' }, ...modeButtons)),
+            h('p', { 'data-mcp-summary': '', textContent: summaryText }),
+            toolsSection,
+            h('label', { className: 'field-check' },
+              h('input', {
+                type: 'checkbox',
+                'data-id': 'mcp-auto-attach',
+                'aria-label': 'Auto-attach to ScreenSquire chats',
+                checked: Boolean(user.autoAttach),
+                onchange: (e) => post({ t: 'mcpConfig', config: { autoAttach: e.target.checked } }),
+              }),
+              'Auto-attach to ScreenSquire chats',
+              autoAttachCap ? h('span', { className: 'mcp-tool-cap', textContent: autoAttachCap }) : null,
+            ),
+            h('p', { textContent: 'Restrictions take effect immediately; newly enabled tools appear in new chat sessions.' }),
+            row('External clients', h('button', {
+              type: 'button',
+              className: 'btn',
+              'data-id': 'mcp-setup',
+              textContent: 'Setup…',
+              onclick: () => {
+                me.close();
+                openMcpSetup();
+              },
+            })),
+          ].filter(Boolean);
+        })(),
         h('h3', { textContent: 'Shortcuts' }),
         ...Object.keys(ACTIONS).filter((id) => !companion || (id !== 'chat' && id !== 'pick')).map(keyRow),
         h('p', { role: 'status', textContent: note || (listening ? 'Backspace turns it off. Esc cancels.' : 'Select a shortcut to change it.') }),
@@ -1690,6 +2020,50 @@ function openSettings() {
 
 // ---------- capturing ----------
 let capturing = false;
+let activeMcpCapture = null;
+let userCaptureWaiting = 0;
+const mcpCaptureQueue = [];
+
+function pumpMcpCaptureQueue() {
+  if (activeMcpCapture || userCaptureWaiting > 0 || !mcpCaptureQueue.length) return;
+  while (mcpCaptureQueue.length) {
+    const job = mcpCaptureQueue.shift();
+    if (job.isCancelled?.() || (job.expiresAt != null && job.getHubNow() >= job.expiresAt)) {
+      job.reject(new Error('MCP screenshot expired or was cancelled before capturing.'));
+      continue;
+    }
+    activeMcpCapture = (async () => {
+      try {
+        job.resolve(await job.run());
+      } catch (err) {
+        job.reject(err);
+      } finally {
+        activeMcpCapture = null;
+        pumpMcpCaptureQueue();
+      }
+    })();
+    return;
+  }
+}
+
+function enqueueMcpCapture(run, { expiresAt = null, getHubNow: hubNow = getHubNow, isCancelled = () => false } = {}) {
+  return new Promise((resolve, reject) => {
+    mcpCaptureQueue.push({ run, resolve, reject, expiresAt, getHubNow: hubNow, isCancelled });
+    pumpMcpCaptureQueue();
+  });
+}
+
+async function withUserCaptureSlot(run) {
+  userCaptureWaiting++;
+  try {
+    if (activeMcpCapture) await activeMcpCapture.catch(() => {});
+    return await run();
+  } finally {
+    userCaptureWaiting--;
+    pumpMcpCaptureQueue();
+  }
+}
+
 // Resolves with whether `run` went through without an error.
 async function attempt(run) {
   if (capturing) {
@@ -1723,8 +2097,8 @@ async function prepare() {
       return void (await share({ companion }));
     } catch (err) {
       if (companion) throw new Error('Nothing was shared, so there is nothing to capture.');
-      declined = true;
-      if (err.name !== 'NotAllowedError') console.warn('ScreenSquire: screen sharing failed', err);
+      if (err?.name === 'NotAllowedError') declined = true;
+      else console.warn('ScreenSquire: screen sharing failed', err);
     }
   }
   if (companion) throw new Error('This browser cannot share the screen. Use Chrome on a computer.');
@@ -1734,7 +2108,7 @@ const contextFor = async (extra) => (companion ? { capturedAt: new Date().toISOS
 
 async function shoot() {
   await prepare();
-  const { canvas } = await grab({ hide });
+  const { canvas } = await withUserCaptureSlot(() => grab({ hide }));
   addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() });
 }
 
@@ -1750,7 +2124,7 @@ async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null
   const sent = groups.slice(0, MAX_ATTACH_GROUPS);
   const attach = async () => {
     await prepare();
-    const { canvas } = await grab({ hide });
+    const { canvas } = await withUserCaptureSlot(() => grab({ hide }));
     const context = { ...(await contextFor()), triageProblems: buildTriageContextEntry(sent) };
     const added = addDraft({
       kind: 'error triage',
@@ -1771,7 +2145,7 @@ async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null
 
 async function shootRegion() {
   await prepare();
-  const { canvas, matchesPage } = await grab({ hide });
+  const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
   const area = await inOverlay(() => selectArea(canvas));
   if (!area) return;
   const part = crop(canvas, area);
@@ -1803,13 +2177,13 @@ async function captureTarget(el) {
     let before = measureTarget(el);
     let error = targetProblem(before);
     if (error) return { error };
-    let shot = await grab({ hide, pageOnly });
+    let shot = await withUserCaptureSlot(() => grab({ hide, pageOnly }));
     if (!shot.matchesPage) {
       pageOnly = true;
       before = measureTarget(el);
       error = targetProblem(before);
       if (error) return { error };
-      shot = await grab({ hide, pageOnly });
+      shot = await withUserCaptureSlot(() => grab({ hide, pageOnly }));
     }
     const final = measureTarget(el);
     if (!final) return { error: GONE };
@@ -2299,44 +2673,30 @@ function openDictationSetup() {
     showTest(text, color);
   };
 
-  let tipSeq = 0;
-  const openTips = new Set();
-  const closeTips = (except = null) => {
-    for (const wrap of [...openTips]) {
-      if (wrap === except) continue;
-      delete wrap.dataset.open;
-      wrap.querySelector('.help-btn')?.setAttribute('aria-expanded', 'false');
-      openTips.delete(wrap);
-    }
-  };
-  const helpTip = (label, paragraphs) => {
-    const tipId = `ss-tip-${++tipSeq}`;
-    const btn = h('button', {
-      type: 'button',
-      className: 'help-btn',
-      'aria-label': `How to configure ${label}`,
-      'aria-describedby': tipId,
-      'aria-expanded': 'false',
-      onclick: (e) => {
-        e.stopPropagation();
-        const isOpen = 'open' in wrap.dataset;
-        closeTips(isOpen ? null : wrap);
-        if (isOpen) {
-          delete wrap.dataset.open;
-          btn.setAttribute('aria-expanded', 'false');
-          openTips.delete(wrap);
-        } else {
-          wrap.dataset.open = '';
-          btn.setAttribute('aria-expanded', 'true');
-          openTips.add(wrap);
-        }
-      },
-    }, icon('help'));
-    const tip = h('div', { id: tipId, role: 'tooltip', className: 'tooltip' },
-      h('div', { className: 'tooltip-box' }, ...paragraphs.map((parts) => h('p', {}, ...parts))));
-    const wrap = h('span', { className: 'help-wrap' }, btn, tip);
-    return wrap;
-  };
+  const form = h('form', {
+    className: 'sheet',
+    onsubmit: (e) => {
+      e.preventDefault();
+      errEl.hidden = true;
+      if (ws?.readyState !== 1) return me.fail('Not connected to the ScreenSquire hub.');
+      const cfg = {};
+      if (!locked.url) {
+        const { url, error } = readUrl();
+        if (error) return me.fail(error);
+        cfg.url = url;
+      }
+      if (!locked.model) cfg.model = modelIn.value.trim() || 'whisper-large-v3';
+      if (!locked.language) cfg.language = langIn.value.trim();
+      if (!locked.cleanup) cfg.cleanup = cleanIn.checked;
+      if (!locked.apiKey) {
+        if (clearKey.checked) cfg.clearApiKey = true;
+        else if (keyIn.value.trim()) cfg.apiKey = keyIn.value.trim();
+      }
+      saveBtn.disabled = true;
+      post({ t: 'dictationConfig', config: cfg });
+    },
+  });
+  const { helpTip } = createHelpTips(form);
 
   const field = (label, el, lock, hint, tip) => h('div', { className: 'field' },
     h('div', { className: 'field-head' }, h('label', { textContent: label }), tip ?? null),
@@ -2368,49 +2728,19 @@ function openDictationSetup() {
   for (const el of [urlIn, modelIn, keyIn]) el.addEventListener('input', invalidateTest);
   clearKey.addEventListener('change', invalidateTest);
 
-  const form = h('form', {
-    className: 'sheet',
-    onclick: (e) => {
-      if (!e.composedPath().some((n) => n?.classList?.contains?.('help-wrap'))) closeTips();
-    },
-    onkeydown: (e) => {
-      if (e.key === 'Escape' && openTips.size) {
-        e.preventDefault();
-        closeTips();
-      }
-    },
-    onsubmit: (e) => {
-      e.preventDefault();
-      errEl.hidden = true;
-      if (ws?.readyState !== 1) return me.fail('Not connected to the ScreenSquire hub.');
-      const cfg = {};
-      if (!locked.url) {
-        const { url, error } = readUrl();
-        if (error) return me.fail(error);
-        cfg.url = url;
-      }
-      if (!locked.model) cfg.model = modelIn.value.trim() || 'whisper-large-v3';
-      if (!locked.language) cfg.language = langIn.value.trim();
-      if (!locked.cleanup) cfg.cleanup = cleanIn.checked;
-      if (!locked.apiKey) {
-        if (clearKey.checked) cfg.clearApiKey = true;
-        else if (keyIn.value.trim()) cfg.apiKey = keyIn.value.trim();
-      }
-      saveBtn.disabled = true;
-      post({ t: 'dictationConfig', config: cfg });
-    },
-  },
-  h('header', {}, 'Speech server setup', button('close', 'Close', () => me.close())),
-  field('Speech server URL (OpenAI-compatible /v1)', urlIn, locked.url, 'Example: http://127.0.0.1:8000/v1 or https://api.openai.com/v1', urlHelp),
-  field('STT model', modelIn, locked.model),
-  field('API key (optional)', keyIn, locked.apiKey, 'Stored per server origin in ~/.config/screensquire/dictation.json', keyHelp),
-  d.hasKey && !locked.apiKey ? h('label', { className: 'field-check' }, clearKey, 'Clear saved key for this server') : null,
-  field('Language', langIn, locked.language, 'Leave blank to auto-detect'),
-  h('label', { className: 'field-check' }, cleanIn, 'Clean up transcripts with active agent'),
-  locked.cleanup ? h('small', { textContent: lockNote(locked.cleanup), style: 'color:var(--dim);font-size:11.5px' }) : null,
-  errEl,
-  statusEl,
-  h('div', { className: 'row', style: 'margin-top:auto' }, saveBtn, testBtn, h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: () => me.close() })));
+  form.append(
+    h('header', {}, 'Speech server setup', button('close', 'Close', () => me.close())),
+    field('Speech server URL (OpenAI-compatible /v1)', urlIn, locked.url, 'Example: http://127.0.0.1:8000/v1 or https://api.openai.com/v1', urlHelp),
+    field('STT model', modelIn, locked.model),
+    field('API key (optional)', keyIn, locked.apiKey, 'Stored per server origin in ~/.config/screensquire/dictation.json', keyHelp),
+    ...(d.hasKey && !locked.apiKey ? [h('label', { className: 'field-check' }, clearKey, 'Clear saved key for this server')] : []),
+    field('Language', langIn, locked.language, 'Leave blank to auto-detect'),
+    h('label', { className: 'field-check' }, cleanIn, 'Clean up transcripts with active agent'),
+    ...(locked.cleanup ? [h('small', { textContent: lockNote(locked.cleanup), style: 'color:var(--dim);font-size:11.5px' })] : []),
+    errEl,
+    statusEl,
+    h('div', { className: 'row', style: 'margin-top:auto' }, saveBtn, testBtn, h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: () => me.close() })),
+  );
 
   const me = {
     close: () => {
@@ -2432,6 +2762,218 @@ function openDictationSetup() {
   dictationSheet = me;
   chatBox.append(form);
   (locked.url ? modelIn : urlIn).focus();
+}
+
+function openMcpSetup() {
+  micMenu?.close();
+  dictationSheet?.close();
+  mcpSheet?.close();
+
+  let transport = 'stdio';
+  let testing = false;
+  let testResult = null;
+  let testAbort = null;
+  let testSeq = 0;
+
+  const sheetEl = h('div', { className: 'sheet' });
+  const { helpTip, closeTips } = createHelpTips(sheetEl);
+  const body = h('div', { className: 'mcp-sheet-body' });
+  const testBtn = h('button', { type: 'button', className: 'btn main', 'data-id': 'mcp-test', textContent: 'Test MCP server', onclick: () => runTest() });
+  const backBtn = h('button', {
+    type: 'button',
+    className: 'btn',
+    textContent: 'Back to Settings',
+    onclick: () => {
+      me.close();
+      openSettings();
+    },
+  });
+
+  const makeCopySnippet = (label, codeText, btnLabel) => {
+    const pre = h('pre', { textContent: codeText });
+    const msg = h('span', { className: 'preview-copy-msg', role: 'status' });
+    let timer;
+    const btn = h('button', {
+      type: 'button',
+      className: 'btn',
+      textContent: btnLabel,
+      onclick: async () => {
+        msg.textContent = (await copyText(codeText, pre)) ? 'Copied' : 'Press Ctrl/Cmd+C';
+        clearTimeout(timer);
+        timer = setTimeout(() => { msg.textContent = ''; }, 1800);
+      },
+    });
+    return h('div', { className: 'mcp-snippet' },
+      h('div', { className: 'mcp-snippet-head' }, h('span', { textContent: label }), h('span', { className: 'mcp-snippet-actions' }, msg, btn)),
+      pre,
+    );
+  };
+
+  const runTest = async () => {
+    if (!token) {
+      testResult = { ok: false, message: 'Not connected to the ScreenSquire hub.' };
+      me.draw();
+      return;
+    }
+    testAbort?.abort();
+    const seq = ++testSeq;
+    const ac = (testAbort = new AbortController());
+    testing = true;
+    testResult = null;
+    me.draw();
+    try {
+      const res = await fetch(new URL('api/mcp/test', BASE), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ ...(pageId && { pageId }) }),
+        signal: ac.signal,
+      });
+      const data = await res.json().catch(() => null);
+      if (seq !== testSeq) return;
+      testResult = data ?? { ok: false, message: `Test failed (HTTP ${res.status}).` };
+    } catch {
+      if (seq !== testSeq) return;
+      testResult = { ok: false, message: 'Could not reach the ScreenSquire hub.' };
+    } finally {
+      if (seq === testSeq) {
+        testing = false;
+        testAbort = null;
+        me.draw();
+        refocus(testBtn);
+      }
+    }
+  };
+
+  const renderTestStatus = () => {
+    if (testing) return h('p', { className: 'dict-status', role: 'status', textContent: 'Testing MCP server…', style: 'color:var(--dim)' });
+    if (!testResult) return null;
+    const steps = testResult.steps;
+    const stepLine = (name, s) => {
+      if (!s) return null;
+      const cls = s.ok ? 'mcp-step-ok' : 'mcp-step-bad';
+      const detail = s.detail ? ` — ${s.detail}` : '';
+      return h('div', { className: cls, textContent: `${s.ok ? '✓' : '✕'} ${name}${detail}` });
+    };
+    return h('div', { 'data-mcp-test-result': '' },
+      h('p', {
+        className: 'dict-status',
+        role: 'status',
+        textContent: testResult.message || (testResult.ok ? 'MCP server test passed.' : 'MCP server test failed.'),
+        style: `color:var(${testResult.ok ? '--add' : '--bad'})`,
+      }),
+      steps ? h('div', { className: 'mcp-steps' },
+        stepLine('Endpoint', steps.endpoint),
+        stepLine('Tools', steps.tools),
+        stepLine('Live page', steps.page),
+      ) : null,
+    );
+  };
+
+  const setupHelp = helpTip('Client configuration', [
+    [h('strong', { textContent: 'Stdio (recommended): ' }), 'Runs ', h('code', { textContent: 'screensquire mcp' }), ' locally and reads your token from ', h('code', { textContent: '~/.config/screensquire/token' }), ', so no secrets ever go into ', h('code', { textContent: '.mcp.json' }), '. Use server name ', h('code', { textContent: 'screensquire' }), ' (built-in auto-attach uses ', h('code', { textContent: 'screensquire-live' }), ' to avoid collisions).'],
+    [h('strong', { textContent: 'Streamable HTTP: ' }), 'Connect directly to the endpoint URL with ', h('code', { textContent: 'Authorization: Bearer <token>' }), ' (run ', h('code', { textContent: 'screensquire token' }), ' to print it).'],
+    [h('strong', { textContent: 'Self-signed HTTPS: ' }), 'Set ', h('code', { textContent: 'NODE_EXTRA_CA_CERTS=/path/to/ca.pem' }), ' in the environment before starting ScreenSquire and your MCP client/agent.'],
+    [h('strong', { textContent: 'Panel-closed presence: ' }), 'When MCP is enabled, open app tabs stay reachable to external MCP clients even while the chat panel is closed.'],
+  ]);
+
+  const me = {
+    close: () => {
+      testAbort?.abort();
+      mcpSheet = null;
+      sheetEl.remove();
+    },
+    lost: () => {
+      if (testing) {
+        testing = false;
+        testResult = { ok: false, message: 'Connection lost. Try again when reconnected.' };
+        me.draw();
+      }
+    },
+    draw: () => {
+      const mcp = mcpStateOrDefault();
+      const endpoint = mcp.endpoint ?? new URL('mcp', BASE).href;
+      const stdioJson = JSON.stringify(
+        {
+          mcpServers: {
+            screensquire: {
+              command: 'npx',
+              args: ['-y', 'screensquire', 'mcp', '--url', endpoint],
+            },
+          },
+        },
+        null,
+        2,
+      );
+      const claudeCmd = `claude mcp add screensquire -- npx -y screensquire mcp --url ${endpoint}`;
+      const httpJson = JSON.stringify(
+        {
+          mcpServers: {
+            screensquire: {
+              type: 'http',
+              url: endpoint,
+              headers: {
+                Authorization: 'Bearer <run: screensquire token>',
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+
+      testBtn.disabled = testing;
+      body.replaceChildren(
+        h('div', { className: 'mcp-status-row' },
+          h('span', { className: `mcp-badge ${mcp.enabled ? 'on' : 'off'}`, textContent: mcp.enabled ? 'Enabled' : 'Disabled' }),
+          h('span', { textContent: `${plural((mcp.effectiveTools ?? []).length, 'tool')} · ${plural(mcp.connectedPages ?? 0, 'live page')}` }),
+        ),
+        h('small', { style: 'color:var(--dim);overflow-wrap:anywhere', textContent: `Endpoint: ${endpoint}` }),
+        h('div', { className: 'field-head' }, h('strong', { style: 'font-size:13px', textContent: 'Client configuration' }), setupHelp),
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'MCP transport' },
+          h('button', {
+            type: 'button',
+            textContent: 'Stdio (recommended)',
+            'aria-pressed': String(transport === 'stdio'),
+            onclick: () => {
+              closeTips();
+              transport = 'stdio';
+              me.draw();
+            },
+          }),
+          h('button', {
+            type: 'button',
+            textContent: 'HTTP (Streamable)',
+            'aria-pressed': String(transport === 'http'),
+            onclick: () => {
+              closeTips();
+              transport = 'http';
+              me.draw();
+            },
+          }),
+        ),
+        ...(transport === 'stdio'
+          ? [
+              makeCopySnippet('.mcp.json (no secrets stored)', stdioJson, 'Copy JSON'),
+              makeCopySnippet('Claude Code CLI', claudeCmd, 'Copy command'),
+            ]
+          : [
+              makeCopySnippet('Streamable HTTP endpoint', endpoint, 'Copy URL'),
+              makeCopySnippet('HTTP client config (run `screensquire token` for Bearer value)', httpJson, 'Copy JSON'),
+            ]),
+        renderTestStatus(),
+      );
+    },
+  };
+
+  sheetEl.append(
+    h('header', {}, 'MCP server setup', button('close', 'Close', () => me.close())),
+    body,
+    h('div', { className: 'row', style: 'margin-top:auto' }, testBtn, backBtn),
+  );
+  mcpSheet = me;
+  chatBox.append(sheetEl);
+  me.draw();
+  testBtn.focus();
 }
 
 let selectedMicId = load(localStorage, 'micId') ?? '';
@@ -3109,20 +3651,38 @@ async function float() {
 // ---------- start ----------
 addEventListener('keydown', onShortcut, true);
 addEventListener('pagehide', () => {
+  if (!companion && pageId) keep(sessionStorage, 'pageId', pageId);
   cancelDictation();
   clearPendingTurn();
   stopActiveWatch({ finalize: false });
   verifyStore.clearAll();
 });
+addEventListener('pageshow', (e) => {
+  if (e.persisted && !companion) keep(sessionStorage, 'pageId', null);
+});
+if (!companion) {
+  onNavigation(() => sendTabMeta());
+  addEventListener('blur', () => sendTabMeta());
+  document.addEventListener('visibilitychange', () => {
+    sendTabMeta();
+    if (!ws && main.hidden && document.visibilityState === 'visible') initPresence();
+  });
+}
 applyPrefs(prefs);
 fetch(new URL('prefs', BASE)).then((r) => r.json()).then((p) => unsaved || applyPrefs(p), () => {});
-addEventListener('focus', () => !main.hidden && !sheet && post({ t: 'git' })); // branches can change outside the chat
+addEventListener('focus', () => {
+  sendTabMeta();
+  if (!companion && !ws && main.hidden) initPresence();
+  if (!main.hidden && !sheet && chatJoined) post({ t: 'git' }); // branches can change outside the chat
+});
 renderChips();
 renderBar();
 renderLog();
 const mount = () => {
   document.body.append(host);
-  setOpen(companion || load(sessionStorage, 'open') === '1');
+  const open = companion || load(sessionStorage, 'open') === '1';
+  setOpen(open);
+  if (!open && !companion) initPresence({ force: true });
 };
 if (document.body) mount();
 else addEventListener('DOMContentLoaded', mount);

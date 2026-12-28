@@ -7,8 +7,8 @@ process.on('exit', () => live.forEach((a) => a.kill()));
 
 // Set by a surrounding Claude Code session; they make a child Claude refuse to start or misreport itself.
 const NESTED_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_SESSION_ID'];
-// Never expose STT secrets to child agent processes.
-const SECRET_VARS = ['SCREENSQUIRE_STT_API_KEY'];
+// Never expose STT or ScreenSquire hub auth secrets to child agent processes.
+const SECRET_VARS = ['SCREENSQUIRE_STT_API_KEY', 'SCREENSQUIRE_TOKEN', 'SCREENSQUIRE_TOKEN_FILE'];
 
 export class ToolUseBlockedError extends Error {
   constructor(message = 'Agent attempted to use a tool during a read-only pass.') {
@@ -109,14 +109,15 @@ export class AcpAgent extends EventEmitter {
   }
 
   // Starts a session, or resumes `sessionId` where the agent supports it.
-  async open(sessionId) {
+  async open(sessionId, { getMcpServers = null } = {}) {
     const init = await this.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: 'screensquire', version: '0.1.0' },
     });
     this.capabilities = init.agentCapabilities ?? {};
-    const params = { cwd: this.cwd, mcpServers: [] };
+    const mcpServers = (typeof getMcpServers === 'function' ? getMcpServers(this.capabilities) : null) ?? [];
+    const params = { cwd: this.cwd, mcpServers };
     let resumed = false;
     let res;
     if (sessionId && this.capabilities.sessionCapabilities?.resume) {

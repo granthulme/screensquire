@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseEnv } from 'node:util';
 import { loadConfig } from './config.js';
-import { createHub } from './hub.js';
+import { createHub, formatHostForUrl } from './hub.js';
 
 const BASE = '/__screensquire';
 
@@ -56,7 +56,21 @@ export default function screensquire({ optIn = false, ...overrides } = {}) {
           `[screensquire] Agent: ${config.agents[config.agent].label} (auto-selected because "${config.autoAgent.from}" is not installed)`,
         );
       }
-      const hub = createHub({ config, base: BASE, viteServer: server });
+      const getHubUrl = () => {
+        const localUrl = server.resolvedUrls?.local?.[0];
+        if (localUrl) {
+          try {
+            return `${new URL(localUrl).origin}${BASE}`;
+          } catch {
+            // fall through to address()
+          }
+        }
+        const addr = server.httpServer?.address();
+        if (!addr || typeof addr === 'string') return null;
+        const proto = server.config.server?.https ? 'https' : 'http';
+        return `${proto}://${formatHostForUrl(addr)}:${addr.port}${BASE}`;
+      };
+      const hub = createHub({ config, base: BASE, viteServer: server, getHubUrl });
       server.middlewares.use(hub.handle);
       server.httpServer?.on('upgrade', hub.upgrade);
       server.httpServer?.on('close', hub.close);

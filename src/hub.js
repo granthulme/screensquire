@@ -1,10 +1,12 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { OFF_MCP, OFF_MCP_TOOLS } from '../widget/prefs.js';
 import { toPlain } from '../widget/redact.js';
 import { getInstalledAgents } from './agents.js';
 import {
@@ -23,15 +25,21 @@ import {
   dictationFile,
   loadConfig,
   loadToken,
+  mcpFile,
   prefsFile,
   publicDictation,
   readPrefs,
   readUserDictation,
+  readUserMcp,
   resolveEffectiveDictation,
+  resolveEffectiveMcpConfig,
+  tokenFile,
   urlOrigin,
   validateDictationLayer,
+  validateMcpLayer,
   writePrefs,
   writeUserDictation,
+  writeUserMcp,
 } from './config.js';
 import {
   cleanTranscript,
@@ -46,7 +54,18 @@ import {
 } from './dictation.js';
 import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
 import { listChats } from './history.js';
+import {
+  DEFAULT_PROTOCOL,
+  MAX_MCP_BODY_BYTES,
+  MCP_CALL_BUDGET_MS,
+  MCP_STEP_TIMEOUT_MS,
+  SUPPORTED_PROTOCOLS,
+  classifyTlsError,
+  createMcpServer,
+} from './mcp.js';
 import { RECORDER_DETAIL_CAP, createSourceResolver, originOf } from './sourcemap.js';
+
+const CLI_PATH = fileURLToPath(new URL('../bin/cli.js', import.meta.url));
 
 const MAX_BYTES = 80 * 1024 * 1024;
 const require = createRequire(import.meta.url);
@@ -67,6 +86,7 @@ const FILES = {
   '/verify.js': new URL('../widget/verify.js', import.meta.url),
   '/diff.js': new URL('../widget/diff.js', import.meta.url),
   '/stack.js': new URL('../widget/stack.js', import.meta.url),
+  '/mcp.js': new URL('../widget/mcp.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
   '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
@@ -83,6 +103,16 @@ const hostname = (host) => {
   }
 };
 const isLoopback = (name) => name === 'localhost' || name.endsWith('.localhost') || name === '127.0.0.1' || name === '[::1]';
+
+export function formatHostForUrl(addr) {
+  if (!addr || typeof addr === 'string') return '127.0.0.1';
+  const raw = String(addr.address ?? '');
+  if (addr.family === 'IPv6' || raw.includes(':')) {
+    if (raw === '::' || raw === '::1') return '[::1]';
+    return raw.startsWith('[') ? raw : `[${raw}]`;
+  }
+  return raw === '0.0.0.0' || !raw ? '127.0.0.1' : raw;
+}
 
 const liveHubInstances = new Set(); // hubs running in this process
 
@@ -111,13 +141,28 @@ export function createHub(options = {}) {
   const base = options.base ?? '';
   const prefsAt = options.prefsFile ?? prefsFile(); // read each time: hubs of other projects write it too
   const dictationAt = options.dictationFile ?? dictationFile();
+  const mcpAt = options.mcpFile ?? (options.prefsFile ? path.join(path.dirname(options.prefsFile), 'mcp.json') : mcpFile());
+  const mcpReconnectGraceMs = options.mcpReconnectGraceMs ?? 5000;
+  const mcpCallBudgetMs = options.mcpCallBudgetMs ?? MCP_CALL_BUDGET_MS;
+  const getHubUrl = options.getHubUrl ?? (() => null);
+  const mcpEndpointUrl = () => {
+    const u = getHubUrl();
+    return u ? `${String(u).replace(/\/+$/, '')}/mcp` : null;
+  };
   const installedCache = options.installedCache ?? {}; // { ttlMs, now }: how long the list of installed agents is kept
   const getEffectiveDictation = () => resolveEffectiveDictation(config, dictationAt);
   const sourceResolver = createSourceResolver({ cwd: config.cwd, viteServer: options.viteServer ?? null });
   const resolveContext = options.resolveContext ?? ((context) => sourceResolver.resolveContext(context));
   const chats = new Map();
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
-  const sockets = new Set();
+  const allSockets = new Set(); // every authenticated WS (chat + presence-only)
+  const chatSockets = new Set(); // ONLY sockets that have joined a chat
+  const socketMeta = new Map(); // ws -> { pageId, chatId, url, title, visible, visibilityState, focused, mcp, lastActiveAt, missedPings, firstMissedAt }
+  const recentlyDisconnected = new Map(); // pageId -> { pageId, chatId, url, title, visible, visibilityState, focused, lastActiveAt, disconnectedAt, timer, waiters }
+  const pendingMcpCalls = new Map(); // reqId -> { ws, pageId, resolve, reject, timer }
+  const pendingMcpPings = new Map(); // reqId -> { ws, resolve, reject, timer }
+  const pageWriteQueues = new Map(); // pageId -> Promise
+  const tabMetaWaiters = new Map(); // pageId -> Set<{ fromUrl, resolve }>
   const appStates = {}; // latest state pushed by each native app
   const activeTurns = new Set();
   const turns = {
@@ -328,17 +373,620 @@ export function createHub(options = {}) {
     isLoopback(originHost(req)) &&
     !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'cf-connecting-ip', 'x-real-ip'].some((h) => req.headers[h]);
 
-  const broadcast = (msg) => {
-    const live = [...sockets].filter((ws) => ws.readyState === 1);
-    live.forEach((ws) => ws.send(JSON.stringify(msg)));
+  const broadcastChat = (msg) => {
+    const live = [...chatSockets].filter((ws) => ws.readyState === 1);
+    const data = JSON.stringify(msg);
+    live.forEach((ws) => ws.send(data));
     return live.length;
   };
+  const broadcastAll = (msg) => {
+    const live = [...allSockets].filter((ws) => ws.readyState === 1);
+    const data = JSON.stringify(msg);
+    live.forEach((ws) => ws.send(data));
+    return live.length;
+  };
+
+  const countLiveMcpPages = () => {
+    let n = 0;
+    for (const ws of allSockets) {
+      if (ws.readyState === 1 && socketMeta.get(ws)?.mcp) n++;
+    }
+    return n;
+  };
+
+  let lastEffectiveMcpKey = null;
+  const publicMcpState = (eff) => {
+    const policy = eff ?? getEffectiveMcp();
+    return {
+      ...policy,
+      endpoint: mcpEndpointUrl(),
+      connectedPages: countLiveMcpPages(),
+    };
+  };
+
+  function getEffectiveMcp({ silent = false } = {}) {
+    const eff = resolveEffectiveMcpConfig(config, mcpAt);
+    const key = JSON.stringify(eff);
+    if (lastEffectiveMcpKey !== null && key !== lastEffectiveMcpKey) {
+      lastEffectiveMcpKey = key;
+      if (!silent) broadcastAll({ t: 'mcp', mcp: publicMcpState(eff) });
+    } else if (lastEffectiveMcpKey === null) {
+      lastEffectiveMcpKey = key;
+    }
+    return eff;
+  }
+
+  // Watch mcp.json directory so external edits (another hub or manual edit) push live updates.
+  let mcpWatcher = null;
+  let mcpWatchTimer = null;
+  function ensureMcpWatcher() {
+    if (closed || mcpWatcher) return;
+    const dir = path.dirname(mcpAt);
+    const baseName = path.basename(mcpAt);
+    if (!existsSync(dir)) return;
+    quietly(() => {
+      mcpWatcher = watch(dir, (_ev, name) => {
+        if (name && name !== baseName && !String(name).startsWith(`${baseName}.`)) return;
+        clearTimeout(mcpWatchTimer);
+        mcpWatchTimer = setTimeout(() => {
+          if (!closed) quietly(() => getEffectiveMcp());
+        }, 40);
+        mcpWatchTimer.unref();
+      });
+      mcpWatcher.on('error', () => {});
+      mcpWatcher.unref?.();
+    });
+  }
+  getEffectiveMcp({ silent: true });
+  ensureMcpWatcher();
+
+  // ---------- MCP live-page routing, budgets & serialization ----------
+  function findLiveSocketByPageId(pageId) {
+    for (const ws of allSockets) {
+      if (ws.readyState === 1 && socketMeta.get(ws)?.mcp && socketMeta.get(ws).pageId === pageId) return ws;
+    }
+    return null;
+  }
+
+  function getMcpCandidates() {
+    const list = [];
+    const liveIds = new Set();
+    for (const ws of allSockets) {
+      if (ws.readyState !== 1) continue;
+      const meta = socketMeta.get(ws);
+      if (!meta?.mcp) continue;
+      liveIds.add(meta.pageId);
+      list.push({
+        pageId: meta.pageId,
+        chatId: meta.chatId ?? null,
+        url: meta.url ?? '',
+        title: meta.title ?? '',
+        visible: Boolean(meta.visible),
+        visibilityState: meta.visibilityState ?? (meta.visible ? 'visible' : 'hidden'),
+        focused: Boolean(meta.focused),
+        lastActiveAt: meta.lastActiveAt ?? 0,
+        status: 'live',
+        ws,
+      });
+    }
+    const now = Date.now();
+    for (const [pageId, entry] of recentlyDisconnected.entries()) {
+      if (liveIds.has(pageId)) continue;
+      if (now - entry.disconnectedAt >= mcpReconnectGraceMs) continue;
+      list.push({
+        pageId,
+        chatId: entry.chatId ?? null,
+        url: entry.url ?? '',
+        title: entry.title ?? '',
+        visible: Boolean(entry.visible),
+        visibilityState: entry.visibilityState ?? (entry.visible ? 'visible' : 'hidden'),
+        focused: Boolean(entry.focused),
+        lastActiveAt: entry.lastActiveAt ?? 0,
+        status: 'reconnecting',
+        entry,
+      });
+    }
+    return list;
+  }
+
+  const sortCandidatesByActivity = (list) =>
+    [...list].sort((a, b) => Number(b.focused) - Number(a.focused) || Number(b.visible) - Number(a.visible) || b.lastActiveAt - a.lastActiveAt);
+
+  const briefCandidates = (list) =>
+    list.map(({ pageId, url, title, visible, status }) => ({ pageId, url, title, visible, status }));
+
+  function formatCandidatesError(message, list) {
+    return `${message}\nAvailable pages: ${JSON.stringify(briefCandidates(list))}`;
+  }
+
+  function waitForReconnect(pageId, maxWaitMs) {
+    const live = findLiveSocketByPageId(pageId);
+    if (live) return Promise.resolve(live);
+    if (maxWaitMs <= 0) return Promise.resolve(null);
+    const entry = recentlyDisconnected.get(pageId);
+    if (!entry) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const done = (ws) => {
+        clearTimeout(t);
+        entry.waiters.delete(done);
+        resolve(ws ?? null);
+      };
+      const t = setTimeout(() => done(null), maxWaitMs);
+      entry.waiters.add(done);
+    });
+  }
+
+  function waitForTabNavigation(pageId, fromUrl, action, maxWaitMs) {
+    if (maxWaitMs <= 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (page) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
+        const set = tabMetaWaiters.get(pageId);
+        if (set) {
+          set.delete(metaWaiter);
+          if (!set.size) tabMetaWaiters.delete(pageId);
+        }
+        const disc = recentlyDisconnected.get(pageId);
+        disc?.waiters.delete(onReconnect);
+        if (liveWs) liveWs.off('close', onDisconnect);
+        resolve(page);
+      };
+      const t = setTimeout(() => finish(null), maxWaitMs);
+      const pageFromWs = (ws) => {
+        const meta = socketMeta.get(ws);
+        return meta
+          ? { pageId: meta.pageId, url: meta.url, title: meta.title, visible: meta.visible, visibilityState: meta.visibilityState }
+          : null;
+      };
+      const onReconnect = (ws) => {
+        if (ws && ws.readyState === 1) finish(pageFromWs(ws));
+      };
+      const onDisconnect = () => {
+        const entry = recentlyDisconnected.get(pageId);
+        if (entry) entry.waiters.add(onReconnect);
+      };
+      const metaWaiter = {
+        fromUrl,
+        resolve: (page) => {
+          if (action !== 'reload') finish(page);
+        },
+      };
+      if (!tabMetaWaiters.has(pageId)) tabMetaWaiters.set(pageId, new Set());
+      tabMetaWaiters.get(pageId).add(metaWaiter);
+
+      const liveWs = findLiveSocketByPageId(pageId);
+      if (liveWs) {
+        liveWs.once('close', onDisconnect);
+      } else {
+        const entry = recentlyDisconnected.get(pageId);
+        if (entry) entry.waiters.add(onReconnect);
+      }
+    });
+  }
+
+  function sendMcpCallToSocket(ws, pageId, { tool, args, tier, effectiveTools, callDeadline }) {
+    const stepCap = tool === 'capture_screenshot' ? MCP_STEP_TIMEOUT_MS.screenshot : MCP_STEP_TIMEOUT_MS.default;
+    const stepMs = Math.min(stepCap, callDeadline - Date.now());
+    if (stepMs <= 0) {
+      const err = new Error(
+        tier === 'write'
+          ? 'Timed out before dispatching interactive tool; the action did not run.'
+          : 'MCP tool call timed out.',
+      );
+      err.code = 'timeout';
+      return Promise.reject(err);
+    }
+    const reqId = randomUUID();
+    const expiresAt = Date.now() + stepMs;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingMcpCalls.delete(reqId);
+        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'mcpCancel', reqId }));
+        const meta = socketMeta.get(ws);
+        const hiddenHint = meta?.visibilityState === 'hidden' ? ' The target tab is currently in the background (hidden), which may throttle timers/rendering.' : '';
+        const msg =
+          tier === 'write'
+            ? `The action timed out and may have already run in the page; inspect the page before retrying.${hiddenHint}`
+            : `Tool "${tool}" timed out after ${Math.round(stepMs)}ms.${hiddenHint}`;
+        const err = new Error(msg);
+        err.code = 'timeout';
+        reject(err);
+      }, stepMs);
+      pendingMcpCalls.set(reqId, { ws, pageId, resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ t: 'mcpCall', reqId, tool, args, effectiveTools, expiresAt }));
+      } catch (sendErr) {
+        clearTimeout(timer);
+        pendingMcpCalls.delete(reqId);
+        reject(sendErr);
+      }
+    });
+  }
+
+  async function invokePage({ chatId = null, pageId = null, tool, args, tier = 'read', effectiveTools = [] }) {
+    const callDeadline = Date.now() + mcpCallBudgetMs;
+    const rem = () => callDeadline - Date.now();
+    const candidates = getMcpCandidates();
+
+    const makeNoPage = () => {
+      const err = new Error('No live browser page is connected to ScreenSquire. Open your app in a browser tab with ScreenSquire loaded.');
+      err.code = 'no_page';
+      return err;
+    };
+
+    let orderedTargets = [];
+    if (pageId) {
+      const match = candidates.find((c) => c.pageId === pageId);
+      if (!match) {
+        if (!candidates.length) throw makeNoPage();
+        throw new Error(formatCandidatesError(`No connected or reconnecting page with pageId "${pageId}".`, candidates));
+      }
+      orderedTargets = [match];
+    } else if (chatId) {
+      const matching = candidates.filter((c) => c.chatId === chatId);
+      if (matching.length === 1) {
+        orderedTargets = [matching[0]];
+      } else if (matching.length > 1) {
+        if (tier === 'write') {
+          throw new Error(formatCandidatesError('Multiple browser tabs are connected to this chat; specify pageId for interactive tools.', matching));
+        }
+        orderedTargets = sortCandidatesByActivity(matching);
+      } else {
+        if (!candidates.length) throw makeNoPage();
+        if (tier === 'write') {
+          throw new Error(formatCandidatesError('This chat\'s browser tab is not connected; specify pageId to run an interactive tool on another tab.', candidates));
+        }
+        orderedTargets = sortCandidatesByActivity(candidates);
+      }
+    } else {
+      if (!candidates.length) throw makeNoPage();
+      if (candidates.length === 1) {
+        orderedTargets = [candidates[0]];
+      } else {
+        if (tier === 'write') {
+          throw new Error(formatCandidatesError('Multiple browser tabs are connected or reconnecting; specify pageId for interactive tools.', candidates));
+        }
+        orderedTargets = sortCandidatesByActivity(candidates);
+      }
+    }
+
+    // Resolve the chosen target candidate to a live WebSocket, respecting grace & call budget.
+    let targetWs = null;
+    let targetPageId = null;
+    for (const cand of orderedTargets) {
+      if (cand.status === 'live' && cand.ws.readyState === 1) {
+        targetWs = cand.ws;
+        targetPageId = cand.pageId;
+        break;
+      }
+      if (cand.status === 'reconnecting') {
+        const graceRem = Math.max(0, mcpReconnectGraceMs - (Date.now() - cand.entry.disconnectedAt));
+        const waitMs = Math.min(graceRem, Math.max(0, rem()));
+        const reconnected = await waitForReconnect(cand.pageId, waitMs);
+        if (reconnected && reconnected.readyState === 1) {
+          targetWs = reconnected;
+          targetPageId = cand.pageId;
+          break;
+        }
+      }
+      if (pageId || tier === 'write') break;
+    }
+
+    if (!targetWs || !targetPageId) {
+      throw new Error(
+        pageId
+          ? `Page "${pageId}" did not reconnect within the grace window.`
+          : 'Target browser tab is reloading and did not reconnect in time.',
+      );
+    }
+
+    const executeOnTarget = async () => {
+      let ws = findLiveSocketByPageId(targetPageId) ?? targetWs;
+      if (ws.readyState !== 1) {
+        if (tier === 'write') {
+          throw new Error('Target page disconnected before running interactive tool; the action did not run.');
+        }
+        const reconnected = await waitForReconnect(targetPageId, Math.min(mcpReconnectGraceMs, Math.max(0, rem())));
+        if (!reconnected) throw new Error('Target page disconnected before running tool.');
+        ws = reconnected;
+      }
+
+      if (tool === 'navigate_page') {
+        const metaBefore = socketMeta.get(ws);
+        const fromUrl = metaBefore?.url ?? '';
+        const navWaitPromise = waitForTabNavigation(targetPageId, fromUrl, args.action, Math.min(mcpReconnectGraceMs, Math.max(0, rem())));
+        const res = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+        if (!res?.navigating) return res;
+        const settledPage = await navWaitPromise;
+        if (settledPage) {
+          return { ok: true, status: 'navigated', action: args.action, page: settledPage };
+        }
+        const liveNow = findLiveSocketByPageId(targetPageId);
+        const curMeta = liveNow ? socketMeta.get(liveNow) : null;
+        const fallbackPage = curMeta
+          ? { pageId: curMeta.pageId, url: curMeta.url, title: curMeta.title, visible: curMeta.visible, visibilityState: curMeta.visibilityState }
+          : res.page;
+        return { ok: true, status: 'navigating', action: args.action, page: fallbackPage, note: 'Navigation initiated; page is still loading.' };
+      }
+
+      try {
+        const result = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+        if (tool === 'get_page_context' && !pageId && !chatId && candidates.length > 1) {
+          const others = briefCandidates(getMcpCandidates().filter((c) => c.pageId !== targetPageId));
+          if (others.length) result.otherPages = others;
+        }
+        return result;
+      } catch (err) {
+        if (err?.code === 'disconnected') {
+          if (tier === 'write') {
+            throw new Error('Page disconnected while running interactive tool; the action may have run—inspect the page before retrying.');
+          }
+          // Safe single retry for read-only tools when the same pageId reconnects within the remaining budget.
+          const waitMs = Math.min(mcpReconnectGraceMs, Math.max(0, rem()));
+          const reconnected = await waitForReconnect(targetPageId, waitMs);
+          if (reconnected && reconnected.readyState === 1 && rem() > 50) {
+            const retryResult = await sendMcpCallToSocket(reconnected, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+            if (tool === 'get_page_context' && !pageId && !chatId && candidates.length > 1) {
+              const others = briefCandidates(getMcpCandidates().filter((c) => c.pageId !== targetPageId));
+              if (others.length) retryResult.otherPages = others;
+            }
+            return retryResult;
+          }
+        }
+        throw err;
+      }
+    };
+
+    if (tier !== 'write') return executeOnTarget();
+
+    // Per-page interactive serialization with immediate queue-deadline expiry.
+    const MIN_QUEUE_DISPATCH_MS = 50;
+    const prev = pageWriteQueues.get(targetPageId) ?? Promise.resolve();
+    let expiredInQueue = false;
+    const waitTurn = new Promise((resolve, reject) => {
+      const waitMs = Math.max(0, rem() - MIN_QUEUE_DISPATCH_MS);
+      if (waitMs <= 0) {
+        expiredInQueue = true;
+        return reject(new Error('Timed out waiting in page queue; the action did not run.'));
+      }
+      const qTimer = setTimeout(() => {
+        expiredInQueue = true;
+        reject(new Error('Timed out waiting in page queue; the action did not run.'));
+      }, waitMs);
+      prev.finally(() => {
+        clearTimeout(qTimer);
+        if (!expiredInQueue) resolve();
+      });
+    });
+    const runQueued = waitTurn.then(() => {
+      if (expiredInQueue || rem() < MIN_QUEUE_DISPATCH_MS) {
+        throw new Error('Timed out waiting in page queue; the action did not run.');
+      }
+      return executeOnTarget();
+    });
+    const tail = prev.finally(() => (expiredInQueue ? undefined : runQueued.catch(() => {})));
+    pageWriteQueues.set(targetPageId, tail);
+    tail.finally(() => {
+      if (pageWriteQueues.get(targetPageId) === tail) pageWriteQueues.delete(targetPageId);
+    });
+    return runQueued;
+  }
+
+  const mcpServer = createMcpServer({
+    version: PACKAGE_VERSION,
+    getPolicy: () => getEffectiveMcp(),
+    invokePage,
+    getFallbackState: () => (Object.keys(appStates).length ? appStates : null),
+    sourceResolver,
+  });
+
+  function buildAcpMcpServers(chatId, capabilities) {
+    const eff = getEffectiveMcp();
+    const endpoint = mcpEndpointUrl();
+    if (!eff.enabled || !eff.effectiveAutoAttach || !endpoint) return [];
+    if (capabilities?.mcpCapabilities?.http === true) {
+      return [
+        {
+          type: 'http',
+          name: 'screensquire-live',
+          url: endpoint,
+          headers: [
+            { name: 'Authorization', value: `Bearer ${token}` },
+            { name: 'X-ScreenSquire-Chat', value: chatId },
+          ],
+        },
+      ];
+    }
+    const env =
+      options.token === undefined && existsSync(tokenFile())
+        ? [{ name: 'SCREENSQUIRE_TOKEN_FILE', value: tokenFile() }]
+        : [{ name: 'SCREENSQUIRE_TOKEN', value: token }];
+    return [
+      {
+        name: 'screensquire-live',
+        command: process.execPath,
+        args: [CLI_PATH, 'mcp', '--url', endpoint, '--chat', chatId],
+        env,
+      },
+    ];
+  }
+
+  async function runMcpSelfTest(body = {}) {
+    const endpoint = mcpEndpointUrl();
+    const liveCount = countLiveMcpPages();
+    if (!endpoint) {
+      return {
+        ok: false,
+        endpoint: null,
+        steps: {
+          endpoint: { ok: false, detail: 'MCP endpoint URL is not available yet.' },
+          tools: { ok: false, count: 0 },
+          page: { ok: false, count: liveCount, detail: liveCount ? 'Skipped' : 'No live page connected.' },
+        },
+        message: 'MCP endpoint URL is not available yet.',
+      };
+    }
+
+    const postMcp = async (payload, extraHeaders = {}) => {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          authorization: `Bearer ${token}`,
+          ...extraHeaders,
+        },
+        body: JSON.stringify(payload),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        throw new Error(`MCP endpoint returned unexpected redirect (${res.status}).`);
+      }
+      const text = await res.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      return { status: res.status, ok: res.ok, data, text };
+    };
+
+    let negotiated = DEFAULT_PROTOCOL;
+    try {
+      const init = await postMcp({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: DEFAULT_PROTOCOL,
+          capabilities: {},
+          clientInfo: { name: 'screensquire-test', version: PACKAGE_VERSION },
+        },
+      });
+      if (!init.ok || !init.data?.result?.protocolVersion) {
+        const detail = init.data?.error?.message ?? `HTTP ${init.status}`;
+        return {
+          ok: false,
+          endpoint,
+          steps: {
+            endpoint: { ok: false, detail },
+            tools: { ok: false, count: 0 },
+            page: { ok: false, count: liveCount },
+          },
+          message: `MCP endpoint check failed: ${detail}`,
+        };
+      }
+      negotiated = init.data.result.protocolVersion;
+    } catch (err) {
+      const tls = classifyTlsError(err);
+      if (tls.isTls) {
+        return {
+          ok: false,
+          code: 'tls_untrusted',
+          endpoint,
+          steps: {
+            endpoint: { ok: false, code: tls.code, detail: tls.message },
+            tools: { ok: false, count: 0 },
+            page: { ok: false, count: liveCount },
+          },
+          message: tls.message,
+        };
+      }
+      const detail = err?.cause?.code ?? err?.code ?? err?.message ?? 'Request failed';
+      return {
+        ok: false,
+        endpoint,
+        steps: {
+          endpoint: { ok: false, detail: String(detail) },
+          tools: { ok: false, count: 0 },
+          page: { ok: false, count: liveCount },
+        },
+        message: `Could not reach MCP endpoint: ${detail}`,
+      };
+    }
+
+    let toolsStep = { ok: false, count: 0, detail: '' };
+    try {
+      const list = await postMcp(
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        { 'mcp-protocol-version': negotiated },
+      );
+      const tools = Array.isArray(list.data?.result?.tools) ? list.data.result.tools : [];
+      toolsStep = {
+        ok: list.ok && tools.length > 0,
+        count: tools.length,
+        detail: tools.length > 0 ? `${tools.length} ${tools.length === 1 ? 'tool' : 'tools'} enabled` : 'No tools enabled (MCP is Off or restricted)',
+      };
+    } catch (err) {
+      toolsStep = { ok: false, count: 0, detail: err?.message ?? 'tools/list failed' };
+    }
+
+    const preferredId = typeof body?.pageId === 'string' ? body.pageId : null;
+    const targetWs = (preferredId && findLiveSocketByPageId(preferredId)) || [...allSockets].find((s) => s.readyState === 1 && socketMeta.get(s)?.mcp) || null;
+    let pageStep;
+    if (!targetWs) {
+      pageStep = { ok: false, count: 0, detail: 'No live browser page connected.' };
+    } else {
+      const reqId = randomUUID();
+      pageStep = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          pendingMcpPings.delete(reqId);
+          resolve({ ok: false, count: countLiveMcpPages(), detail: 'Live page did not respond to ping within 2s.' });
+        }, 2000);
+        pendingMcpPings.set(reqId, {
+          ws: targetWs,
+          timer,
+          resolve: (page) => {
+            clearTimeout(timer);
+            pendingMcpPings.delete(reqId);
+            resolve({ ok: true, count: countLiveMcpPages(), page, detail: 'Live page responded.' });
+          },
+          reject: (err) => {
+            clearTimeout(timer);
+            pendingMcpPings.delete(reqId);
+            resolve({ ok: false, count: countLiveMcpPages(), detail: err?.message ?? 'Live page disconnected.' });
+          },
+        });
+        try {
+          targetWs.send(JSON.stringify({ t: 'mcpPing', reqId, serverNow: Date.now() }));
+        } catch (err) {
+          clearTimeout(timer);
+          pendingMcpPings.delete(reqId);
+          resolve({ ok: false, count: countLiveMcpPages(), detail: err?.message ?? 'Failed to ping page.' });
+        }
+      });
+    }
+
+    const ok = Boolean(toolsStep.ok && pageStep.ok);
+    const message = ok
+      ? `MCP server is working (${toolsStep.count} tools enabled, ${pageStep.count} live ${pageStep.count === 1 ? 'page' : 'pages'}).`
+      : !toolsStep.ok
+        ? `MCP endpoint responded, but ${toolsStep.detail}.`
+        : `MCP endpoint responded (${toolsStep.count} tools), but ${pageStep.detail}`;
+
+    return {
+      ok,
+      endpoint,
+      steps: {
+        endpoint: { ok: true, protocolVersion: negotiated, detail: `Reachable (${negotiated})` },
+        tools: toolsStep,
+        page: pageStep,
+      },
+      message,
+    };
+  }
 
   // Holds no secrets: it is shown in the chat box and served by /api/health.
   async function buildDiagnostics() {
     const installed = getInstalledAgents(config, { ttlMs: installedCache.ttlMs, now: installedCache.now?.() });
     const repo = await readRepo(config.cwd).catch(() => null);
     const eff = getEffectiveDictation();
+    const mcpEff = getEffectiveMcp();
     const capStats = measureCaptures(config.cwd);
     return {
       version: PACKAGE_VERSION,
@@ -352,6 +1000,15 @@ export function createHub(options = {}) {
         model: eff.model,
         hasKey: Boolean(eff.apiKey),
         cleanup: eff.cleanup !== false,
+      },
+      mcp: {
+        enabled: mcpEff.enabled,
+        userMode: mcpEff.user.mode,
+        effectiveToolsCount: mcpEff.effectiveTools.length,
+        effectiveAutoAttach: mcpEff.effectiveAutoAttach,
+        restricted: Boolean(mcpEff.restrictionSummary),
+        connectedPages: countLiveMcpPages(),
+        endpoint: mcpEndpointUrl(),
       },
       captures: { ...capStats, limits: config.captures },
       chats: { open: chats.size, busy: [...chats.values()].filter((c) => c.busy).length },
@@ -386,6 +1043,55 @@ export function createHub(options = {}) {
       res.writeHead(code, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
     };
+    if (route === '/mcp') {
+      if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
+      if (req.method === 'GET') {
+        res.writeHead(405, { allow: 'POST, DELETE', 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ error: 'Use POST or DELETE' }));
+      }
+      if (req.method === 'DELETE') {
+        res.writeHead(204, { 'cache-control': 'no-store' });
+        return res.end();
+      }
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST, DELETE', 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ error: 'Use POST or DELETE' }));
+      }
+      const protocolHeader = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'].trim() : null;
+      if (protocolHeader && !SUPPORTED_PROTOCOLS.includes(protocolHeader)) {
+        res.writeHead(400, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Unsupported MCP-Protocol-Version header.' } }));
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const c of req) {
+        size += c.length;
+        if (size > MAX_MCP_BODY_BYTES) return reply(413, { error: 'Too large' });
+        chunks.push(c);
+      }
+      let payload;
+      try {
+        payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
+      }
+      const rawChatId = typeof req.headers['x-screensquire-chat'] === 'string' ? req.headers['x-screensquire-chat'].trim() : '';
+      const chatId = CHAT_ID.test(rawChatId) ? rawChatId : null;
+      const result = await mcpServer.handleRequest(payload, { chatId, protocolHeader });
+      if (result.status === 202 || result.body === null) {
+        res.writeHead(202, { 'cache-control': 'no-store' });
+        return res.end();
+      }
+      res.writeHead(result.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(result.body));
+    }
+    if (route === '/api/mcp/state') {
+      if (req.method !== 'GET') return reply(405, { error: 'Use GET' });
+      if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ mcp: publicMcpState() }));
+    }
     if (route === '/api/health') {
       if (req.method !== 'GET') return reply(405, { error: 'Use GET' });
       if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
@@ -398,7 +1104,12 @@ export function createHub(options = {}) {
       return isLocalPage(req) ? reply(200, { token }) : reply(403, { error: 'Pairing needed' });
     }
     if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
-    const limits = { '/api/dictate': MAX_DICTATE_BODY_BYTES, '/api/dictate/clean': MAX_CLEAN_BODY_BYTES, '/api/dictate/test': MAX_TEST_BODY_BYTES };
+    const limits = {
+      '/api/dictate': MAX_DICTATE_BODY_BYTES,
+      '/api/dictate/clean': MAX_CLEAN_BODY_BYTES,
+      '/api/dictate/test': MAX_TEST_BODY_BYTES,
+      '/api/mcp/test': MAX_TEST_BODY_BYTES,
+    };
     const limit = limits[route] ?? MAX_BYTES;
     const chunks = [];
     let size = 0;
@@ -419,6 +1130,11 @@ export function createHub(options = {}) {
       appStates[app] = { at: new Date().toISOString(), state: plain() };
       return reply(200, { ok: true });
     }
+    if (route === '/api/mcp/test') {
+      const result = await runMcpSelfTest(body);
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify(result));
+    }
     if (route === '/api/capture') {
       const images = body.images ?? (body.image ? [body.image] : []);
       try {
@@ -427,12 +1143,12 @@ export function createHub(options = {}) {
         return reply(400, { error: err.message });
       }
       const context = { app, capturedAt: new Date().toISOString(), appState: { [app]: plain() } };
-      const shown = broadcast({ t: 'attach', capture: { kind: 'screenshot', images, context } });
+      const shown = broadcastChat({ t: 'attach', capture: { kind: 'screenshot', images, context } });
       return reply(shown ? 200 : 409, shown ? { ok: true, shown } : { error: 'No chat is open to receive it' });
     }
     if (route === '/api/trigger') {
       if (!['screen', 'clip'].includes(body.kind)) return reply(400, { error: 'kind must be "screen" or "clip"' });
-      const shown = broadcast({ t: 'trigger', kind: body.kind });
+      const shown = broadcastChat({ t: 'trigger', kind: body.kind });
       return reply(shown ? 200 : 409, shown ? { ok: true, shown } : { error: 'No chat is open to receive it' });
     }
     if (route === '/api/dictate') {
@@ -533,7 +1249,7 @@ export function createHub(options = {}) {
     if (!allowed(req)) return res.writeHead(403).end('This host or origin is not allowed. See "allowedHosts" in screensquire.config.json.');
     if (req.headers.origin) {
       res.setHeader('access-control-allow-origin', req.headers.origin);
-      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, mcp-protocol-version, x-screensquire-chat');
       res.setHeader('vary', 'origin');
     }
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
@@ -557,14 +1273,22 @@ export function createHub(options = {}) {
   }
 
   function openChat(id, agent) {
-    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext);
-    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns, installedCache, resolveContext });
+    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers);
+    if (!chat || (agent && chat.agent !== agent)) {
+      chat = new Chat(config, {
+        agent: config.agents[agent] ? agent : config.agent,
+        turns,
+        installedCache,
+        resolveContext,
+        getMcpServers: buildAcpMcpServers,
+      });
+    }
     chats.set(chat.id, chat);
     return chat;
   }
 
   function deleteChat(id) {
-    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext);
+    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
     chat.deletedAt = Date.now();
@@ -572,7 +1296,7 @@ export function createHub(options = {}) {
     chat.delete();
     chats.delete(id);
     deleted.set(id, chat);
-    broadcast({ t: 'deleted', id });
+    broadcastChat({ t: 'deleted', id });
   }
 
   function undeleteChat(id) {
@@ -582,7 +1306,7 @@ export function createHub(options = {}) {
     quietly(() => removeDeletedRecord(id));
     deleted.delete(id);
     chats.set(id, chat);
-    broadcast({ t: 'undeleted', id });
+    broadcastChat({ t: 'undeleted', id });
   }
 
   // One git action at a time, and never while an agent is editing.
@@ -596,7 +1320,7 @@ export function createHub(options = {}) {
     } finally {
       gitBusy = false;
       const repo = await readRepo(config.cwd).catch(() => null);
-      broadcast({ t: 'git', repo });
+      broadcastChat({ t: 'git', repo });
     }
   }
   async function gitAction(ws, run) {
@@ -724,52 +1448,311 @@ export function createHub(options = {}) {
     return reply;
   }
 
+  // Protocol-level WS ping to distinguish a live (possibly JS-busy) tab from a dead socket.
+  function probeExistingSocketAlive(existingWs, timeoutMs = 500) {
+    if (existingWs.readyState !== 1) return Promise.resolve('closed');
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (outcome) => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        existingWs.off('pong', onPong);
+        existingWs.off('close', onClose);
+        resolve(outcome);
+      };
+      const onPong = () => finish('pong');
+      const onClose = () => finish('closed');
+      const t = setTimeout(() => finish('timeout'), timeoutMs);
+      existingWs.once('pong', onPong);
+      existingWs.once('close', onClose);
+      try {
+        existingWs.ping();
+      } catch {
+        finish('closed');
+      }
+    });
+  }
+
   function onSocket(ws) {
     let chat = null;
     let authed = false;
+    let handshaking = false;
+    const bufferedMessages = [];
     const fail = (err) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'error', text: err.message }));
+    const requireChat = () => {
+      if (!chat) throw new Error('No chat is joined on this connection.');
+      return chat;
+    };
     const join = (next) => {
       const last = chat;
       last?.clients.delete(ws);
       if (last !== next && !last?.clients.size) last?.rest(); // or every chat looked at would keep an agent running
       chat = next;
       chat.clients.add(ws);
-      ws.send(JSON.stringify({ ...chat.snapshot(), dictation: publicDictation(getEffectiveDictation()) }));
+      chatSockets.add(ws);
+      const meta = socketMeta.get(ws);
+      if (meta) {
+        meta.chatId = chat.id;
+        meta.lastActiveAt = Date.now();
+      }
+      ws.send(
+        JSON.stringify({
+          ...chat.snapshot(),
+          dictation: publicDictation(getEffectiveDictation()),
+          ...(meta?.pageId && { pageId: meta.pageId }),
+          serverNow: Date.now(),
+          mcp: publicMcpState(),
+        }),
+      );
       if (!chat.busy) chat.start().catch((err) => chat.busy || chat.add({ type: 'error', text: err.message }));
     };
-    const timer = setTimeout(() => authed || ws.close(4401, 'No token'), 5000);
+    const timer = setTimeout(() => {
+      if (!authed && !handshaking) ws.close(4401, 'No token');
+    }, 5000);
+
     ws.on('close', () => {
       clearTimeout(timer);
-      sockets.delete(ws);
+      allSockets.delete(ws);
+      chatSockets.delete(ws);
       chat?.clients.delete(ws);
+      const meta = socketMeta.get(ws);
+      socketMeta.delete(ws);
+
+      for (const [reqId, pending] of pendingMcpCalls.entries()) {
+        if (pending.ws !== ws) continue;
+        clearTimeout(pending.timer);
+        pendingMcpCalls.delete(reqId);
+        const err = new Error('Browser page disconnected.');
+        err.code = 'disconnected';
+        pending.reject(err);
+      }
+      for (const [reqId, pending] of pendingMcpPings.entries()) {
+        if (pending.ws !== ws) continue;
+        clearTimeout(pending.timer);
+        pendingMcpPings.delete(reqId);
+        pending.reject(new Error('Browser page disconnected.'));
+      }
+
+      if (meta?.mcp && meta.pageId && !closed) {
+        const existingGrace = recentlyDisconnected.get(meta.pageId);
+        if (existingGrace) clearTimeout(existingGrace.timer);
+        const entry = {
+          pageId: meta.pageId,
+          chatId: meta.chatId ?? null,
+          url: meta.url ?? '',
+          title: meta.title ?? '',
+          visible: Boolean(meta.visible),
+          visibilityState: meta.visibilityState ?? 'hidden',
+          focused: Boolean(meta.focused),
+          lastActiveAt: meta.lastActiveAt ?? Date.now(),
+          disconnectedAt: Date.now(),
+          waiters: existingGrace?.waiters ?? new Set(),
+          timer: null,
+        };
+        entry.timer = setTimeout(() => {
+          if (recentlyDisconnected.get(meta.pageId) === entry) {
+            recentlyDisconnected.delete(meta.pageId);
+            for (const fn of [...entry.waiters]) fn(null);
+          }
+        }, mcpReconnectGraceMs);
+        entry.timer.unref?.();
+        recentlyDisconnected.set(meta.pageId, entry);
+        broadcastAll({ t: 'mcp', mcp: publicMcpState() });
+      }
     });
     ws.on('error', () => {});
-    ws.on('message', async (raw) => {
+
+    async function handleSocketMessage(raw) {
       try {
         const m = JSON.parse(raw);
         if (!authed) {
           if (m.t !== 'hello' || !goodToken(m.token)) return ws.close(4401, 'Wrong token');
-          authed = true;
-          sockets.add(ws);
-          return join(openChat(m.chat));
+          handshaking = true;
+          let assignedPageId = null;
+          let hasMcpPage = false;
+          try {
+            if (m.page && typeof m.page === 'object' && m.page.mcp === 1) {
+              hasMcpPage = true;
+              const requestedId = typeof m.page.pageId === 'string' && m.page.pageId.trim() ? m.page.pageId.trim().slice(0, 128) : randomUUID();
+              const existingWs = [...allSockets].find((s) => s !== ws && socketMeta.get(s)?.pageId === requestedId);
+              if (!existingWs) {
+                assignedPageId = requestedId;
+              } else if (existingWs.readyState !== 1) {
+                socketMeta.delete(existingWs);
+                assignedPageId = requestedId;
+              } else {
+                const outcome = await probeExistingSocketAlive(existingWs, 500);
+                const existingMeta = socketMeta.get(existingWs);
+                if (outcome === 'closed' || existingWs.readyState !== 1) {
+                  socketMeta.delete(existingWs);
+                  assignedPageId = requestedId;
+                } else if (outcome === 'pong') {
+                  if (existingMeta) {
+                    existingMeta.missedPings = 0;
+                    existingMeta.firstMissedAt = 0;
+                  }
+                  assignedPageId = randomUUID();
+                } else {
+                  // Timed out on 500ms ping: never kill a potentially healthy/throttled tab on a single miss.
+                  const alreadyDead =
+                    existingMeta && existingMeta.missedPings >= 1 && existingMeta.firstMissedAt && Date.now() - existingMeta.firstMissedAt > 5000;
+                  if (alreadyDead) {
+                    socketMeta.delete(existingWs);
+                    try {
+                      existingWs.terminate();
+                    } catch {
+                      // ignore
+                    }
+                    assignedPageId = requestedId;
+                  } else {
+                    if (existingMeta) {
+                      existingMeta.missedPings = (existingMeta.missedPings ?? 0) + 1;
+                      existingMeta.firstMissedAt ||= Date.now();
+                    }
+                    assignedPageId = randomUUID();
+                  }
+                }
+              }
+            }
+
+            if (ws.readyState !== 1) return;
+            authed = true;
+            clearTimeout(timer);
+            allSockets.add(ws);
+
+            if (hasMcpPage) {
+              const p = m.page;
+              const visibilityState = typeof p.visibilityState === 'string' ? p.visibilityState : p.visible === false ? 'hidden' : 'visible';
+              socketMeta.set(ws, {
+                pageId: assignedPageId,
+                chatId: null,
+                url: typeof p.url === 'string' ? p.url.slice(0, 2000) : '',
+                title: typeof p.title === 'string' ? p.title.slice(0, 500) : '',
+                visible: visibilityState === 'visible',
+                visibilityState,
+                focused: Boolean(p.focused),
+                mcp: true,
+                lastActiveAt: Date.now(),
+                missedPings: 0,
+                firstMissedAt: 0,
+              });
+              const grace = recentlyDisconnected.get(assignedPageId);
+              if (grace) {
+                clearTimeout(grace.timer);
+                recentlyDisconnected.delete(assignedPageId);
+                for (const fn of [...grace.waiters]) fn(ws);
+              }
+              broadcastAll({ t: 'mcp', mcp: publicMcpState() });
+            }
+
+            if (m.join === false) {
+              ws.send(
+                JSON.stringify({
+                  t: 'presence',
+                  pageId: assignedPageId,
+                  serverNow: Date.now(),
+                  mcp: publicMcpState(),
+                }),
+              );
+            } else {
+              join(openChat(m.chat));
+            }
+          } finally {
+            handshaking = false;
+          }
+          while (bufferedMessages.length && ws.readyState === 1) {
+            await handleSocketMessage(bufferedMessages.shift());
+          }
+          return;
         }
-        if (m.t === 'new') join(openChat(null, m.agent ?? chat.agent));
+
+        if (m.t === 'joinChat') {
+          join(openChat(m.chat));
+        } else if (m.t === 'tabMeta') {
+          const meta = socketMeta.get(ws);
+          if (meta) {
+            const prevUrl = meta.url;
+            if (typeof m.url === 'string') meta.url = m.url.slice(0, 2000);
+            if (typeof m.title === 'string') meta.title = m.title.slice(0, 500);
+            if (typeof m.visibilityState === 'string') {
+              meta.visibilityState = m.visibilityState;
+              meta.visible = m.visibilityState === 'visible';
+            } else if (typeof m.visible === 'boolean') {
+              meta.visible = m.visible;
+              meta.visibilityState = m.visible ? 'visible' : 'hidden';
+            }
+            if (typeof m.focused === 'boolean') meta.focused = m.focused;
+            meta.lastActiveAt = Date.now();
+            if (meta.url !== prevUrl) {
+              const waiters = tabMetaWaiters.get(meta.pageId);
+              if (waiters) {
+                const page = {
+                  pageId: meta.pageId,
+                  url: meta.url,
+                  title: meta.title,
+                  visible: meta.visible,
+                  visibilityState: meta.visibilityState,
+                };
+                for (const w of [...waiters]) {
+                  if (meta.url !== w.fromUrl) w.resolve(page);
+                }
+              }
+            }
+          }
+        } else if (m.t === 'mcpResult') {
+          const pending = pendingMcpCalls.get(m.reqId);
+          if (pending && pending.ws === ws) {
+            clearTimeout(pending.timer);
+            pendingMcpCalls.delete(m.reqId);
+            if (m.ok) pending.resolve(m.result);
+            else pending.reject(new Error(typeof m.error === 'string' && m.error ? m.error : 'MCP tool failed in browser.'));
+          }
+        } else if (m.t === 'mcpPong') {
+          const pending = pendingMcpPings.get(m.reqId);
+          if (pending && pending.ws === ws) {
+            pending.resolve(m.page ?? null);
+          }
+        } else if (m.t === 'mcpConfig') {
+          try {
+            const incoming = m.config && typeof m.config === 'object' ? m.config : {};
+            const patch = validateMcpLayer(incoming, 'mcp settings', { requireCustomTools: false });
+            const existing = readUserMcp(mcpAt);
+            const base = existing.damaged ? { ...OFF_MCP, tools: { ...OFF_MCP_TOOLS } } : existing;
+            const nextUser = {
+              mode: patch.mode ?? base.mode,
+              autoAttach: patch.autoAttach ?? base.autoAttach,
+              tools: patch.tools ? { ...OFF_MCP_TOOLS, ...base.tools, ...patch.tools } : { ...OFF_MCP_TOOLS, ...base.tools },
+            };
+            writeUserMcp(mcpAt, nextUser);
+            ensureMcpWatcher();
+            const eff = getEffectiveMcp({ silent: true });
+            const mcp = publicMcpState(eff);
+            ws.send(JSON.stringify({ t: 'mcpConfigSaved', mcp }));
+            broadcastAll({ t: 'mcp', mcp });
+          } catch (err) {
+            ws.send(JSON.stringify({ t: 'mcpConfigError', error: err.message }));
+          }
+        } else if (m.t === 'new') join(openChat(null, m.agent ?? requireChat().agent));
         else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
         else if (m.t === 'open') {
-          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache, resolveContext)) throw new Error('That chat is no longer there.');
+          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache, resolveContext, buildAcpMcpServers)) {
+            throw new Error('That chat is no longer there.');
+          }
           join(openChat(m.id));
         } else if (m.t === 'delete') deleteChat(m.id);
         else if (m.t === 'undelete') undeleteChat(m.id);
         else if (m.t === 'prompt') {
+          const activeChat = requireChat();
           if (gitBusy) throw new Error('A git action is still running. Send again when it is done.');
           const captures = (m.captures ?? []).slice(0, 10);
           if (Object.keys(appStates).length) captures.forEach((c) => (c.context = { ...c.context, pushedState: appStates }));
-          await chat.prompt(String(m.text ?? ''), captures);
+          await activeChat.prompt(String(m.text ?? ''), captures);
           if (captures.length) scheduleCapturePrune();
-        } else if (m.t === 'cancel') chat.cancel();
-        else if (m.t === 'answer') chat.answer(m.id, m.option);
-        else if (m.t === 'set') await chat.set(m.id, m.value);
-        else if (m.t === 'prefs') broadcast({ t: 'prefs', prefs: writePrefs(prefsAt, m.prefs) });
+        } else if (m.t === 'cancel') requireChat().cancel();
+        else if (m.t === 'answer') requireChat().answer(m.id, m.option);
+        else if (m.t === 'set') await requireChat().set(m.id, m.value);
+        else if (m.t === 'prefs') broadcastAll({ t: 'prefs', prefs: writePrefs(prefsAt, m.prefs) });
         else if (m.t === 'dictationConfig') {
           try {
             const incoming = m.config && typeof m.config === 'object' ? m.config : {};
@@ -803,11 +1786,11 @@ export function createHub(options = {}) {
             writeUserDictation(dictationAt, nextUser);
             const dictation = publicDictation(getEffectiveDictation());
             ws.send(JSON.stringify({ t: 'dictationConfigSaved', dictation }));
-            broadcast({ t: 'dictation', dictation });
+            broadcastChat({ t: 'dictation', dictation });
           } catch (err) {
             ws.send(JSON.stringify({ t: 'dictationConfigError', error: err.message }));
           }
-        } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd), agents: chat.agentOptions() }));
+        } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd), agents: requireChat().agentOptions() }));
         else if (m.t === 'diagnostics') ws.send(JSON.stringify({ t: 'diagnostics', diagnostics: await buildDiagnostics() }));
         else if (m.t === 'pruneCaptures') {
           let reply; // always sent, or the button would stay disabled
@@ -819,23 +1802,24 @@ export function createHub(options = {}) {
           }
           ws.send(JSON.stringify({ t: 'capturesPruned', ...reply }));
         } else if (m.t === 'resolveSource') ws.send(JSON.stringify(resolveForWidget(m)));
-        else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
-        else if (m.t === 'commit') await gitAction(ws, () => commit(ws, chat, m));
+        else if (m.t === 'branch') await gitAction(ws, () => changeBranch(requireChat(), String(m.name ?? ''), m.create === true));
+        else if (m.t === 'commit') await gitAction(ws, () => commit(ws, requireChat(), m));
         else if (m.t === 'fileRead' || m.t === 'fileWrite' || m.t === 'revertTurn') {
+          const activeChat = requireChat();
           const requestId = m.requestId;
           const itemId = String(m.itemId ?? '');
           const relPath = m.path !== undefined ? String(m.path) : undefined;
           const send = (payload) => ws.readyState === 1 && ws.send(JSON.stringify(payload));
           try {
-            // `chat` is passed as it is now: join() can move this socket to another chat before these finish.
+            // `activeChat` is passed as it is now: join() can move this socket to another chat before these finish.
             if (m.t === 'fileRead') {
-              const { content, hash } = await readTurnFile(chat, itemId, relPath);
+              const { content, hash } = await readTurnFile(activeChat, itemId, relPath);
               send({ t: 'fileData', requestId, itemId, path: relPath, content, hash });
             } else if (m.t === 'fileWrite') {
-              const { hash } = await withGitLock(() => writeTurnFile(chat, itemId, relPath, m));
+              const { hash } = await withGitLock(() => writeTurnFile(activeChat, itemId, relPath, m));
               send({ t: 'fileSaved', requestId, itemId, path: relPath, hash });
             } else {
-              const paths = await withGitLock(() => revertTurn(chat, itemId, m.paths));
+              const paths = await withGitLock(() => revertTurn(activeChat, itemId, m.paths));
               send({ t: 'revertDone', requestId, itemId, paths });
             }
           } catch (err) {
@@ -846,6 +1830,14 @@ export function createHub(options = {}) {
         fail(err);
         if (chat) ws.send(JSON.stringify({ t: 'status', busy: chat.busy, ready: Boolean(chat.ready), settings: chat.acp?.settings ?? [] }));
       }
+    }
+
+    ws.on('message', (raw) => {
+      if (handshaking) {
+        bufferedMessages.push(raw);
+        return;
+      }
+      handleSocketMessage(raw);
     });
   }
 
@@ -862,9 +1854,29 @@ export function createHub(options = {}) {
     clearInterval(idle);
     clearInterval(hourlyPruneTimer);
     clearTimeout(pruneDebounceTimer);
+    clearTimeout(mcpWatchTimer);
+    if (mcpWatcher) {
+      quietly(() => mcpWatcher.close());
+      mcpWatcher = null;
+    }
+    for (const entry of recentlyDisconnected.values()) {
+      clearTimeout(entry.timer);
+      for (const fn of [...entry.waiters]) fn(null);
+    }
+    recentlyDisconnected.clear();
+    for (const pending of pendingMcpCalls.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Hub closed.'));
+    }
+    pendingMcpCalls.clear();
+    for (const pending of pendingMcpPings.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Hub closed.'));
+    }
+    pendingMcpPings.clear();
     liveHubInstances.delete(hubInstanceId);
     chats.forEach((c) => c.stop());
-    sockets.forEach((ws) => ws.terminate());
+    allSockets.forEach((ws) => ws.terminate());
     wss.close();
     // Undo ends here, so the captures of deleted chats can go.
     quietly(() => purgeDeletedRecords({ includeOwn: true, extraDeletedChats: [...deleted.values()] }));
@@ -875,18 +1887,21 @@ export function createHub(options = {}) {
 }
 
 export async function startHub(options = {}) {
-  const hub = createHub(options);
+  let hubUrl = null;
+  const hub = createHub({ ...options, getHubUrl: options.getHubUrl ?? (() => hubUrl) });
   const server = http.createServer((req, res) => hub.handle(req, res));
   server.on('upgrade', (req, socket, head) => hub.upgrade(req, socket, head) || socket.destroy());
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(hub.config.port, hub.config.host, resolve);
   });
-  const { port } = server.address();
+  const addr = server.address();
+  const port = addr.port;
+  hubUrl = `http://${formatHostForUrl(addr)}:${port}`;
   return {
     ...hub,
     port,
-    url: `http://127.0.0.1:${port}`,
+    url: hubUrl,
     close: () => {
       hub.close();
       server.closeAllConnections();

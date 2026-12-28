@@ -543,5 +543,17 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     return out;
   }
 
-  return { resolveLocation, resolveSource, resolveStack, resolveContext, snapshotViteModules };
+  function sanitizeText(text) {
+    if (typeof text !== 'string' || !text) return text;
+    return text.split(/\r?\n/).map((line) => {
+      const frame = parseStackLine(line);
+      if (frame) {
+        const at = line.lastIndexOf(frame.file);
+        if (at >= 0) line = line.slice(0, at) + sanitizeFrameLocation(frame.file) + line.slice(at + frame.file.length);
+      }
+      return sanitizeMessageLine(line);
+    }).join('\n');
+  }
+
+  return { resolveLocation, resolveSource, resolveStack, resolveContext, sanitizeText, snapshotViteModules };
 }

@@ -7,9 +7,11 @@ ScreenSquire is an in-app AI coding assistant that lets a developer capture scre
 Zero-build pure ESM (`"type": "module"`), targeting **Node >= 22** with minimal dependencies (`ws`, `modern-screenshot`, optional peer `vite`).
 
 ```
-bin/cli.js          CLI entrypoint (`start`, `init`, `shot`, `clip`, `token`)
+bin/cli.js          CLI entrypoint (`start`, `init`, `shot`, `clip`, `token`, `mcp`)
 src/
-  hub.js            HTTP + WebSocket server, static widget asset serving, REST & WS API
+  hub.js            HTTP + WebSocket server, static widget asset serving, REST, MCP & WS API
+  mcp.js            Zero-dependency MCP JSON-RPC 2.0 Streamable HTTP protocol engine, validation, enrichment & 64 KB serialization
+  mcp-stdio.js      Concurrent stdio-to-Streamable-HTTP bridge (`screensquire mcp`) with loopback guard and TLS error classification
   vite.js           Vite dev-only plugin (mounts hub at `/__screensquire`, injects widget)
   vite.d.ts         Type declarations for `screensquire/vite`
   chat.js           Conversation state, ACP session lifecycle, per-turn git snapshots/diffs
@@ -31,7 +33,8 @@ widget/
   verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
   stack.js          Pure stack trace parser for Chromium, Firefox and Safari, shared with `src/sourcemap.js` (`parseStackLine`, `parseStackFrames`)
-  prefs.js          Shared preferences schema, theme list, shortcut combo parsing/formatting
+  mcp.js            Browser-side live-page MCP tool executor (8 read/interactive tools, same-origin + hub-base guards, open shadow DOM walker)
+  prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
   redact.js         Secret redaction and bounded serialization (`toPlain`, `redactText`)
   mark.jpeg         256×256 circular-cropped button artwork
   mark.svg          Legacy placeholder SVG
@@ -54,6 +57,7 @@ test/
   - Source resolution (`src/sourcemap.js`) never uses the network: remote `sourceMappingURL`s are ignored, and `http(s)` frames only count from the page's origin or Vite's own. Every path must be inside `cwd` after `realpathSync`, and secret files are refused by both the requested and the real path.
   - `source`, `mappedDetail` and `mappedText` in a capture are written by the hub only. Whatever the page sent under those names is stripped first (`stripEnrichedSources`), so no home folder ends up in them.
   - A line number is only reported if a source map, framework metadata or an identical file on disk proves it; otherwise only the file is.
+  - Live-Page MCP (`src/mcp.js`, `src/mcp-stdio.js`, `widget/mcp.js`): user policy lives in `~/.config/screensquire/mcp.json` (mode `0600`, failing closed to `Off` if damaged, immune to `preferences.json` resets); project/plugin `mcp` options can only restrict (intersect) user access. `POST <base>/mcp` requires `allowed(req)` + timing-safe Bearer token; `screensquire mcp` restricts `--url` to loopback by default and strips `SCREENSQUIRE_TOKEN`/`SCREENSQUIRE_TOKEN_FILE` from spawned ACP agents; presence-only sockets stay isolated from chat broadcasts and spawn zero agents; `interact_element` blocks `[data-screensquire]`, password values, and cross-origin/`target="_blank"`/`/__screensquire/` links/forms; `navigate_page` is strictly same-origin `http(s)` outside hub routes with Navigation API `canGoBack`/`canGoForward` gating; all MCP responses sanitize keys and values via `sanitizeText` and drop `selectorSteps` rather than emitting corrupted selectors.
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
 
 ## Commands

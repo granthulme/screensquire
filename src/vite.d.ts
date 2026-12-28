@@ -37,6 +37,39 @@ export interface CapturesOptions {
   maxAgeDays?: number;
 }
 
+/** Access level of the live-page MCP server. */
+export type McpMode = 'off' | 'read-only' | 'full' | 'custom';
+
+/** The live-page MCP tools. The first five only read the page; the last three act in it. */
+export type McpToolName =
+  | 'get_page_context'
+  | 'get_runtime_problems'
+  | 'inspect_element'
+  | 'query_elements'
+  | 'capture_screenshot'
+  | 'interact_element'
+  | 'navigate_page'
+  | 'scroll_page';
+
+/** Per-tool switches. `false` always removes a tool; `true` only counts with `mode: 'custom'`. */
+export type McpToolsOptions = Partial<Record<McpToolName, boolean>>;
+
+/**
+ * Restrictions on the live-page MCP server for this project.
+ *
+ * These options can only restrict (intersect with) each developer's own setting in
+ * `~/.config/screensquire/mcp.json`. They never raise access: `mode: 'full'` here does not enable
+ * a tool the developer turned off.
+ */
+export interface McpOptions {
+  /** Highest access this project allows. Omitted: no restriction. */
+  mode?: McpMode;
+  /** `false` stops the server from being attached to ScreenSquire's own chats. `true` changes nothing. */
+  autoAttach?: boolean;
+  /** Tools to allow (`mode: 'custom'`) or to remove (`false`, any mode). */
+  tools?: McpToolsOptions;
+}
+
 export interface ScreenSquireOptions {
   /** For shared projects: stay off until a developer sets SCREENSQUIRE=1 in `.env.local`. */
   optIn?: boolean;
@@ -56,6 +89,8 @@ export interface ScreenSquireOptions {
   dictation?: DictationOptions;
   /** How many saved captures are kept, and for how long. */
   captures?: CapturesOptions;
+  /** Restrictions on the live-page MCP server. Can only narrow each developer's own setting, never widen it. */
+  mcp?: McpOptions;
 }
 
 export default function screensquire(options?: ScreenSquireOptions): Plugin;

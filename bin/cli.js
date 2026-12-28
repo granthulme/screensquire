@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { CONFIG_FILE, loadConfig, loadToken } from '../src/config.js';
 import { startHub } from '../src/hub.js';
+import { runMcpStdio } from '../src/mcp-stdio.js';
 
 const HELP = `screensquire [command] [options]
 
@@ -12,23 +13,59 @@ const HELP = `screensquire [command] [options]
   shot             Tell the open chat to take a screenshot (bind it to a keyboard shortcut)
   clip             Start or stop a clip in the open chat
   token            Print the pairing token
+  mcp              Bridge stdio MCP clients to the running ScreenSquire hub
 
   --agent <name>   claude, antigravity, codex, opencode or a custom one
   --model <id>     Model for that agent
   --port <n>       Default 4747
-  --cwd <dir>      Project folder, default the current one`;
+  --cwd <dir>      Project folder, default the current one
+  --url <url>      MCP endpoint URL for \`screensquire mcp\`
+  --chat <id>      Optional chat ID to prefer for \`screensquire mcp\`
+  --allow-remote   Allow non-loopback --url in \`screensquire mcp\``;
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { agent: { type: 'string' }, model: { type: 'string' }, port: { type: 'string' }, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+  options: {
+    agent: { type: 'string' },
+    model: { type: 'string' },
+    port: { type: 'string' },
+    cwd: { type: 'string' },
+    url: { type: 'string' },
+    chat: { type: 'string' },
+    'allow-remote': { type: 'boolean' },
+    help: { type: 'boolean', short: 'h' },
+  },
 });
 const command = positionals[0] ?? 'start';
 const cwd = path.resolve(values.cwd ?? '.');
 const load = () => loadConfig(cwd, { agent: values.agent, model: values.model, port: values.port && Number(values.port) });
 
+function formatHost(host) {
+  if (!host || host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::' || host === '::1') return '[::1]';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+function readBridgeToken() {
+  if (process.env.SCREENSQUIRE_TOKEN) return process.env.SCREENSQUIRE_TOKEN.trim();
+  if (process.env.SCREENSQUIRE_TOKEN_FILE) return readFileSync(process.env.SCREENSQUIRE_TOKEN_FILE, 'utf8').trim();
+  return loadToken();
+}
+
 async function main() {
   if (values.help) return console.log(HELP);
   if (command === 'token') return console.log(loadToken());
+  if (command === 'mcp') {
+    const cfg = values.url ? null : load();
+    const url = values.url ?? `http://${formatHost(cfg.host)}:${cfg.port}/mcp`;
+    await runMcpStdio({
+      url,
+      token: readBridgeToken(),
+      chatId: values.chat ?? null,
+      allowRemote: Boolean(values['allow-remote']),
+    });
+    return;
+  }
   if (command === 'init') {
     const file = path.join(cwd, CONFIG_FILE);
     if (existsSync(file)) throw new Error(`${file} already exists`);

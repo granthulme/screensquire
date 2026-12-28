@@ -61,10 +61,10 @@ test('widget.js has zero leftover legacy amber, old charcoal, or hardcoded diff 
   }
 });
 
-test('dom.js, picker.js, annotate.js, layout.js, triage.js, verify.js and stack.js take their colors from the theme, apart from the drawing inks', () => {
+test('dom.js, picker.js, annotate.js, layout.js, triage.js, verify.js, stack.js and mcp.js take their colors from the theme, apart from the drawing inks', () => {
   const inks = /export const INKS = \{[^}]*\};/;
   assert.match(source('annotate.js'), inks);
-  for (const name of ['dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'stack.js']) {
+  for (const name of ['dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'stack.js', 'mcp.js']) {
     const src = name === 'annotate.js' ? source(name).replace(inks, '') : source(name);
     assert.deepEqual(src.match(/#[0-9a-fA-F]{3,8}/g) ?? [], [], `Hardcoded color in widget/${name}`);
   }
@@ -72,6 +72,6 @@ test('dom.js, picker.js, annotate.js, layout.js, triage.js, verify.js and stack.
 
 test('no widget module writes markup', () => {
   const modules = readdirSync(widgetDir).filter((name) => name.endsWith('.js'));
-  for (const name of ['widget.js', 'dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js']) assert.ok(modules.includes(name), name);
+  for (const name of ['widget.js', 'dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js', 'mcp.js']) assert.ok(modules.includes(name), name);
   for (const name of modules) assert.doesNotMatch(source(name), /\.innerHTML|insertAdjacentHTML/, `widget/${name}`);
 });

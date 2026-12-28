@@ -68,6 +68,84 @@ export function cleanPrefs(raw) {
   return out;
 }
 
+// ---------- live-page MCP server ----------
+// Kept out of DEFAULT_PREFS on purpose: the user's choice lives in its own file (~/.config/screensquire/mcp.json), so a
+// settings reset, a stale tab or an older version writing preferences.json can never widen what agents may do in the page.
+export const MCP_MODES = { off: 'Off', 'read-only': 'Read-only', full: 'Full', custom: 'Custom' };
+export const MCP_TOOLS = [
+  { id: 'get_page_context', tier: 'read', label: 'Page context & state', description: 'URL, viewport, app state, recent actions, and error/request counts' },
+  { id: 'get_runtime_problems', tier: 'read', label: 'Runtime errors & requests', description: 'Grouped console errors, exceptions, failed requests, and source-mapped stacks' },
+  { id: 'inspect_element', tier: 'read', label: 'Inspect element', description: 'Selector, unique path, component tree, source file:line, props, attributes, and styles' },
+  { id: 'query_elements', tier: 'read', label: 'Query visible elements', description: 'Find elements by CSS selector, text, or component name with source locations and unique paths' },
+  { id: 'capture_screenshot', tier: 'read', label: 'Capture screenshot', description: 'Take a live screenshot of the viewport, a region, or an element' },
+  { id: 'interact_element', tier: 'write', label: 'Interact with elements', description: 'Click, focus, type, select, or press keys on app elements (never ScreenSquire UI)' },
+  { id: 'navigate_page', tier: 'write', label: 'Navigate page', description: 'Go to a same-origin URL, reload, or move back/forward in same-origin history' },
+  { id: 'scroll_page', tier: 'write', label: 'Scroll page or container', description: 'Scroll the window or a scrollable container to an offset or edge' },
+];
+export const MCP_TOOL_IDS = MCP_TOOLS.map((t) => t.id);
+export const READ_ONLY_MCP_TOOLS = MCP_TOOLS.filter((t) => t.tier === 'read').map((t) => t.id);
+export const DEFAULT_MCP_TOOLS = Object.fromEntries(MCP_TOOLS.map((t) => [t.id, t.tier === 'read']));
+export const OFF_MCP_TOOLS = Object.fromEntries(MCP_TOOLS.map((t) => [t.id, false]));
+export const DEFAULT_MCP = { mode: 'read-only', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } };
+export const OFF_MCP = { mode: 'off', autoAttach: false, tools: { ...OFF_MCP_TOOLS } };
+
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+// The tools the user's own choice allows. `tools` only counts in Custom mode, so Full is always all of them.
+export function toolsForUserPolicy(policy) {
+  const mode = policy?.mode ?? 'read-only';
+  if (mode === 'off') return [];
+  if (mode === 'full') return [...MCP_TOOL_IDS];
+  if (mode === 'custom') return MCP_TOOL_IDS.filter((id) => policy?.tools?.[id] === true);
+  if (mode === 'read-only') return [...READ_ONLY_MCP_TOOLS];
+  return []; // unknown mode: nothing
+}
+
+// The tools a project or plugin layer leaves allowed. Such a layer can only take tools away.
+export function allowedToolsByRestriction(layer) {
+  if (!layer || (layer.mode === undefined && layer.tools === undefined)) return [...MCP_TOOL_IDS];
+  let base;
+  if (layer.mode === 'off') base = [];
+  else if (layer.mode === 'read-only') base = [...READ_ONLY_MCP_TOOLS];
+  else if (layer.mode === 'custom') base = MCP_TOOL_IDS.filter((id) => layer.tools?.[id] === true);
+  else if (layer.mode === 'full' || layer.mode === undefined) base = [...MCP_TOOL_IDS];
+  else base = [];
+  if (layer.mode !== 'custom' && isPlainObject(layer.tools)) base = base.filter((id) => layer.tools[id] !== false);
+  return MCP_TOOL_IDS.filter((id) => base.includes(id));
+}
+
+const LAYER_NAMES = { project: 'project config', override: 'plugin options' };
+function summarizeRestriction(layerName, allowed) {
+  const where = LAYER_NAMES[layerName];
+  if (!allowed.length) return `Disabled by ${where}`;
+  if (allowed.length === READ_ONLY_MCP_TOOLS.length && READ_ONLY_MCP_TOOLS.every((id) => allowed.includes(id))) return `Limited to Read-only by ${where}`;
+  return `Restricted to ${allowed.length} ${allowed.length === 1 ? 'tool' : 'tools'} by ${where}`;
+}
+
+// The user's choice, intersected with whatever the project and the plugin options allow.
+export function resolveEffectiveMcp({ user = DEFAULT_MCP, project = {}, override = {} } = {}) {
+  const userTools = toolsForUserPolicy(user);
+  const projectList = allowedToolsByRestriction(project);
+  const overrideList = allowedToolsByRestriction(override);
+  const projectAllowed = new Set(projectList);
+  const overrideAllowed = new Set(overrideList);
+  const effectiveTools = userTools.filter((id) => projectAllowed.has(id) && overrideAllowed.has(id));
+  const effectiveAutoAttach = Boolean(user?.autoAttach) && project?.autoAttach !== false && override?.autoAttach !== false && effectiveTools.length > 0;
+  const restrictedTools = {};
+  for (const id of MCP_TOOL_IDS) {
+    if (!projectAllowed.has(id)) restrictedTools[id] = 'project';
+    else if (!overrideAllowed.has(id)) restrictedTools[id] = 'override';
+  }
+  const autoAttachRestrictedBy = project?.autoAttach === false ? 'project' : override?.autoAttach === false ? 'override' : null;
+  let restrictionSummary = null;
+  if (projectList.length < MCP_TOOL_IDS.length) restrictionSummary = summarizeRestriction('project', projectList);
+  else if (overrideList.length < MCP_TOOL_IDS.length) restrictionSummary = summarizeRestriction('override', overrideList);
+  else if (autoAttachRestrictedBy) restrictionSummary = `Auto-attach disabled by ${LAYER_NAMES[autoAttachRestrictedBy]}`;
+  return { user, effectiveTools, effectiveAutoAttach, enabled: effectiveTools.length > 0, restrictedTools, autoAttachRestrictedBy, restrictionSummary };
+}
+
+export const isMcpToolEnabled = (effective, toolName) => Array.isArray(effective?.effectiveTools) && effective.effectiveTools.includes(toolName);
+
 // Uses the physical key, because Alt changes the typed character on a Mac.
 export function comboOf(e) {
   if (!e.code || /^(Control|Alt|Shift|Meta|OS)/.test(e.code) || e.getModifierState?.('AltGraph')) return null;

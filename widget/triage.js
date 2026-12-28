@@ -376,6 +376,7 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty, on
       sync();
     },
     getActiveCount,
+    list: () => store.list(),
     totalCountFor: (signature) => store.get(signature)?.totalCount ?? null,
     destroy: () => {
       clearTimeout(timer);

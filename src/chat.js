@@ -13,8 +13,8 @@ const IDLE_MS = 5 * 60_000;
 const ID = /^[0-9a-f-]{36}$/;
 
 export class Chat {
-  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {}, resolveContext = null } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext }); // at: when the user last wrote
+  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {}, resolveContext = null, getMcpServers = null } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext, getMcpServers }); // at: when the user last wrote
     this.clients = new Set();
     this.permissions = new Map();
     this.notes = []; // what happened outside the chat, told to the agent with the next message
@@ -23,7 +23,7 @@ export class Chat {
     this.lastUsed = Date.now();
   }
 
-  static restore(config, id, turns = null, installedCache = {}, resolveContext = null) {
+  static restore(config, id, turns = null, installedCache = {}, resolveContext = null, getMcpServers = null) {
     if (!ID.test(id ?? '')) return null;
     const file = path.join(config.cwd, '.screensquire', 'chats', `${id}.json`);
     if (!existsSync(file)) return null;
@@ -35,7 +35,7 @@ export class Chat {
         Object.assign(saved, { agent: config.agent, sessionId: null, chosen: {} });
       }
       for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
-      return new Chat(config, { ...saved, turns, installedCache, resolveContext });
+      return new Chat(config, { ...saved, turns, installedCache, resolveContext, getMcpServers });
     } catch {
       return null;
     }
@@ -126,7 +126,9 @@ export class Chat {
       this.status();
     });
     const had = this.sessionId;
-    const { sessionId, resumed } = await acp.open(had);
+    const { sessionId, resumed } = await acp.open(had, {
+      getMcpServers: this.getMcpServers ? (capabilities) => this.getMcpServers(this.id, capabilities) : null,
+    });
     if (had && !resumed && this.items.length) {
       this.add({ type: 'notice', text: 'The earlier session could not be resumed, so the agent does not remember the messages above.' });
     }

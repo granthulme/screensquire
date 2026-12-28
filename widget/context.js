@@ -93,6 +93,47 @@ function keepAstroSources() {
 }
 
 let recording = false;
+const navigationListeners = new Set();
+let agentActionDepth = 0;
+let agentNavUntil = 0;
+let lastUrl = typeof location !== 'undefined' ? location.href : '';
+let lastTitle = typeof document !== 'undefined' ? document.title : '';
+
+export function onNavigation(listener) {
+  navigationListeners.add(listener);
+  return () => navigationListeners.delete(listener);
+}
+
+function checkNavigation({ by = null } = {}) {
+  if (typeof location === 'undefined') return;
+  const urlChanged = location.href !== lastUrl;
+  const titleChanged = typeof document !== 'undefined' && document.title !== lastTitle;
+  if (!urlChanged && !titleChanged) return;
+  lastUrl = location.href;
+  if (typeof document !== 'undefined') lastTitle = document.title;
+  const redactedUrl = redactText(lastUrl);
+  if (urlChanged) push(actions, { at: now(), type: 'navigate', target: redactedUrl, ...(by && { by }) }, 40);
+  for (const listener of navigationListeners) {
+    try {
+      listener({ url: redactedUrl, title: lastTitle, by, urlChanged, titleChanged });
+    } catch {
+      // must never break the app
+    }
+  }
+}
+
+export function withAgentAction(fn) {
+  agentActionDepth++;
+  agentNavUntil = Math.max(agentNavUntil, Date.now() + 1000);
+  try {
+    return fn();
+  } finally {
+    agentActionDepth--;
+    checkNavigation({ by: 'agent' });
+    setTimeout(() => checkNavigation({ by: 'agent' }), 0);
+  }
+}
+
 // `ignorePrefix` is where a standalone hub lives; requests to it are not the app's.
 export function startRecording({ ignorePrefix = null } = {}) {
   if (recording) return;
@@ -217,17 +258,19 @@ export function startRecording({ ignorePrefix = null } = {}) {
   };
 
   const note = (type) => (e) => {
-    if (!inWidget(e) && e.target instanceof Element) push(actions, { at: now(), type, target: describe(e.target) }, 40);
+    if (!inWidget(e) && e.target instanceof Element) {
+      push(actions, { at: now(), type, target: describe(e.target), ...(agentActionDepth > 0 && { by: 'agent' }) }, 40);
+    }
   };
   addEventListener('click', note('click'), true);
   addEventListener('change', note('change'), true); // which field, never its value
   addEventListener('submit', note('submit'), true);
-  let last = location.href;
-  setInterval(() => {
-    if (location.href === last) return;
-    last = location.href;
-    push(actions, { at: now(), type: 'navigate', target: redactText(last) }, 40);
-  }, 500);
+  lastUrl = location.href;
+  lastTitle = document.title;
+  const pollNav = () => checkNavigation({ by: Date.now() < agentNavUntil ? 'agent' : null });
+  addEventListener('popstate', pollNav);
+  addEventListener('hashchange', pollNav);
+  setInterval(pollNav, 500);
 }
 
 export function bodyText(t) {
@@ -382,6 +425,7 @@ function components(el, max = 5) {
   return { names, props, owner };
 }
 export const componentName = (el) => components(el, 1).names[0];
+export const componentNames = (el, max = 8) => components(el, max).names;
 
 // ---------- where an element comes from ----------
 const positiveInt = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
@@ -468,7 +512,7 @@ const CONTROLS = 'input, textarea, select';
 const SECRET_AUTOCOMPLETE = /^(current-password|new-password|one-time-code|cc-.+)$/i;
 const MAX_OWNED = 500;
 
-function isSensitiveControl(field) {
+export function isSensitiveControl(field) {
   if (field.matches('input[type="password" i]')) return true;
   if ((field.getAttribute('autocomplete') ?? '').split(/\s+/).some((t) => SECRET_AUTOCOMPLETE.test(t))) return true;
   return ['name', 'id'].some((a) => SECRET_KEY.test(field.getAttribute(a) ?? '')); // also a password shown as text
@@ -542,7 +586,7 @@ const STYLES = [
   'lineHeight', 'borderRadius', 'border', 'opacity', 'zIndex', 'flexDirection', 'justifyContent', 'alignItems', 'gap', 'gridTemplateColumns',
 ];
 
-function inspectElement(el, boxOverride = null) {
+export function inspectElement(el, boxOverride = null) {
   const r = el.getBoundingClientRect();
   const { names, props, owner } = components(el, 8);
   const source = extractElementSource(el);
@@ -573,7 +617,7 @@ function inspectElement(el, boxOverride = null) {
 const INTERESTING = 'a, button, input, textarea, select, img, video, canvas, svg, h1, h2, h3, h4, label, li, td, th, p, [role], [data-testid]';
 
 // Elements whose centre lies in `rect` (viewport coordinates).
-export function elementsIn(rect, max) {
+export function elementsIn(rect, max, { includeSelectorSteps = false } = {}) {
   const found = [];
   for (const el of document.body.querySelectorAll('*')) {
     if (el.closest('[data-screensquire]') || el.parentElement?.closest('svg')) continue;
@@ -586,6 +630,7 @@ export function elementsIn(rect, max) {
     if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
     const { names, props, owner } = components(el);
     const item = { selector: selector(el), text: label(el), box: [r.x, r.y, r.width, r.height].map(Math.round) };
+    if (includeSelectorSteps) item.selectorSteps = verifyElementPath(el).selectorSteps;
     if (names.length) item.components = names;
     const { candidateFrames: _, ...source } = extractElementSource(el) ?? {};
     if (source.file) item.source = source;
@@ -623,10 +668,11 @@ async function appState() {
 }
 
 // `region` is a viewport rectangle; null means the whole viewport. `element` is the one the user picked, `box` where it was.
-export async function collect({ region = null, element = null, box = null, since } = {}) {
+export async function collect({ region = null, element = null, box = null, since, maxElements, includeSelectorSteps = false } = {}) {
   const view = { x: 0, y: 0, width: innerWidth, height: innerHeight };
   const recent = (list) => (since ? list.filter((x) => x.at >= since) : list).map((x) => ({ ...x }));
   const active = document.activeElement;
+  const limit = maxElements === undefined ? (element ? 20 : region ? 80 : 150) : maxElements;
   return {
     capturedAt: now(),
     url: redactText(location.href),
@@ -640,7 +686,7 @@ export async function collect({ region = null, element = null, box = null, since
     pickedElement: element ? inspectElement(element, box) : undefined,
     focused: active && active !== document.body && !active.closest('[data-screensquire]') ? describe(active) : undefined,
     appState: await appState(),
-    elements: elementsIn(region ?? view, element ? 20 : region ? 80 : 150),
+    elements: limit === 0 ? undefined : elementsIn(region ?? view, limit, { includeSelectorSteps }),
     console: recent(logs),
     network: recent(requests),
     actions: recent(actions),
