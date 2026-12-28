@@ -2,7 +2,7 @@ import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
 import { collect, componentName, getProblems, latestProblemId, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
-import { h, icon, plural } from './dom.js';
+import { h, icon, plural, wordmark } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { PICKER_CSS, deepElementAt, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
@@ -40,9 +40,9 @@ const CSS_TEXT = `
 :host{all:initial}
 *{box-sizing:border-box;font:inherit;color:inherit;letter-spacing:normal}
 [hidden]{display:none!important}
-.root{--bg:#0f141e;--line:#26354d;--soft:#172030;--deep:#090c13;--text:#e9f4ff;--dim:#8ba2be;--act:#22e5ff;--act2:#5cf0ff;--onact:#04151c;--link:#3ce8ff;--glow:#c061ff;--bad:#ff5c8a;--onbad:#1f040c;--add:#3ee8a5;--del:#ff6b93;
+.root{--bg:#0f141e;--line:#26354d;--soft:#172030;--deep:#090c13;--text:#e9f4ff;--dim:#8ba2be;--act:#22e5ff;--act2:#5cf0ff;--onact:#04151c;--link:#3ce8ff;--glow:#c061ff;--bad:#ff5c8a;--onbad:#1f040c;--add:#3ee8a5;--del:#ff6b93;--wm-glow:1;
   font:14px/1.45 system-ui,sans-serif;color:var(--text);color-scheme:dark;text-align:left}
-.root[data-theme=light]{--bg:#f8fbff;--line:#c5d6e8;--soft:#e7f0f9;--deep:#edf3fa;--text:#0f172a;--dim:#4b617a;--act:#007791;--act2:#005f75;--onact:#ffffff;--link:#006d85;--glow:#8b3dff;--bad:#c81e4b;--onbad:#ffffff;--add:#0f7443;--del:#be1b45;color-scheme:light}
+.root[data-theme=light]{--bg:#f8fbff;--line:#c5d6e8;--soft:#e7f0f9;--deep:#edf3fa;--text:#0f172a;--dim:#4b617a;--act:#007791;--act2:#005f75;--onact:#ffffff;--link:#006d85;--glow:#8b3dff;--bad:#c81e4b;--onbad:#ffffff;--add:#0f7443;--del:#be1b45;--wm-glow:0;color-scheme:light}
 button{background:none;border:0;padding:0;cursor:pointer;border-radius:6px}
 button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cursor:default}
 :focus-visible{outline:2px solid var(--link);outline-offset:1px}
@@ -60,7 +60,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - var(--bx));min-width:0}.full .chat{flex:1}
 .hist{position:absolute;inset:0;z-index:3;background:var(--bg);visibility:hidden;display:flex;justify-content:flex-end;overflow:hidden}.hist.open{visibility:visible}
 .hist>div{flex:none;width:100%;display:flex;flex-direction:column}
-.hist header{justify-content:space-between;padding-left:14px}.hist h2{margin:0;font-weight:600}
+.hist header{min-height:36px;padding:4px 8px 4px 14px;background:var(--deep);justify-content:space-between}.hist header .ic{width:28px;height:28px}.hist h2{margin:0;font-size:13px;font-weight:600}
 .hist input{margin:8px;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:16px;min-width:0}.hist input::placeholder{color:var(--dim)}
 @media(min-width:481px){.hist input{font-size:13px}}
 .past{flex:1;overflow:auto;padding:0 8px 8px;overscroll-behavior:contain}
@@ -73,6 +73,27 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 @media(prefers-reduced-motion:reduce){.hist,.fab{transition:none!important}}
 .full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;--radius:0px;border-radius:0;box-shadow:none}.full .panel-body{border-radius:0}
 header{min-height:47px;display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
+.chat>header{min-height:0;padding:0;gap:0;border-bottom:0;flex-direction:column;align-items:stretch}
+.brandbar{min-height:36px;display:flex;align-items:center;gap:6px;padding:4px 6px 4px 6px;background:var(--deep);border-bottom:1px solid var(--line)}
+.brandbar .ic{width:28px;height:28px;color:var(--dim)}.brandbar .ic:hover:not(:disabled){color:var(--text)}
+.brandbar .side[aria-expanded=true]{color:var(--link);background:var(--soft)}
+.win-actions{margin-left:auto;display:flex;align-items:center;gap:2px}
+.ctrl{min-height:44px;display:flex;align-items:center;gap:4px;padding:7px 8px;border-bottom:1px solid var(--line)}
+.wm,.wm span{letter-spacing:-0.03em}
+.wm{display:inline-flex;align-items:baseline;font-weight:700;line-height:1;user-select:none;flex:none}
+.wm-vis{display:inline-flex;align-items:baseline}
+.wm-screen{color:var(--text)}
+.wm-squire{position:relative;display:inline-flex;align-items:baseline}
+.wm-grad{background:linear-gradient(90deg,var(--act) 0%,color-mix(in srgb,var(--act) 48%,var(--glow)) 52%,var(--glow) 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.wm-i{position:relative;display:inline-block}
+.wm svg{stroke:none;stroke-width:0;overflow:visible;pointer-events:none}
+.wm-star{position:absolute;left:50%;top:-0.08em;transform:translate(-50%,-18%);width:0.44em;height:0.44em;filter:drop-shadow(0 0 calc(0.14em * var(--wm-glow)) color-mix(in srgb,var(--act) 85%,transparent))}
+.wm-star path,.wm-dot{fill:var(--act)}
+.wm-beam{position:absolute;left:-0.28em;right:-0.14em;bottom:-0.34em;width:calc(100% + 0.42em);height:auto}
+.wm-beam-glow{filter:drop-shadow(0 0 calc(0.14em * var(--wm-glow)) color-mix(in srgb,var(--act) 80%,transparent))}
+.wm-s0,.wm-s1,.wm-s3{stop-color:var(--act)}.wm-s2{stop-color:var(--glow)}
+.wm-bar{font-size:16px;transform:translateY(-1px)}
+.wm-hero{font-size:28px;padding-bottom:12px}
 .picks{display:flex;gap:4px;flex:1;min-width:0}
 select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:4px;font-size:12px;height:30px;text-overflow:ellipsis}
 .ic{width:30px;height:30px;display:grid;place-items:center;flex:none}
@@ -85,7 +106,8 @@ select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line
 .sheet p{margin:0}.sheet .btn.main{padding:8px 10px}
 .log{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;overscroll-behavior:contain}
 .log>*{overflow-wrap:anywhere;flex:none}
-.empty{color:var(--dim);margin:auto;text-align:center;max-width:270px}
+.empty{color:var(--dim);margin:auto;text-align:center;max-width:280px;display:flex;flex-direction:column;align-items:center;gap:10px}
+.empty p{margin:0}.empty .hints{margin-top:4px}
 .user{align-self:flex-end;background:var(--soft);border:1px solid color-mix(in srgb,var(--glow) 30%,var(--line));border-radius:10px;padding:8px 10px;max-width:88%;white-space:pre-wrap}
 .thumbs{display:flex;gap:6px;flex-wrap:wrap}.thumbs img{height:64px;max-width:140px;object-fit:cover;border-radius:4px;border:1px solid var(--line);display:block}
 .agent p{margin:0 0 8px}.agent p:last-child{margin:0}
@@ -112,13 +134,29 @@ textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--li
 textarea::placeholder{color:var(--dim)}
 .bar{display:flex;flex-wrap:wrap;gap:2px;align-items:center}
 .bar .tool-btn{display:flex;align-items:center;gap:3px;padding:5px 3px;font-size:12.5px}.bar .tool-btn svg{width:16px;height:16px}
-.bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad)}
+.bar .mic-btn{margin-left:auto;margin-right:2px;flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:8px;color:var(--dim)}
+.bar .mic-btn:hover:not(:disabled){color:var(--text)}
+.bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad);color:var(--onbad)}
 @keyframes ss-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--bad) 50%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--bad) 0%,transparent)}}
 @media(prefers-reduced-motion:reduce){.bar .on{animation:none}}
-.bar .ic{margin-left:auto}
 .send{flex:none;width:34px;height:34px;display:grid;place-items:center;background:var(--act);color:var(--onact);border-radius:8px}.send:hover:not(:disabled){background:var(--act2)}
 .dict-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:12.5px}
-.dict-bar span{flex:1;min-width:0;color:var(--text)}.dict-bar .btn{padding:3px 8px;font-size:12px;flex:none}
+.dict-bar .dict-label{flex:1;min-width:0;color:var(--text);display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dict-bar .dict-time{color:var(--dim);font:12px ui-monospace,monospace;flex:none}
+.dict-bar .btn{padding:3px 8px;font-size:12px;flex:none}
+.mic-meter{display:inline-flex;align-items:center;gap:2px;height:18px;flex:none}
+.mic-meter i{display:block;width:3px;height:3px;min-height:3px;max-height:16px;border-radius:2px;background:var(--dim);transition:height 70ms linear,background-color 120ms ease}
+.mic-meter.active i{background:var(--act)}
+@media(prefers-reduced-motion:reduce){.mic-meter i{transition:none}}
+.mic-menu{position:absolute;right:8px;bottom:50px;z-index:6;min-width:220px;max-width:calc(100% - 16px);background:var(--deep);border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px #000a;padding:4px;display:flex;flex-direction:column;gap:1px}
+.mic-menu-head{padding:5px 8px 4px;font-size:11.5px;font-weight:600;color:var(--dim)}
+.mic-menu-sep{height:1px;background:var(--line);margin:3px 4px}
+.mic-menu button{display:flex;align-items:center;gap:7px;width:100%;padding:6px 8px;border-radius:6px;font-size:12.5px;text-align:left;color:var(--text)}
+.mic-menu button:hover,.mic-menu button:focus-visible{background:var(--soft)}
+.mic-menu .mm-chk{width:14px;height:14px;flex:none;display:grid;place-items:center;color:var(--act)}
+.mic-menu .mm-chk svg{width:14px;height:14px}
+.mic-menu .mm-lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mic-menu .mm-act{color:var(--link)}
 .field{display:flex;flex-direction:column;gap:4px}.field label{font-size:12.5px;color:var(--dim)}.field small{font-size:11.5px;color:var(--dim)}
 .field-head{position:relative;display:flex;align-items:center;gap:5px}
 .help-wrap{display:inline-flex;align-items:center}
@@ -275,8 +313,23 @@ const regionBtn = action('region', 'Region', 'Drag over part of the screen', () 
 const pickBtn = action('pick', 'Pick', 'Pick a page element', () => attempt(shootElement));
 pickBtn.hidden = companion;
 const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => attempt(toggleClip));
-const micBtn = action('mic', 'Mic', 'Dictate with your voice', () => toggleDictation());
+const micBtn = h('button', {
+  type: 'button',
+  className: 'mic-btn',
+  'aria-label': 'Dictate with your voice',
+  'aria-pressed': 'false',
+  title: 'Dictate with your voice — right-click to choose microphone',
+  onclick: () => {
+    micMenu?.close();
+    toggleDictation();
+  },
+  oncontextmenu: (e) => {
+    e.preventDefault();
+    openMicMenu();
+  },
+}, icon('mic'));
 const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
+const settingsBtn = button('settings', 'Settings', openSettings);
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
 const dockBtn = button('dockRight', 'Dock panel to right side', () => {
@@ -296,16 +349,23 @@ const sideBtn = button('sidebar', 'Open chat history', () => setHistory(!history
 const chatBox = h(
   'section',
   { className: 'chat', 'aria-label': 'ScreenSquire' },
-  h('header', {}, sideBtn, picks, button('plus', 'New chat', () => {
-    setHistory(false);
-    cancelDictation();
-    post({ t: 'new' });
-  }), dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
+  h('header', {},
+    h('div', { className: 'brandbar' },
+      sideBtn,
+      wordmark({ trail: false }),
+      h('div', { className: 'win-actions' }, settingsBtn, dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false)))),
+    h('div', { className: 'ctrl' },
+      picks,
+      button('plus', 'New chat', () => {
+        setHistory(false);
+        cancelDictation();
+        post({ t: 'new' });
+      }))),
   repoBar,
   log,
   triage.strip,
   h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, button('settings', 'Settings', openSettings), sendBtn)),
+    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -321,6 +381,7 @@ root.append(fab, main, rec);
 function setOpen(open) {
   keep(sessionStorage, 'open', open ? '1' : null);
   if (!open) {
+    micMenu?.close();
     setHistory(false);
     cancelDictation();
   }
@@ -343,6 +404,7 @@ const removed = new Set(); // deleted while the list is open, so it can offer to
 const askHistory = () => post({ t: 'history', query: search.value }) || past.replaceChildren(h('p', { textContent: 'Not connected to the hub.' }));
 function setHistory(open) {
   if (open === historyOpen) return;
+  if (open) micMenu?.close();
   historyOpen = open;
   hist.classList.toggle('open', open);
   sideBtn.title = open ? 'Close chat history' : 'Open chat history';
@@ -750,7 +812,12 @@ function stick(change) {
   if (atEnd) log.scrollTop = log.scrollHeight;
 }
 const showEmpty = (text, hints) => {
-  if (!state.items.length) log.replaceChildren(h('div', { className: 'empty' }, text, hints ? shortcutHints() : null));
+  if (!state.items.length) {
+    log.replaceChildren(h('div', { className: 'empty' },
+      hints ? wordmark({ trail: true, decorative: true }) : null,
+      h('p', { textContent: text }),
+      hints ? shortcutHints() : null));
+  }
 };
 const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
 function shortcutHints() {
@@ -1325,7 +1392,7 @@ function applyPrefs(next) {
     region: [regionBtn, 'Drag over part of the screen'],
     pick: [pickBtn, 'Pick a page element'],
     clip: [clipBtn, 'Record up to a minute'],
-    dictate: [micBtn, 'Dictate with your voice'],
+    dictate: [micBtn, 'Dictate with your voice — right-click to choose microphone'],
   };
   for (const [id, [el, title]] of Object.entries(targets)) {
     const combo = prefs.keys[id];
@@ -1404,6 +1471,7 @@ function describePrune(r) {
 }
 
 function openSettings() {
+  micMenu?.close();
   settings?.close();
   const sizeText = h('span', { 'data-panel-size': '' });
   const resetSizeBtn = h('button', {
@@ -1507,6 +1575,12 @@ function openSettings() {
         savePrefs({ cleanupModels: nextModels });
       }, !state.agent || !modelSetting?.options?.length);
       const speechLabel = state.dictation?.url ? state.dictation.url : 'Not configured';
+      const micOptions = [{ value: '', name: 'System default' }, ...micDevices.map((d) => ({ value: d.id, name: d.label }))];
+      if (selectedMicId && !micOptions.some((o) => o.value === selectedMicId)) {
+        micOptions.push({ value: selectedMicId, name: 'Saved microphone (unavailable)' });
+      }
+      const micSelect = pick('Microphone', micOptions, selectedMicId, (v) => setSelectedMic(v));
+      const canDetectMics = !micPermGranted && window.isSecureContext && Boolean(navigator.mediaDevices?.getUserMedia);
       me.updateSize(effectiveDimensions(prefs.panel, viewport(main)), prefs.panel.mode, prefs.panel);
       const panelRows = companion || host.ownerDocument !== document ? [] : [
         row('Panel layout', h('div', { className: 'seg', role: 'group', 'aria-label': 'Panel layout' }, ...Object.entries(PANEL_MODES).map(([mode, name]) =>
@@ -1525,6 +1599,8 @@ function openSettings() {
         enterPick('Send', 'send', 'newline'),
         enterPick('New line', 'newline', 'send'),
         h('h3', { textContent: 'Dictation' }),
+        row('Microphone', micSelect),
+        ...(canDetectMics ? [row('Available devices', h('button', { type: 'button', className: 'btn', 'data-id': 'detect-mics', textContent: 'Detect microphones…', onclick: () => probeMicPermission() }))] : []),
         row('Speech server', h('button', { type: 'button', className: 'btn', title: speechLabel, textContent: state.dictation?.url ? 'Configure…' : 'Set up…', onclick: () => {
           me.close();
           openDictationSetup();
@@ -1549,6 +1625,7 @@ function openSettings() {
   settings = me;
   chatBox.append(el);
   post({ t: 'diagnostics' });
+  refreshMicDevices().then(() => settings === me && me.draw());
   me.draw();
   body.querySelector('button').focus();
 }
@@ -2299,6 +2376,169 @@ function openDictationSetup() {
   (locked.url ? modelIn : urlIn).focus();
 }
 
+let selectedMicId = load(localStorage, 'micId') ?? '';
+let micDevices = []; // [{ id, label }]
+let micPermGranted = false;
+let micMenu = null;
+
+function setSelectedMic(id) {
+  selectedMicId = id || '';
+  keep(localStorage, 'micId', selectedMicId || null);
+  settings?.draw();
+}
+
+async function refreshMicDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    micDevices = [];
+    micPermGranted = false;
+    return { supported: false, granted: false, devices: [] };
+  }
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const inputs = all.filter((d) => d.kind === 'audioinput');
+    const granted = inputs.some((d) => Boolean(d.label));
+    const seen = new Set();
+    const devices = [];
+    for (const d of inputs) {
+      if (!d.deviceId || d.deviceId === 'default' || seen.has(d.deviceId)) continue;
+      seen.add(d.deviceId);
+      devices.push({ id: d.deviceId, label: d.label || `Microphone ${devices.length + 1}` });
+    }
+    micDevices = devices;
+    micPermGranted = granted;
+    return { supported: true, granted, devices };
+  } catch {
+    return { supported: true, granted: false, devices: micDevices };
+  }
+}
+
+async function probeMicPermission() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    flash('Microphone access requires HTTPS or localhost.');
+    return false;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((t) => t.stop());
+    await refreshMicDevices();
+    settings?.draw();
+    return true;
+  } catch (err) {
+    const name = err?.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      flash('Microphone access was denied or blocked by browser or page Permissions-Policy.');
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      flash('No microphone was found on this device.');
+    } else {
+      flash(err?.message || 'Could not access the microphone.');
+    }
+    return false;
+  }
+}
+
+navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  refreshMicDevices().then(() => {
+    settings?.draw();
+    micMenu?.draw();
+  });
+});
+
+function openMicMenu() {
+  if (micMenu) return micMenu.close();
+  const el = h('div', {
+    className: 'mic-menu',
+    role: 'menu',
+    'aria-label': 'Choose microphone',
+    onkeydown: (e) => {
+      const items = [...el.querySelectorAll('button')];
+      const idx = items.indexOf(shadow.activeElement);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        me.close();
+        micBtn.focus();
+      } else if (e.key === 'Tab') {
+        me.close();
+      } else if (e.key === 'ArrowDown' && items.length) {
+        e.preventDefault();
+        items[(idx + 1 + items.length) % items.length].focus();
+      } else if (e.key === 'ArrowUp' && items.length) {
+        e.preventDefault();
+        items[(idx - 1 + items.length) % items.length].focus();
+      } else if (e.key === 'Home' && items.length) {
+        e.preventDefault();
+        items[0].focus();
+      } else if (e.key === 'End' && items.length) {
+        e.preventDefault();
+        items[items.length - 1].focus();
+      }
+    },
+  });
+  const onDocDown = (e) => {
+    const path = e.composedPath?.() ?? [];
+    if (!path.includes(el) && !path.includes(micBtn)) me.close();
+  };
+  const owner = host.ownerDocument;
+  owner.addEventListener('pointerdown', onDocDown, true);
+  const draw = () => {
+    const options = [{ id: '', label: 'System default' }, ...micDevices];
+    if (selectedMicId && !options.some((o) => o.id === selectedMicId)) {
+      options.push({ id: selectedMicId, label: 'Saved microphone (unavailable)' });
+    }
+    const rows = options.map((opt) => {
+      const chosen = opt.id === selectedMicId;
+      return h('button', {
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-checked': String(chosen),
+        onclick: () => {
+          setSelectedMic(opt.id);
+          me.close();
+          micBtn.focus();
+        },
+      },
+      h('span', { className: 'mm-chk', 'aria-hidden': 'true' }, chosen ? icon('check') : null),
+      h('span', { className: 'mm-lbl', textContent: opt.label, title: opt.label }));
+    });
+    const extra = [];
+    if (!micPermGranted && window.isSecureContext && navigator.mediaDevices?.getUserMedia) {
+      extra.push(
+        h('div', { className: 'mic-menu-sep', role: 'separator' }),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'mm-act',
+          onclick: async () => {
+            const ok = await probeMicPermission();
+            if (ok && micMenu === me) {
+              draw();
+              el.querySelector('button')?.focus();
+            }
+          },
+        }, h('span', { className: 'mm-lbl', textContent: 'Allow access to list mics…' })),
+      );
+    }
+    el.replaceChildren(h('div', { className: 'mic-menu-head', textContent: 'Microphone' }), ...rows, ...extra);
+  };
+  const me = {
+    draw,
+    close: () => {
+      owner.removeEventListener('pointerdown', onDocDown, true);
+      el.remove();
+      if (micMenu === me) micMenu = null;
+    },
+  };
+  micMenu = me;
+  draw();
+  chatBox.append(el);
+  el.querySelector('[aria-checked="true"]')?.focus() ?? el.querySelector('button')?.focus();
+  refreshMicDevices().then(() => {
+    if (micMenu !== me) return;
+    const focused = el.contains(shadow.activeElement);
+    draw();
+    if (focused) (el.querySelector('[aria-checked="true"]') ?? el.querySelector('button'))?.focus();
+  });
+}
+
 let dictState = 'idle'; // 'idle' | 'requesting' | 'recording' | 'transcribing' | 'cleaning'
 let dictationSeq = 0;
 let dictStream = null;
@@ -2311,6 +2551,86 @@ let dictAbort = null;
 let dictRaw = '';
 let dictOriginChat = null;
 let lastInsertion = null;
+let dictAudioCtx = null;
+let dictMeterRaf = 0;
+let dictMeterEl = null;
+let dictMeterBars = null;
+let dictStatusEl = null;
+let dictTimeEl = null;
+let dictHeardVoice = false;
+
+function formatDuration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function stopAudioMeter() {
+  if (dictMeterRaf) {
+    cancelAnimationFrame(dictMeterRaf);
+    dictMeterRaf = 0;
+  }
+  if (dictAudioCtx) {
+    try {
+      dictAudioCtx.close().catch(() => {});
+    } catch {
+      // ignore
+    }
+    dictAudioCtx = null;
+  }
+  dictMeterEl = null;
+  dictMeterBars = null;
+  dictStatusEl = null;
+  dictTimeEl = null;
+  dictHeardVoice = false;
+}
+
+function startAudioMeter(stream) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx || !dictMeterBars) return;
+  let ctx;
+  try {
+    ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.65;
+    src.connect(analyser);
+    dictAudioCtx = ctx;
+    const timeData = new Uint8Array(analyser.fftSize);
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    const bands = [[2, 5], [5, 9], [9, 15], [15, 24], [24, 36]];
+    const step = () => {
+      if (dictAudioCtx !== ctx || dictState !== 'recording' || !dictMeterBars) return;
+      analyser.getByteTimeDomainData(timeData);
+      analyser.getByteFrequencyData(freqData);
+      let sum = 0;
+      for (let i = 0; i < timeData.length; i++) {
+        const v = (timeData[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / timeData.length);
+      const active = rms > 0.018;
+      if (active && !dictHeardVoice) {
+        dictHeardVoice = true;
+        if (dictStatusEl) dictStatusEl.textContent = 'Listening…';
+      }
+      dictMeterEl?.classList.toggle('active', active);
+      const weights = [0.65, 0.88, 1, 0.86, 0.62];
+      for (let i = 0; i < bands.length; i++) {
+        const [lo, hi] = bands[i];
+        let bandSum = 0;
+        for (let b = lo; b < hi; b++) bandSum += freqData[b];
+        const bandNorm = bandSum / ((hi - lo) * 255);
+        const energy = Math.min(1, Math.max(rms * 2.4 * weights[i], bandNorm * 1.35));
+        dictMeterBars[i].style.height = `${Math.round(3 + energy * 13)}px`;
+      }
+      dictMeterRaf = requestAnimationFrame(step);
+    };
+    dictMeterRaf = requestAnimationFrame(step);
+  } catch {
+    if (ctx) ctx.close().catch(() => {});
+  }
+}
 
 function clearLastInsertion() {
   lastInsertion = null;
@@ -2337,7 +2657,7 @@ function showUseOriginalPill(info) {
   lastInsertion = info;
   origBar.hidden = false;
   origBar.replaceChildren(
-    h('span', { textContent: 'Transcript cleaned up.' }),
+    h('span', { className: 'dict-label', textContent: 'Transcript cleaned up.' }),
     h('button', {
       type: 'button',
       className: 'btn',
@@ -2354,24 +2674,50 @@ function showUseOriginalPill(info) {
   );
 }
 
+function updateDictClock() {
+  if (dictState !== 'recording' || !dictTimeEl) return;
+  const elapsed = Date.now() - dictStartAt;
+  dictTimeEl.textContent = formatDuration(elapsed);
+  if (dictStatusEl && dictAudioCtx && !dictHeardVoice && elapsed >= 3000) {
+    dictStatusEl.textContent = 'No audio detected…';
+  }
+}
+
 function renderDictBar() {
   const recOn = dictState === 'recording';
+  const wasOn = micBtn.classList.contains('on');
   micBtn.classList.toggle('on', recOn);
-  micBtn.lastChild.data = recOn ? 'Stop' : 'Mic';
+  micBtn.setAttribute('aria-pressed', String(recOn));
+  micBtn.setAttribute('aria-label', recOn ? 'Stop dictation' : 'Dictate with your voice');
+  if (wasOn !== recOn) micBtn.replaceChildren(icon(recOn ? 'stop' : 'mic'));
   if (dictState === 'idle') {
     dictBar.hidden = true;
     dictBar.replaceChildren();
+    dictMeterEl = dictMeterBars = dictStatusEl = dictTimeEl = null;
     return;
   }
   dictBar.hidden = false;
-  const elapsed = recOn ? ` (${Math.max(0, Math.floor((Date.now() - dictStartAt) / 1000))}s)` : '';
+  if (recOn) {
+    if (dictTimeEl?.isConnected) return updateDictClock();
+    const bars = Array.from({ length: 5 }, () => h('i'));
+    dictMeterBars = bars;
+    dictMeterEl = h('span', { className: 'mic-meter', 'aria-hidden': 'true' }, ...bars);
+    dictStatusEl = h('span', { textContent: 'Listening…' });
+    dictTimeEl = h('span', { className: 'dict-time', textContent: formatDuration(Date.now() - dictStartAt) });
+    dictBar.setAttribute('role', 'status');
+    dictBar.replaceChildren(
+      dictMeterEl,
+      h('span', { className: 'dict-label' }, dictStatusEl, dictTimeEl),
+      h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: cancelDictation }),
+    );
+    return;
+  }
+  dictMeterEl = dictMeterBars = dictStatusEl = dictTimeEl = null;
   const label = dictState === 'requesting'
     ? 'Waiting for microphone…'
-    : dictState === 'recording'
-      ? `Recording…${elapsed}`
-      : dictState === 'transcribing'
-        ? 'Transcribing…'
-        : 'Cleaning up…';
+    : dictState === 'transcribing'
+      ? 'Transcribing…'
+      : 'Cleaning up…';
   const rawBtn = dictState === 'cleaning'
     ? h('button', {
         type: 'button',
@@ -2388,7 +2734,7 @@ function renderDictBar() {
       })
     : null;
   dictBar.replaceChildren(
-    h('span', { textContent: label }),
+    h('span', { className: 'dict-label', textContent: label }),
     ...(rawBtn ? [rawBtn] : []),
     h('button', { type: 'button', className: 'btn', textContent: 'Cancel', onclick: cancelDictation }),
   );
@@ -2398,6 +2744,7 @@ function stopDictMedia() {
   clearTimeout(dictTimer);
   clearInterval(dictTick);
   dictTimer = dictTick = 0;
+  stopAudioMeter();
   if (dictRecorder) {
     dictRecorder.ondataavailable = null;
     dictRecorder.onstop = null;
@@ -2506,29 +2853,43 @@ async function toggleDictation({ fromShortcut = false } = {}) {
   renderDictBar();
 
   let stream;
+  let usedFallbackMic = false;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioConstraint = selectedMicId ? { deviceId: { exact: selectedMicId } } : true;
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
   } catch (err) {
-    if (seq !== dictationSeq) return;
-    dictState = 'idle';
-    renderDictBar();
-    const name = err?.name;
-    if (name === 'NotAllowedError' || name === 'SecurityError') {
-      return flash('Microphone access was denied or blocked by browser or page Permissions-Policy.');
+    if (selectedMicId && (err?.name === 'OverconstrainedError' || err?.name === 'NotFoundError')) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        usedFallbackMic = true;
+      } catch (fallbackErr) {
+        err = fallbackErr;
+      }
     }
-    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-      return flash('No microphone was found on this device.');
+    if (!stream) {
+      if (seq !== dictationSeq) return;
+      dictState = 'idle';
+      renderDictBar();
+      const name = err?.name;
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        return flash('Microphone access was denied or blocked by browser or page Permissions-Policy.');
+      }
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        return flash('No microphone was found on this device.');
+      }
+      if (name === 'NotReadableError' || name === 'AbortError') {
+        return flash('Could not start the microphone. Another app may be using it.');
+      }
+      return flash(err?.message || 'Could not access the microphone.');
     }
-    if (name === 'NotReadableError' || name === 'AbortError') {
-      return flash('Could not start the microphone. Another app may be using it.');
-    }
-    return flash(err?.message || 'Could not access the microphone.');
   }
 
   if (seq !== dictationSeq) {
     stream.getTracks().forEach((t) => t.stop());
     return;
   }
+  refreshMicDevices();
+  if (usedFallbackMic) flash('Selected microphone unavailable — using system default.');
 
   dictStream = stream;
   dictChunks = [];
@@ -2548,7 +2909,8 @@ async function toggleDictation({ fromShortcut = false } = {}) {
   dictStartAt = Date.now();
   dictState = 'recording';
   renderDictBar();
-  dictTick = setInterval(() => dictState === 'recording' && renderDictBar(), 1000);
+  startAudioMeter(stream);
+  dictTick = setInterval(updateDictClock, 1000);
   dictTimer = setTimeout(() => {
     if (seq === dictationSeq && dictRecorder && dictRecorder.state !== 'inactive') dictRecorder.stop();
   }, 180_000);

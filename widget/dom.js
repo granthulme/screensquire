@@ -43,12 +43,45 @@ export const ICONS = {
   check: 'M5 12.5l4.5 4.5L19 7.5',
   clear: 'M9 19l-5-5L14 4l6 6-9 9zM8.5 9.5l6 6M9 19h11',
 };
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svgEl(tag, attrs = {}, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.append(...children);
+  return el;
+}
+
 export function icon(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  p.setAttribute('d', ICONS[name]);
-  svg.append(p);
-  return svg;
+  return svgEl('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svgEl('path', { d: ICONS[name] }));
+}
+
+let beamSeq = 0;
+export function wordmark({ trail = false, decorative = false } = {}) {
+  const star = svgEl('svg', { class: 'wm-star', viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+    svgEl('path', { d: 'M12 1.2C12.7 8.1 15.9 11.3 22.8 12C15.9 12.7 12.7 15.9 12 22.8C11.3 15.9 8.1 12.7 1.2 12C8.1 11.3 11.3 8.1 12 1.2Z' }));
+  let beam = null;
+  if (trail) {
+    const gid = `ss-wm-beam-${++beamSeq}`;
+    beam = svgEl('svg', { class: 'wm-beam', viewBox: '0 0 180 18', 'aria-hidden': 'true' },
+      svgEl('defs', {},
+        svgEl('linearGradient', { id: gid, x1: '0%', y1: '50%', x2: '100%', y2: '50%' },
+          svgEl('stop', { class: 'wm-s0', offset: '0%', 'stop-opacity': '0' }),
+          svgEl('stop', { class: 'wm-s1', offset: '32%', 'stop-opacity': '0.82' }),
+          svgEl('stop', { class: 'wm-s2', offset: '86%', 'stop-opacity': '0.96' }),
+          svgEl('stop', { class: 'wm-s3', offset: '100%', 'stop-opacity': '1' }))),
+      svgEl('polygon', { class: 'wm-beam-glow', points: '0,9 166,6.1 166,11.9', fill: `url(#${gid})` }),
+      svgEl('circle', { class: 'wm-beam-glow wm-dot', cx: '171', cy: '9', r: '5.2' }));
+  }
+  const props = decorative
+    ? { className: trail ? 'wm wm-hero' : 'wm wm-bar', 'aria-hidden': 'true' }
+    : { className: trail ? 'wm wm-hero' : 'wm wm-bar', role: 'img', 'aria-label': 'ScreenSquire' };
+  const visual = h('span', { className: 'wm-vis', 'aria-hidden': 'true' },
+    h('span', { className: 'wm-screen', textContent: 'Screen' }),
+    h('span', { className: 'wm-squire' },
+      h('span', { className: 'wm-grad' },
+        'Squ',
+        h('span', { className: 'wm-i' }, '\u0131', star),
+        're'),
+      beam));
+  return h('span', props, visual);
 }

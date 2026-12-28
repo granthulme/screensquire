@@ -1037,6 +1037,90 @@ test('the companion page has no layout controls and survives a resize with Setti
   assert.deepEqual(errors, []);
 });
 
+test('settings sits in the title bar, mic is icon-only next to send, right-click & settings pick a mic, and recording shows live audio feedback', { skip }, async (t) => {
+  resetPrefs(t);
+  const mockAudioInit = () => {
+    window.__gumCalls = [];
+    const devices = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - Built-in Mic' },
+      { kind: 'audioinput', deviceId: 'mic-builtin', label: 'Built-in Microphone' },
+      { kind: 'audioinput', deviceId: 'mic-usb', label: 'USB Studio Mic' },
+    ];
+    const makeStream = () => {
+      const ctx = new AudioContext();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const dest = ctx.createMediaStreamDestination();
+      osc.frequency.value = 440;
+      gain.gain.value = 0.25;
+      osc.connect(gain);
+      gain.connect(dest);
+      osc.start();
+      const stream = dest.stream;
+      const stopOrig = stream.getTracks()[0].stop.bind(stream.getTracks()[0]);
+      stream.getTracks()[0].stop = () => {
+        try { osc.stop(); } catch {}
+        ctx.close().catch(() => {});
+        stopOrig();
+      };
+      return stream;
+    };
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: async () => devices,
+        getUserMedia: async (constraints) => {
+          window.__gumCalls.push(constraints);
+          return makeStream();
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+    });
+  };
+  const page = await open(t, { init: mockAudioInit });
+  // Settings is in the brandbar; Mic is icon-only right before Send.
+  assert.equal(await page.locator('.brandbar button[aria-label="Settings"]').count(), 1);
+  const mic = page.locator('.bar button.mic-btn');
+  assert.equal(await mic.count(), 1);
+  assert.equal((await mic.textContent()).trim(), '');
+  const order = await page.locator('.bar > button').evaluateAll((els) => els.map((e) => e.className));
+  assert.deepEqual(order.slice(-2), ['mic-btn', 'send']);
+
+  // Right-click opens microphone menu and selects USB Studio Mic.
+  await mic.click({ button: 'right' });
+  const menu = page.locator('.mic-menu');
+  await menu.waitFor();
+  await menu.getByRole('menuitemradio', { name: 'USB Studio Mic' }).click();
+  assert.equal(await menu.count(), 0);
+
+  // Settings reflects the same selected microphone.
+  await openSettings(page);
+  const micSelect = page.locator('.sheet select[aria-label="Microphone"]');
+  assert.equal(await micSelect.inputValue(), 'mic-usb');
+  // Configure a dummy speech server URL so dictation starts recording.
+  await page.locator('.sheet').getByRole('button', { name: /Set up|Configure/ }).click();
+  await page.locator('.sheet input[type="url"]').fill('http://127.0.0.1:1/v1');
+  await page.locator('.sheet button[type="submit"]').click();
+  await page.locator('.sheet').waitFor({ state: 'detached' });
+
+  // Clicking Mic starts recording with the chosen deviceId and displays the live audio meter.
+  await mic.click();
+  await page.locator('.dict-bar .mic-meter').waitFor();
+  assert.equal(await page.locator('.dict-bar .mic-meter i').count(), 5);
+  assert.equal(await mic.getAttribute('aria-pressed'), 'true');
+  assert.equal(await mic.getAttribute('aria-label'), 'Stop dictation');
+  const calls = await page.evaluate(() => window.__gumCalls);
+  assert.deepEqual(calls[0], { audio: { deviceId: { exact: 'mic-usb' } } });
+  await eventually(() => page.locator('.dict-bar .mic-meter.active').count().then((n) => n === 1), 'live meter detects voice signal');
+
+  // Cancel stops recording and cleans up.
+  await page.locator('.dict-bar').first().getByRole('button', { name: 'Cancel' }).click();
+  assert.equal(await page.locator('.dict-bar').first().isVisible(), false);
+  assert.equal(await page.locator('.dict-bar .mic-meter').count(), 0);
+  assert.equal(await mic.getAttribute('aria-pressed'), 'false');
+});
+
 // ---------- checking a turn's result ----------
 // These run at the same time, each with a hub of its own.
 const checks = [];
