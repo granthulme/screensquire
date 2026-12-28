@@ -235,7 +235,7 @@ test('preferences are shared by every chat and keep only valid values', async ()
   await Promise.all([a.until(isReady), b.until(isReady)]);
   a.send({ t: 'prefs', prefs: { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { screen: 'F8', region: '', clip: '<b>' }, extra: 1 } });
   const { prefs } = await b.until((m) => m.t === 'prefs');
-  assert.deepEqual(prefs, { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { ...DEFAULT_PREFS.keys, screen: 'F8', region: '' }, cleanupModels: {} });
+  assert.deepEqual(prefs, { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { ...DEFAULT_PREFS.keys, screen: 'F8', region: '' }, cleanupModels: {}, panel: DEFAULT_PREFS.panel });
   assert.deepEqual(await get(), prefs);
   a.ws.close();
   b.ws.close();

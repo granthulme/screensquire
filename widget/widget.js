@@ -3,8 +3,9 @@ import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb 
 import { collect, componentName, startRecording } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { h, icon } from './dom.js';
+import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { PICKER_CSS, pickElement } from './picker.js';
-import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
+import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
 const companion = script?.dataset.companion !== undefined;
@@ -46,9 +47,11 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .fab.drag{cursor:grabbing;transition:none}.fab.busy{outline:2px solid var(--glow);outline-offset:3px}.fab img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
 .root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
 .root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
-.root{--gap:16px;--w:min(390px,calc(100vw - 16px))}.panel{position:fixed;right:var(--gap);bottom:var(--gap);height:min(600px,calc(100dvh - 32px));background:var(--bg);
-  border:1px solid color-mix(in srgb,var(--act) 45%,var(--line));border-radius:12px;display:flex;box-shadow:0 16px 48px #000c,0 0 0 1px color-mix(in srgb,var(--act) 22%,transparent);z-index:2147483646;overflow:hidden}
-.chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - 2px);min-width:0}.full .chat{flex:1}
+.root{--gap:16px;--w:390px;--h:600px;--bx:2px;--radius:12px}
+.panel{position:fixed;right:var(--gap);bottom:var(--gap);height:var(--h);background:var(--bg);
+  border:1px solid color-mix(in srgb,var(--act) 45%,var(--line));border-radius:var(--radius);display:flex;box-shadow:0 16px 48px #000c,0 0 0 1px color-mix(in srgb,var(--act) 22%,transparent);z-index:2147483646;overflow:visible}
+.panel-body{position:relative;display:flex;flex:1;min-width:0;min-height:0;overflow:hidden;border-radius:calc(var(--radius) - 1px)}
+.chat{position:relative;display:flex;flex-direction:column;width:calc(var(--w) - var(--bx));min-width:0}.full .chat{flex:1}
 .hist{position:absolute;inset:0;z-index:3;background:var(--bg);visibility:hidden;display:flex;justify-content:flex-end;overflow:hidden}.hist.open{visibility:visible}
 .hist>div{flex:none;width:100%;display:flex;flex-direction:column}
 .hist header{justify-content:space-between;padding-left:14px}.hist h2{margin:0;font-weight:600}
@@ -61,14 +64,8 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 .item span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.item span+span{font-size:12px;color:var(--dim)}.item span.live{color:var(--link)}
 .item .ic{color:var(--dim)}.item .ic svg{width:16px;height:16px}.item .ic:hover{color:var(--text);background:var(--line)}
 .item.gone{padding-left:8px;justify-content:space-between;font-size:13px;color:var(--dim)}.item.gone button{padding:6px 8px;color:var(--link)}
-/* With room beside the chat the box grows away from its corner, and the chat stays put. */
-@media(min-width:692px){.root:not(.full) .hist{position:static;width:0;transition:width .18s ease-out,visibility .18s}.root:not(.full) .hist.open{width:270px;transition:width .18s ease-out}
-  .root:not(.full) .hist>div{width:270px;border-right:1px solid var(--line)}.root:not(.full) .hist header .ic{display:none}
-  .root:not(.full)[data-x=left] .panel{flex-direction:row-reverse}.root:not(.full)[data-x=left] .hist{justify-content:flex-start}
-  .root:not(.full)[data-x=left] .hist>div{border-right:0;border-left:1px solid var(--line)}.root:not(.full)[data-x=left] .side svg{transform:scaleX(-1)}}
 @media(prefers-reduced-motion:reduce){.hist,.fab{transition:none!important}}
-.full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;border-radius:0;box-shadow:none}
-@media(max-width:480px){.root{--gap:8px}.panel{height:min(70dvh,600px)}}
+.full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;--radius:0px;border-radius:0;box-shadow:none}.full .panel-body{border-radius:0}
 header{min-height:47px;display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
 .picks{display:flex;gap:4px;flex:1;min-width:0}
 select{min-width:0;flex:1 1 0;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:4px;font-size:12px;height:30px;text-overflow:ellipsis}
@@ -205,7 +202,7 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS].join('\n') }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -241,6 +238,19 @@ const micBtn = action('mic', 'Mic', 'Dictate with your voice', () => toggleDicta
 const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
+const dockBtn = button('dockRight', 'Dock panel to right side', () => {
+  const mode = prefs.panel.mode !== 'floating' ? 'floating' : root.dataset.x === 'left' ? 'dock-left' : 'dock-right';
+  savePrefs({ panel: { ...prefs.panel, mode } });
+});
+function updateDockBtn() {
+  dockBtn.hidden = companion || host.ownerDocument !== document;
+  const [name, label] = prefs.panel.mode !== 'floating' ? ['undock', 'Undock to floating panel']
+    : root.dataset.x === 'left' ? ['dockLeft', 'Dock panel to left side'] : ['dockRight', 'Dock panel to right side'];
+  if (dockBtn.title === label) return;
+  dockBtn.title = label;
+  dockBtn.setAttribute('aria-label', label);
+  dockBtn.replaceChildren(icon(name));
+}
 const sideBtn = button('sidebar', 'Open chat history', () => setHistory(!historyOpen), 'ic side');
 const chatBox = h(
   'section',
@@ -249,7 +259,7 @@ const chatBox = h(
     setHistory(false);
     cancelDictation();
     post({ t: 'new' });
-  }), floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
+  }), dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
   repoBar,
   log,
   h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
@@ -263,7 +273,7 @@ const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-l
 const hist = h('aside', { className: 'hist', 'aria-label': 'Chat history', onkeydown: (e) => {
   if (e.key === 'Escape' && !(e.target === search && search.value)) setHistory(false);
 } }, h('div', {}, h('header', {}, h('h2', { textContent: 'Chats' }), button('sidebar', 'Close chat history', () => setHistory(false))), search, past));
-const main = h('div', { className: 'panel', hidden: true }, hist, chatBox);
+const main = h('div', { className: 'panel', hidden: true }, h('div', { className: 'panel-body' }, hist, chatBox));
 root.append(fab, main, rec);
 
 function setOpen(open) {
@@ -282,6 +292,9 @@ function setOpen(open) {
 
 // ---------- history ----------
 let historyOpen = false;
+let settings = null; // the open settings sheet
+// When the list lies over the chat, the chat must not take focus.
+const coverChat = () => (chatBox.inert = historyOpen && (main.classList.contains('hist-overlay') || getComputedStyle(hist).position === 'absolute'));
 let searching = 0;
 let chatList = [];
 const removed = new Set(); // deleted while the list is open, so it can offer to undo
@@ -301,10 +314,7 @@ function setHistory(open) {
     if (!matchMedia('(pointer:coarse)').matches) search.focus({ preventScroll: true }); // no keyboard popping up on a phone
   } else if (!main.hidden) sideBtn.focus();
 }
-// In a small window the list lies over the chat, which must then not take focus.
-const coverChat = () => (chatBox.inert = historyOpen && getComputedStyle(hist).position === 'absolute');
 sideBtn.setAttribute('aria-expanded', 'false');
-addEventListener('resize', coverChat);
 
 function renderHistory() {
   const now = new Date();
@@ -363,6 +373,8 @@ function place(next) {
   fab.style.cssText = `${side}:${MARGIN}px;${upright ? 'top' : 'left'}:${along}`;
   root.dataset.x = upright ? side : at < 0.5 ? 'left' : 'right';
   root.dataset.y = upright ? (at < 0.5 ? 'top' : 'bottom') : side;
+  layout.sync();
+  updateDockBtn();
 }
 const share01 = (px, total) => Math.min(1, Math.max(0, (px - MARGIN) / Math.max(1, total - SIZE - 2 * MARGIN)));
 
@@ -402,7 +414,18 @@ fab.addEventListener('keydown', (e) => {
   if (upright(to) !== upright(spot.side)) place({ ...spot, at: Math.min(1, Math.max(0, spot.at + (to === 'left' || to === 'top' ? -0.1 : 0.1))) });
   else place({ ...spot, side: to });
 });
+const layout = attachPanelLayout({
+  root,
+  panel: main,
+  getPanelPrefs: () => prefs.panel,
+  onCommit: (panel) => savePrefs({ panel }),
+  onLayout: ({ effective, mode, panelPrefs }) => {
+    coverChat();
+    settings?.updateSize(effective, mode, panelPrefs);
+  },
+});
 place();
+addEventListener('resize', () => layout.sync());
 
 // ---------- connection ----------
 async function getToken() {
@@ -1238,6 +1261,8 @@ function applyPrefs(next) {
   }
   if (!state.items.length && ws?.readyState === 1) renderLog();
   settings?.draw();
+  layout.sync(); // after the settings, which draw the saved size and not the one being dragged
+  updateDockBtn();
 }
 function savePrefs(change) {
   applyPrefs({ ...prefs, ...change });
@@ -1305,9 +1330,15 @@ function describePrune(r) {
   return 'Nothing to prune.';
 }
 
-let settings = null;
 function openSettings() {
   settings?.close();
+  const sizeText = h('span', { 'data-panel-size': '' });
+  const resetSizeBtn = h('button', {
+    type: 'button', className: 'btn', 'data-id': 'reset-size', textContent: 'Reset size',
+    onclick: () => savePrefs({ panel: { ...DEFAULT_PREFS.panel, mode: prefs.panel.mode } }),
+  });
+  const formatSize = (eff, mode) => (mode === 'floating' ? `${eff.width} × ${eff.height} px` : `${eff.width} px wide`);
+  const isDefaultSize = (p) => ['width', 'height', 'dockWidth'].every((k) => p[k] === DEFAULT_PREFS.panel[k]);
   let note = '';
   let pruning = false;
   let pruneNote = null; // { text, bad }
@@ -1375,6 +1406,11 @@ function openSettings() {
     },
     pruned: ({ result, error }) => finishPrune(error ? { text: error, bad: true } : { text: describePrune(result) }),
     lost: () => pruning && finishPrune({ text: 'Connection lost. Try again when reconnected.', bad: true }),
+    // Runs on every step of a resize, so it must not redraw the sheet.
+    updateSize: (effective, mode, panelPrefs) => {
+      sizeText.textContent = formatSize(effective, mode);
+      resetSizeBtn.disabled = isDefaultSize(panelPrefs);
+    },
     draw: () => {
       const focused = shadow.activeElement?.getAttribute('aria-label');
       const keyRow = (id) => {
@@ -1398,10 +1434,17 @@ function openSettings() {
         savePrefs({ cleanupModels: nextModels });
       }, !state.agent || !modelSetting?.options?.length);
       const speechLabel = state.dictation?.url ? state.dictation.url : 'Not configured';
+      me.updateSize(effectiveDimensions(prefs.panel, viewport(main)), prefs.panel.mode, prefs.panel);
+      const panelRows = companion || host.ownerDocument !== document ? [] : [
+        row('Panel layout', h('div', { className: 'seg', role: 'group', 'aria-label': 'Panel layout' }, ...Object.entries(PANEL_MODES).map(([mode, name]) =>
+          h('button', { type: 'button', textContent: name, 'aria-label': name, 'aria-pressed': String(prefs.panel.mode === mode), onclick: () => savePrefs({ panel: { ...prefs.panel, mode } }) })))),
+        row('Panel size', h('div', { className: 'row', style: 'align-items:center' }, sizeText, resetSizeBtn)),
+      ];
       body.replaceChildren(
         h('h3', { textContent: 'Appearance' }),
         row('Theme', h('div', { className: 'seg', role: 'group', 'aria-label': 'Theme' }, ...Object.entries(THEMES).map(([value, name]) =>
           h('button', { type: 'button', textContent: name, 'aria-label': `${name} theme`, 'aria-pressed': String(prefs.theme === value), onclick: () => savePrefs({ theme: value }) })))),
+        ...panelRows,
         h('h3', { textContent: 'Message box' }),
         enterPick('Send', 'send', 'newline'),
         enterPick('New line', 'newline', 'send'),
@@ -2270,12 +2313,19 @@ async function float() {
   pip.document.body.append(host);
   root.classList.add('full');
   applyTheme();
+  const relayout = () => {
+    layout.sync();
+    updateDockBtn(); // hidden in the floating window
+    settings?.draw();
+  };
+  relayout();
   pip.addEventListener('keydown', onShortcut, true);
   pip.addEventListener('pagehide', () => {
     setHistory(false);
     cancelDictation();
     document.body.append(host);
     root.classList.toggle('full', companion);
+    relayout();
   });
 }
 

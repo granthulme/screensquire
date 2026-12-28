@@ -70,3 +70,32 @@ Decisions made while implementing `docs/plans/element_picker_annotation_plan.md`
 
 - The end-to-end suite also covers the modal dialog message and the toolbar width.
 - `/dom.js`, `/picker.js` and `/annotate.js` are tested on a standalone hub, and in the end-to-end suite under `/__screensquire`.
+
+## Resizable and dockable panel
+
+Decisions made while implementing `docs/plans/resizable_dockable_panel_plan.md`, where the plan was silent, ambiguous or inconsistent.
+
+### Layout
+
+- **The 70% height cap is computed as `vh * 7 / 10`.** The plan's `Math.floor(vh * 0.7)` gives 489 for a 700px window because of floating point, while its test plan expects 490.
+- **`clampInt` lives in `prefs.js`** and is exported, because both `cleanPrefs()` and `layout.js` need it.
+- **A panel mode must be a string.** `Object.hasOwn` alone would accept `['dock-left']`.
+- **Arrow keys with Ctrl, Alt or Meta are ignored** on the handles, as on the floating button, so browser shortcuts keep working.
+- **A second pointer is ignored** while a handle is held.
+- **The edge highlight stops before the rounded corners.** The corner handle has none of its own; during any drag both edges are highlighted.
+
+### Widget
+
+- **`applyPrefs()` syncs the layout after redrawing Settings**, so the size shown there stays that of the drag when preferences arrive from another tab.
+- **`updateDockBtn()` also decides whether the button is hidden**, so entering and leaving the floating window only has to call it.
+
+### Verification
+
+- `pnpm test` passes (96 tests) and `pnpm test:e2e` passes (16 tests).
+- **Not done:** the manual look at both themes in a desktop browser, including the new icons and the handle highlights. The script for it needed approval that was not available.
+- **Not tested:** entering and leaving the floating window (Document Picture-in-Picture). The plan has no test for it.
+
+### Found, not changed
+
+- **A late answer from the hub can briefly bring back an older value.** The hub sends every saved preference back to its sender. If two saves follow each other faster than that round trip, the first answer undoes the second until the second one arrives. All preferences work this way; the plan only protects a drag or key press that is still going on. With quick separate key presses on a handle over a slow connection, a step can flicker or be lost.
+- **A classic scrollbar that appears without a window resize** is only taken into account at the next layout update. It matters for a docked panel in a window up to 480px wide.

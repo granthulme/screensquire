@@ -93,6 +93,12 @@ Press **Pick** (or Alt+Shift+E), point at something on the page and click it. Th
 
 If your preferences already use Alt+Shift+E for something else, the picker's shortcut starts out off.
 
+## Resizing and docking the chat
+
+Drag the panel's inner edges or corner to resize it. The edges also take the keyboard: focus one and press the arrow keys, with Shift for larger steps. Double-click a handle, or press Home on an edge, to go back to the default size.
+
+The dock button in the header puts the panel along the left or right edge of the window at full height, and back. **Settings → Appearance** has the same choice, with the current size and **Reset size**. A docked panel lies over the page and does not change its layout. It keeps its own width. Size and position are saved with your other preferences. In a window up to 480px wide the size is fixed.
+
 ## Drawing on a screenshot
 
 Press the pencil on an attachment, or in its preview, to draw boxes, arrows and freehand lines in three colors. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.
@@ -190,7 +196,7 @@ Then set **Speech server URL** to `http://127.0.0.1:8000/v1` and leave **API key
 
 ## Chat history
 
-The side panel button at the left of the header lists this project's earlier chats, and the box grows sideways to make room. In a small window the list covers the chat instead. Search looks through titles and messages. Pick a chat to go on with it; the agent remembers it if it can resume sessions, and the chat says so if not.
+The side panel button at the left of the header lists this project's earlier chats, and the box grows sideways to make room. Where there is no room for that, the list covers the chat instead. Search looks through titles and messages. Pick a chat to go on with it; the agent remembers it if it can resume sessions, and the chat says so if not.
 
 Chats are saved on your computer, in `.screensquire/chats/` in the project, which git ignores (including bounded diff hunks for changed files, excluding files that look like secrets). A deleted chat can be restored with **Undo** while the list is open. Its captures are kept until the hub stops, when Undo is no longer possible, and are then removed from `.screensquire/captures/`. If the hub did not stop normally, the next one that starts removes them. Chats saved by versions before captures were tracked do not list theirs, so those captures follow the normal limits below.
 

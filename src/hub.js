@@ -61,6 +61,7 @@ const FILES = {
   '/dom.js': new URL('../widget/dom.js', import.meta.url),
   '/picker.js': new URL('../widget/picker.js', import.meta.url),
   '/annotate.js': new URL('../widget/annotate.js', import.meta.url),
+  '/layout.js': new URL('../widget/layout.js', import.meta.url),
   '/diff.js': new URL('../widget/diff.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
   '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),

@@ -8,6 +8,8 @@ export const ACTIONS = {
   chat: 'Open or close the chat',
 };
 export const THEMES = { system: 'System', light: 'Light', dark: 'Dark' };
+export const PANEL_MODES = { floating: 'Floating', 'dock-left': 'Dock left', 'dock-right': 'Dock right' };
+export const PANEL_BOUNDS = { minWidth: 360, maxWidth: 720, minHeight: 360, maxHeight: 1000 };
 export const ENTER_KEYS = ['Enter', 'Shift+Enter', 'Mod+Enter', 'Alt+Enter']; // Mod is Cmd on a Mac, Ctrl elsewhere
 
 // Alt+Shift with a letter is free in Chrome, Edge and Firefox, and rarely used by web apps.
@@ -17,14 +19,18 @@ export const DEFAULT_PREFS = {
   newline: 'Shift+Enter',
   keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
   cleanupModels: {},
+  panel: { mode: 'floating', width: 390, height: 600, dockWidth: 440 },
 };
 
 const COMBO = /^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?[A-Z][A-Za-z0-9]{0,24}$/;
 const AGENT_KEY = /^[A-Za-z0-9._-]{1,64}$/;
 
+export const clampInt = (value, min, max, fallback) =>
+  (typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback);
+
 // Keeps what is valid and fills the rest with defaults. An empty key means the shortcut is off.
 export function cleanPrefs(raw) {
-  const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys }, cleanupModels: {} };
+  const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys }, cleanupModels: {}, panel: { ...DEFAULT_PREFS.panel } };
   if (Object.hasOwn(THEMES, raw?.theme ?? '')) out.theme = raw.theme;
   if (ENTER_KEYS.includes(raw?.send) && ENTER_KEYS.includes(raw?.newline) && raw.send !== raw.newline) {
     out.send = raw.send;
@@ -48,6 +54,14 @@ export function cleanPrefs(raw) {
       out.cleanupModels[agent] = trimmed;
       count++;
     }
+  }
+  const panel = raw?.panel;
+  if (panel && typeof panel === 'object' && !Array.isArray(panel)) {
+    const { minWidth, maxWidth, minHeight, maxHeight } = PANEL_BOUNDS;
+    if (typeof panel.mode === 'string' && Object.hasOwn(PANEL_MODES, panel.mode)) out.panel.mode = panel.mode;
+    out.panel.width = clampInt(panel.width, minWidth, maxWidth, out.panel.width);
+    out.panel.height = clampInt(panel.height, minHeight, maxHeight, out.panel.height);
+    out.panel.dockWidth = clampInt(panel.dockWidth, minWidth, maxWidth, out.panel.dockWidth);
   }
   return out;
 }
