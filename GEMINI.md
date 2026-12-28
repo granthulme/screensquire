@@ -21,6 +21,7 @@ src/
   git.js            Branch switching, commit/push, git-tree turn snapshots, inline edits, safe revert
   history.js        `.screensquire/chats/` listing and search with mtime caching
   prompt.js         Prompt assembly with randomized data tags (`<app-data-*>`) against prompt injection
+  sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history) and local `.map` files (`createSourceResolver`)
 widget/
   widget.js         Shadow DOM UI (FAB, chat panel, history, diff/hunk editor, git sheets, settings, dictation)
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
@@ -29,6 +30,7 @@ widget/
   layout.js         Floating/docked panel layout, resize handles and size limits (`attachPanelLayout`, `effectiveDimensions`)
   verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
+  stack.js          Pure stack trace parser for Chromium, Firefox and Safari, shared with `src/sourcemap.js` (`parseStackLine`, `parseStackFrames`)
   prefs.js          Shared preferences schema, theme list, shortcut combo parsing/formatting
   redact.js         Secret redaction and bounded serialization (`toPlain`, `redactText`)
   mark.jpeg         256×256 circular-cropped button artwork
@@ -49,6 +51,9 @@ test/
   - Secrets are redacted in `widget/redact.js`, secret-like files (`LIKELY_SECRET` in `src/git.js`) are unticked on commit and blocked from inline diff/edit.
   - Dictation API keys live in `~/.config/screensquire/dictation.json` (mode `0600`), scoped per server origin, never sent to the browser (`publicDictation` only exposes `hasKey`), and `SCREENSQUIRE_STT_API_KEY` is stripped from spawned ACP agents in `src/acp.js`.
   - Dictation cleanup runs `askOnce` inside an empty temp directory with `onTool: 'abort'` and validates output against prompt-injection/answering heuristics in `src/dictation.js`.
+  - Source resolution (`src/sourcemap.js`) never uses the network: remote `sourceMappingURL`s are ignored, and `http(s)` frames only count from the page's origin or Vite's own. Every path must be inside `cwd` after `realpathSync`, and secret files are refused by both the requested and the real path.
+  - `source`, `mappedDetail` and `mappedText` in a capture are written by the hub only. Whatever the page sent under those names is stripped first (`stripEnrichedSources`), so no home folder ends up in them.
+  - A line number is only reported if a source map, framework metadata or an identical file on disk proves it; otherwise only the file is.
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
 
 ## Commands

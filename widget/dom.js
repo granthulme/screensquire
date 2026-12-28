@@ -41,6 +41,7 @@ export const ICONS = {
   compare: 'M4 5h16v14H4zM12 3v18M7 12h2M15 12h2',
   recapture: 'M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  copy: 'M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
   clear: 'M9 19l-5-5L14 4l6 6-9 9zM8.5 9.5l6 6M9 19h11',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -53,6 +54,38 @@ function svgEl(tag, attrs = {}, ...children) {
 
 export function icon(name) {
   return svgEl('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svgEl('path', { d: ICONS[name] }));
+}
+
+// Says whether the text is on the clipboard. If not, `fallbackEl` is selected for the user to copy.
+export async function copyText(text, fallbackEl = null) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // not allowed
+  }
+  if (fallbackEl) {
+    const selection = fallbackEl.getRootNode?.().getSelection?.() ?? window.getSelection?.();
+    const range = document.createRange();
+    range.selectNodeContents(fallbackEl);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+  return false;
+}
+
+// A button that copies the text of `textEl`, and the message to show next to it.
+export function copyControl(textEl, messageClass) {
+  let timer;
+  const message = h('span', { className: messageClass, role: 'status' });
+  const button = h('button', { type: 'button', className: 'ic', title: 'Copy location', 'aria-label': 'Copy source location', onclick: async () => {
+    message.textContent = (await copyText(textEl.textContent, textEl)) ? 'Copied' : 'Press Ctrl/Cmd+C';
+    clearTimeout(timer);
+    timer = setTimeout(() => (message.textContent = ''), 1800);
+  } }, icon('copy'));
+  return { button, message };
 }
 
 let beamSeq = 0;

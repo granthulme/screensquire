@@ -24,6 +24,31 @@ test('a picked element is described ahead of the other elements', () => {
   assert.doesNotMatch(summarise({ elements: [] }), /Picked element/);
 });
 
+test('sources and mapped stacks are part of the summary', () => {
+  const source = { file: 'src/components/PayButton.tsx', line: 48, column: 9, framework: 'react' };
+  const picked = (more) => summarise({ pickedElement: { selector: '#pay', text: 'Pay', ...more } });
+  assert.equal(picked({ source, components: ['PayButton'] }), 'Picked element:\n- Selector: #pay\n- Components: PayButton\n- Source: src/components/PayButton.tsx:48:9 (react)\n- Text: "Pay"');
+  assert.match(picked({ source: { file: 'src/App.tsx', framework: 'react' } }), /- Selector: #pay\n- Source: src\/App\.tsx \(react\)\n/);
+  assert.match(summarise({ elements: [{ selector: 'p', text: 'Total', components: ['Cart'], source }] }), /- p "Total" in Cart \(src\/components\/PayButton\.tsx:48:9\)$/);
+
+  const message = ['Error: Hydration failed', 'a'.repeat(200), `${'b'.repeat(200)} end`];
+  const libs = Array.from({ length: 6 }, (_, i) => `    at lib${i} (node_modules/react/index.js:${i + 1}:1)`);
+  const ours = [1, 2, 3].map((n) => `    at C${n} (src/C${n}.tsx:${n}:5)`);
+  const mapped = [...message, ...libs, ...ours].join('\n');
+  const flat = `${message.join(' ').slice(0, 300)}…`;
+  const frames = ours.map((l) => l.trim());
+  assert.equal(
+    summarise({ triageProblems: [{ kind: 'exception', summary: 'Error: Hydration failed', detail: 'raw', mappedDetail: mapped, source }] }),
+    ['Triaged runtime problems (1):', '- [exception] Error: Hydration failed', '  Source: src/components/PayButton.tsx:48:9', `  Detail: ${flat}`, '  Stack:', ...frames.map((f) => `    ${f}`)].join('\n'),
+  );
+  assert.equal(
+    summarise({ console: [{ level: 'error', text: 'raw', mappedText: mapped, source }, { level: 'warn', text: 'plain' }] }),
+    ['Recent console problems:', `- error: [src/components/PayButton.tsx:48:9] ${flat}`, ...frames.map((f) => `  ${f}`), '- warn: plain'].join('\n'),
+  );
+  const onlyLibs = summarise({ triageProblems: [{ kind: 'exception', summary: 'x', mappedDetail: libs.join('\n') }] });
+  assert.equal(onlyLibs.match(/node_modules/g).length, 5);
+});
+
 test('annotations are announced as marks of the user, and only while there are any', () => {
   const said = (tools) => summarise({ annotations: { count: Object.values(tools).reduce((a, b) => a + b, 0), tools } });
   assert.equal(said({ box: 1, arrow: 1 }), 'Annotations: The user drew 1 box and 1 arrow on this image to point things out; these marks are not part of the app.');
@@ -51,7 +76,7 @@ test('the hub serves the picker and annotation modules', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'screensquire-'));
   const hub = await startHub({ config: loadConfig(cwd, { port: 0 }), token: 'secret', prefsFile: path.join(cwd, 'preferences.json'), dictationFile: path.join(cwd, 'dictation.json') });
   try {
-    for (const file of ['dom.js', 'picker.js', 'annotate.js']) {
+    for (const file of ['dom.js', 'picker.js', 'annotate.js', 'stack.js']) {
       const res = await fetch(`${hub.url}/${file}`);
       assert.equal(res.status, 200, file);
       assert.match(res.headers.get('content-type'), /^text\/javascript/);

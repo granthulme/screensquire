@@ -13,7 +13,7 @@ export const MAX_FILE_DIFF_BYTES = 16_000;
 export const MAX_TURN_DIFF_BYTES = 60_000;
 export const MAX_EDIT_BYTES = 256 * 1024;
 const MESSAGE_MS = 120_000;
-const LIKELY_SECRET = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519)|credentials[^/]*)$/i;
+export const LIKELY_SECRET = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519)|credentials[^/]*)$/i;
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export class GitOpError extends Error {

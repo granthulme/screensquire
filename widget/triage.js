@@ -1,8 +1,10 @@
 // Groups the live runtime problems of widget/context.js and shows them: a badge on the button and a list above the composer.
-import { h, icon } from './dom.js';
+import { copyControl, h, icon } from './dom.js';
+import { formatSourceLocation } from './stack.js';
 
 export const MAX_ATTACH_GROUPS = 10;
 export const MAX_STORED_GROUPS = 50;
+const MAX_RESOLVED = 50;
 
 // ---------- signatures ----------
 const stripQueryAndHash = (s) => String(s ?? '').split(/[?#]/)[0];
@@ -164,13 +166,19 @@ export const TRIAGE_CSS = `
 .triage-count{color:var(--bad);font:600 11px ui-monospace,monospace;flex:none}
 .triage-detail summary{cursor:pointer;color:var(--dim);font-size:12px}
 .triage-detail pre{margin:4px 0 0;max-height:140px;overflow-wrap:anywhere}
+.triage-detail-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px}
+.triage-loc{display:flex;align-items:center;gap:4px;min-width:0;font:11.5px ui-monospace,monospace;color:var(--link)}
+.triage-loc span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.triage-loc .triage-copy-msg{color:var(--dim);font:11px system-ui,sans-serif;flex:none}
+.triage-detail-bar>.btn{margin-left:auto}
 `;
 
 const setText = (el, text) => el.textContent !== text && (el.textContent = text);
 
 // onAttach(groups) gets copies of the groups as shown. onChange(count) runs when the number of shown groups changes.
-// onDismissEmpty() takes the focus once the last problem is gone.
-export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) {
+// onDismissEmpty() takes the focus once the last problem is gone. onResolveStack(signature, detail) asks the hub for the
+// original locations: { ok, mapped, primary }. They are only shown; what is attached is resolved by the hub itself.
+export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty, onResolveStack = null }) {
   const store = createProblemStore();
   const rowEls = new Map(); // signature -> { row, ..., group }
   let timer = null;
@@ -181,6 +189,9 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) 
   let renderedGroups = [];
   let lastRenderedMaxId = 0;
   let lastRenderedBySig = new Map();
+  const resolvedStacks = new Map(); // stackKey() -> { mapped, primary }, only for answers that arrived
+  const inFlightBySig = new Map(); // signature -> { pendingDetail }: an error loop asks for one text at a time
+  let destroyed = false;
 
   const badge = h('span', { className: 'fab-badge', 'aria-hidden': 'true', hidden: true });
   const label = h('span');
@@ -230,13 +241,56 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) 
     const summaryEl = h('span', { className: 'triage-summary' });
     const countEl = h('span', { className: 'triage-count' });
     const preEl = h('pre', { tabIndex: 0 });
-    const detailEl = h('details', { className: 'triage-detail' }, h('summary', { textContent: 'Details' }), preEl);
+    const pathEl = h('span');
+    const copy = copyControl(pathEl, 'triage-copy-msg');
+    const locEl = h('div', { className: 'triage-loc', hidden: true }, pathEl, copy.button, copy.message);
+    const rawBtn = h('button', { type: 'button', className: 'btn', hidden: true, onclick: () => {
+      entry.showRaw = !entry.showRaw;
+      renderDetail(entry);
+    } });
+    const barEl = h('div', { className: 'triage-detail-bar', hidden: true }, locEl, rawBtn);
+    const detailEl = h('details', { className: 'triage-detail', ontoggle: () => resolveRow(entry) }, h('summary', { textContent: 'Details' }), barEl, preEl);
     const fixBtn = h('button', { type: 'button', className: 'btn', textContent: 'Fix', onclick: () => runAttach([entry.group]) });
     const dismissBtn = h('button', { type: 'button', className: 'ic', title: 'Dismiss', onclick: () => dismissSignature(signature) }, icon('close'));
     const row = h('div', { className: 'triage-row' },
       h('div', { className: 'triage-row-head' }, kindEl, summaryEl, countEl, fixBtn, dismissBtn), detailEl);
-    const entry = { row, kindEl, summaryEl, countEl, detailEl, preEl, fixBtn, dismissBtn, group: null };
+    const entry = { row, kindEl, summaryEl, countEl, detailEl, barEl, locEl, pathEl, rawBtn, preEl, fixBtn, dismissBtn, showRaw: false, group: null };
     return entry;
+  }
+
+  const stackKey = ({ signature, detail }) => `${signature}\n${detail}`;
+  function renderDetail({ group, showRaw, barEl, locEl, pathEl, rawBtn, preEl }) {
+    const { mapped, primary } = resolvedStacks.get(stackKey(group)) ?? {};
+    setText(preEl, (!showRaw && mapped) || (group.detail ?? ''));
+    setText(pathEl, formatSourceLocation(primary));
+    pathEl.title = pathEl.textContent;
+    setText(rawBtn, showRaw ? 'Show mapped' : 'Show raw');
+    locEl.hidden = !primary?.file;
+    rawBtn.hidden = !mapped;
+    barEl.hidden = locEl.hidden && rawBtn.hidden;
+  }
+  // Asks for the locations of an open row, once per text. A failed request is not remembered, so it is tried again.
+  async function resolveRow({ detailEl, group }) {
+    if (!onResolveStack || !detailEl.open || detailEl.hidden || !group?.detail || group.kind === 'network' || group.kind === 'resource') return;
+    if (resolvedStacks.has(stackKey(group))) return;
+    const { signature, detail } = group;
+    const running = inFlightBySig.get(signature);
+    if (running) {
+      running.pendingDetail = detail;
+      return;
+    }
+    const request = { pendingDetail: null };
+    inFlightBySig.set(signature, request);
+    const res = await Promise.resolve(onResolveStack(signature, detail)).catch(() => null);
+    if (destroyed) return;
+    inFlightBySig.delete(signature);
+    if (!res?.ok) return;
+    resolvedStacks.set(stackKey(group), { mapped: res.mapped ?? null, primary: res.primary ?? null });
+    if (resolvedStacks.size > MAX_RESOLVED) resolvedStacks.delete(resolvedStacks.keys().next().value);
+    const entry = rowEls.get(signature);
+    if (!entry) return;
+    renderDetail(entry);
+    if (request.pendingDetail === entry.group.detail) resolveRow(entry);
   }
 
   // Changes rows in place, so that focus, scroll position and open details survive while an error keeps coming.
@@ -254,8 +308,9 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) 
       setText(entry.summaryEl, group.summary);
       entry.summaryEl.title = group.summary;
       setText(entry.countEl, group.count > 1 ? `×${group.count}` : '');
-      setText(entry.preEl, group.detail ?? '');
       entry.detailEl.hidden = !group.detail || group.detail === group.summary;
+      renderDetail(entry);
+      resolveRow(entry);
       entry.fixBtn.setAttribute('aria-label', `Fix: ${group.summary}`);
       entry.dismissBtn.setAttribute('aria-label', `Dismiss: ${group.summary}`);
       return entry.row;
@@ -325,7 +380,10 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) 
     destroy: () => {
       clearTimeout(timer);
       timer = null;
+      destroyed = true;
       rowEls.clear();
+      resolvedStacks.clear();
+      inFlightBySig.clear();
     },
   };
 }

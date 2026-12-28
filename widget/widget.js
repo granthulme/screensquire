@@ -1,11 +1,12 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, getProblems, latestProblemId, onProblem, startRecording, verifyElementPath } from './context.js';
+import { collect, componentName, formatSourceHint, getProblems, latestProblemId, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
-import { h, icon, plural, wordmark } from './dom.js';
+import { copyControl, h, icon, plural, wordmark } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { PICKER_CSS, deepElementAt, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
+import { formatSourceLocation } from './stack.js';
 import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, createTriage, problemSignature } from './triage.js';
 import {
   VERIFY_CSS, VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, buildVerifyErrorPrompt, createSeenSignatureTracker, createVerifyBar, createVerifyStore, openCompare,
@@ -175,6 +176,10 @@ textarea::placeholder{color:var(--dim)}
 .pick p{position:absolute;left:50%;top:12px;transform:translateX(-50%);margin:0;background:var(--bg);padding:6px 12px;border-radius:6px;white-space:nowrap;cursor:default}
 .sheet{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;padding:12px;gap:8px;z-index:2}
 .sheet pre{flex:1;max-height:none;margin:0}.sheet header{min-height:0;padding:0;border:0;justify-content:space-between}
+.preview-src{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,monospace;color:var(--link)}
+.preview-src-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preview-src-actions{display:flex;align-items:center;gap:6px;flex:none}.preview-src .ic{width:24px;height:24px}.preview-src .ic svg{width:15px;height:15px}
+.preview-src .ic:hover{background:var(--line)}.preview-copy-msg{color:var(--dim);font:11.5px system-ui,sans-serif}
 .keys{display:inline-flex;gap:3px}
 kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 5px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--dim);font:500 11px/1 system-ui,sans-serif}
 .hints{display:grid;grid-template-columns:auto auto;gap:6px 14px;margin:14px 0 0;justify-content:center;align-items:center;text-align:left}
@@ -261,6 +266,10 @@ const triage = createTriage({
     updateFabLabel();
   },
   onDismissEmpty: () => input.focus(),
+  onResolveStack: async (id, text) => {
+    const answer = await resolveSourceViaHub({ stacks: [{ id, text }] });
+    return answer ? { ok: true, ...answer.stacks?.[0] } : { ok: false };
+  },
 });
 fab.append(triage.badge);
 function updateFabLabel() {
@@ -555,6 +564,7 @@ async function connect() {
   socket.onclose = (e) => {
     ws = null;
     state.ready = false;
+    for (const reqId of pendingSourceReqs.keys()) settleSourceReq(reqId, null);
     if (sheet?.go.disabled) sheet.done('The connection was lost. Check the branch and log before trying again.');
     const affected = new Set();
     for (const [reqId, req] of pendingFileReqs) {
@@ -612,6 +622,24 @@ const post = (msg) => {
   return true;
 };
 
+// Asks the hub which project files a location or a stack stands for. Null when no answer came.
+let sourceReqSeq = 0;
+const pendingSourceReqs = new Map(); // reqId -> { resolve, timer }
+function resolveSourceViaHub(payload, { timeoutMs = 1500 } = {}) {
+  return new Promise((resolve) => {
+    const reqId = String(++sourceReqSeq);
+    if (!post({ t: 'resolveSource', reqId, origin: location.origin, ...payload })) return resolve(null);
+    pendingSourceReqs.set(reqId, { resolve, timer: setTimeout(() => settleSourceReq(reqId, null), timeoutMs) });
+  });
+}
+function settleSourceReq(reqId, answer) {
+  const req = pendingSourceReqs.get(reqId);
+  if (!req) return;
+  pendingSourceReqs.delete(reqId);
+  clearTimeout(req.timer);
+  req.resolve(answer);
+}
+
 function receive(m) {
   retry = 0;
   if (m.t === 'chat') {
@@ -644,6 +672,8 @@ function receive(m) {
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
     if (settings && !state.diagnostics) post({ t: 'diagnostics' }); // opened while there was no connection
     settings?.draw();
+  } else if (m.t === 'sourceResolved') {
+    settleSourceReq(String(m.reqId), m);
   } else if (m.t === 'diagnostics') {
     state.diagnostics = m.diagnostics;
     settings?.draw();
@@ -1339,9 +1369,19 @@ function addDraft(d) {
     return false;
   }
   state.drafts.push(d);
+  resolveDraftSource(d);
   renderChips();
   if (!main.hidden) input.focus();
   return true;
+}
+// For the preview only: the hub resolves the source again when the message is sent.
+async function resolveDraftSource(d) {
+  const source = d.context?.pickedElement?.source;
+  const answer = source && (await resolveSourceViaHub({ source }));
+  if (!answer || !state.drafts.includes(d)) return;
+  if (answer.source) d.context.pickedElement.source = answer.source;
+  else delete d.context.pickedElement.source;
+  if (activePreview?.draft === d) activePreview.refresh();
 }
 const canAnnotate = (d) => d.images?.length === 1; // a clip has several frames
 async function annotate(d) {
@@ -1360,16 +1400,34 @@ async function annotate(d) {
   }
   if (!main.hidden) input.focus();
 }
+let activePreview = null; // { draft, sheet, refresh }
 function preview(d) {
   const mark = canAnnotate(d) ? button('annotate', 'Annotate screenshot', async () => {
     await attempt(() => annotate(d));
     if (!sheet.isConnected) return;
-    sheet.remove();
+    close();
     preview(d); // with the new annotation data
   }) : null;
+  const path = h('span', { className: 'preview-src-path' });
+  const copy = copyControl(path, 'preview-copy-msg');
+  const bar = h('div', { className: 'preview-src' }, path, h('div', { className: 'preview-src-actions' }, copy.message, copy.button));
+  const data = h('pre', { tabIndex: 0 });
   const sheet = h('div', { className: 'sheet' },
-    h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, button('close', 'Close', () => sheet.remove()))),
-    h('pre', { textContent: JSON.stringify(d.context, null, 2), tabIndex: 0 }));
+    h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, button('close', 'Close', close))),
+    bar, data);
+  function close() {
+    sheet.remove();
+    if (activePreview?.sheet === sheet) activePreview = null;
+  }
+  function refresh() {
+    const source = d.context?.pickedElement?.source;
+    // Until the hub has answered, the line can be that of the transformed code, so it is left out.
+    path.textContent = path.title = source?.rawUrl ? formatSourceHint(source) : formatSourceLocation(source);
+    bar.hidden = !path.textContent;
+    data.textContent = JSON.stringify(d.context, null, 2);
+  }
+  refresh();
+  activePreview = { draft: d, sheet, refresh };
   chatBox.append(sheet);
 }
 

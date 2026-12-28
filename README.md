@@ -68,7 +68,7 @@ curl http://127.0.0.1:4747/api/capture -H "Authorization: Bearer $TOKEN" -d '{"a
 |---|---|---|
 | Image, or up to 8 frames from a clip | yes | yes |
 | URL, viewport, browser, focused element | yes | |
-| Elements shown, with selectors and React or Vue component names and props | yes | |
+| Elements shown, with selectors, component names, React or Vue props and source locations | yes | |
 | Console, network requests, recent clicks | yes | |
 | localStorage and sessionStorage | yes | |
 | App state | if registered | if pushed |
@@ -84,7 +84,7 @@ if (import.meta.env.DEV) (window.__SCREENSQUIRE_STATE__ ??= {}).cart = () => use
 
 ## Picking an element
 
-Press **Pick** (or Alt+Shift+E), point at something on the page and click it. The app does not notice the click. ScreenSquire attaches a tight screenshot of that element with its selector, React or Vue components, props, main attributes and styles.
+Press **Pick** (or Alt+Shift+E), point at something on the page and click it. The app does not notice the click. ScreenSquire attaches a tight screenshot of that element with its selector, component names, React or Vue props, main attributes, styles and the place in your source code it comes from.
 
 - **↑** goes to the parent and **↓** back to the child, also in and out of open shadow roots. **Enter** picks the highlighted element, **Esc** cancels.
 - Elements with `pointer-events: none` are skipped, so what lies under them is highlighted instead. Closed shadow roots cannot be entered.
@@ -92,6 +92,21 @@ Press **Pick** (or Alt+Shift+E), point at something on the page and click it. Th
 - It works in the page only, not in the floating window or the chat for games and desktop apps.
 
 If your preferences already use Alt+Shift+E for something else, the picker's shortcut starts out off.
+
+### Source locations
+
+The label at the highlighted element shows a short form of its source file. Once attached, the hub finds the exact path in the project, such as `src/components/PayButton.tsx:48:9`. Click the attachment to see it and to copy it; the agent gets it with your message.
+
+| Framework | Gives |
+|---|---|
+| React 18, Svelte 4 and 5, Astro | file, line and column |
+| React 19 | file, line and column, by the source maps of Vite or `.map` files in the project |
+| Vue 3 | file |
+
+- These locations only exist in development builds. For React 19 the label shows no line, because the browser only knows that of the transformed code.
+- When the original line cannot be established, only the file is given, never a line that could be wrong.
+- Astro's dev toolbar removes the source attributes from the page. ScreenSquire keeps a copy as they are removed. This is tested with a page that does the same, not with Astro itself.
+- Source maps are read from Vite's memory and from the project folder. Nothing is downloaded, and files outside the project are not used.
 
 ## Resizing and docking the chat
 
@@ -102,6 +117,8 @@ The dock button in the header puts the panel along the left or right edge of the
 ## Runtime error triage
 
 When the app logs an error with `console.error`, throws, fails to load a file or gets a failed request, a badge on the ScreenSquire button shows how many different problems there are. The chat lists them above the message box: repeats are counted together, and **Details** has the stack trace or response, with recognized secrets removed.
+
+Stack traces in **Details** are translated to your source files by Vite's source maps or `.map` files in the project, with the `file:line` the error came from above them, ready to copy. **Show raw** brings back the browser's own trace. The agent gets the translated location and frames too. After a hot update, errors from before it still point to the lines of that time.
 
 **Attach & fix** adds a screenshot, the app's state and up to 10 of the problems to your message, and writes a short request if the message box is empty. **Fix** does the same for one problem. Nothing is sent until you press Send; the problems you sent then leave the list. A dismissed problem comes back if it happens again.
 

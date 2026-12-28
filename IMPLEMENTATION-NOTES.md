@@ -175,3 +175,40 @@ Decisions made while implementing `docs/plans/post_edit_visual_verification_plan
 
 - **Containers with `overflow: hidden` are not put back.** `scrollIntoView()` can scroll them, for example in a carousel, but the plan only tracks `auto`, `scroll` and `overlay`.
 - **Panes around slotted content are not tracked.** The plan walks up by `parentElement`, which skips a scrolling container inside the shadow root that holds the slot.
+
+## Source resolution
+
+Decisions made while implementing `docs/plans/source_resolution_plan.md`, where the plan was silent, ambiguous or incomplete.
+
+### Not verified from step 0 of the plan
+
+- **Svelte 4 and Astro 5 were not run.** Installing them in a scratch folder, and reading their source online, needed permissions this session did not have. The Svelte 4 test uses the shape written in the plan (`loc.char`, no `parent`, lines from 0), not one recorded from the compiler. The Astro test removes the attributes itself; when the real toolbar does so was not checked.
+- The checks on Node's `SourceMap` and the Svelte 5 compiler are permanent tests in `test/sourcemap.test.js`. Those on Vite 8 and React 19 are covered by `test/e2e/vite-source.e2e.test.js`. Vite 5 and 6 are only covered by mock module graphs.
+
+### Resolver
+
+- **Libraries in Vite's cache folder are not project code**, also when `cacheDir` is outside `node_modules`. The plan only skips `node_modules`, so with the cache folder its own test prescribes, React's runtime was taken for the source of every element. The widget goes by `/deps/x.js?v=`, the hub by Vite's `cacheDir`.
+- **An `http(s)` or `/@fs/` location without `rawUrl` is treated as if it had it.** Otherwise a page could pass off a transformed line as an original one.
+- **A lone home folder in a path becomes `~`.** Its last part, which the plan would keep, is the user name.
+- **A stack line over 1000 characters is not read**, rather than cut, because the cut could shorten its line number.
+- **`async` and `new` are dropped from mapped frames**, as the plan's format has only the function name.
+- **Text with spaces only counts as a location if it starts like a path or URL.** A sentence such as `at least 3 items in /home/x/a.js:3` stays part of the message, whose paths are cleaned.
+- **A map without any mappings counts as no map**, so the comparison with the file on disk still applies.
+
+### Widget
+
+- `formatSourceLocation()` lives in `widget/stack.js`, because the widget needs it too; `src/sourcemap.js` exports it as planned.
+- `copyControl()` in `widget/dom.js` holds the Copy button and its message, shared by the preview and the details.
+- **Failed requests and resources are not resolved in Details**, like on the hub, so both show the same.
+- `resolveSourceViaHub()` gives the answer or `null`, instead of `{ ok, data }`.
+
+### Tests
+
+- **The tests of retrying and of error loops run in Chromium** (`widget.e2e.test.js`), not in `sourcemap.test.js`, because they need a page.
+- **The Vite server starts with the first test that needs it.** In a `before()` it also started when `test:e2e:verify` leaves out all tests of the file, and was then never stopped.
+
+### Verification
+
+- `pnpm test` passes (162 tests), and so do both halves of the browser suite, `test:e2e:widget` (31) and `test:e2e:verify`.
+- The badge, the preview and the details were captured in headless Chromium in both themes at 320px and 1000px, and one theme of each was looked at per width. On a narrow panel a long path is cut before its line number; the details and preview have it in full in the tooltip and through **Copy**.
+- **Not tested:** Firefox and Safari. Their stack format is covered by sample lines.

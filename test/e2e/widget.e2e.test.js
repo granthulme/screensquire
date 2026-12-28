@@ -1,7 +1,7 @@
 // Drives the real widget in Chromium against a real hub and the fake agent.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1010,6 +1010,129 @@ test('the error badge is turned off and on from the keyboard', { skip }, async (
   await toggle(true);
   assert.equal(await page.locator('.triage').isVisible(), true);
   assert.equal(await badgeText(page), '1');
+});
+
+// ---------- source locations ----------
+// A page without Vite whose bundle has a map next to it. Line n of the bundle is line n + 1 of the source.
+const DIST_MAP = { version: 3, sources: ['../src/Buy.tsx'], names: [], mappings: ['AACA', 'AACA', 'AACA', 'AACA'].join(';') };
+function writeDist() {
+  mkdirSync(path.join(tmp, 'dist'), { recursive: true });
+  mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  writeFileSync(path.join(tmp, 'src/Buy.tsx'), 'source\n');
+  writeFileSync(path.join(tmp, 'dist/app.js'), 'bundle\n//# sourceMappingURL=app.js.map\n');
+  writeFileSync(path.join(tmp, 'dist/app.js.map'), JSON.stringify(DIST_MAP));
+}
+const throwFromBundle = (page) => page.evaluate(() => {
+  const err = new Error('Bundled boom');
+  err.stack = `Error: Bundled boom\n    at buy (${location.origin}/dist/app.js:3:1)\n    at lib (https://cdn.example.com/lib.js:1:1)`;
+  console.error(err);
+});
+
+test('without Vite, a stack is resolved by the maps on disk, and again after a lost connection', { skip }, async (t) => {
+  writeDist();
+  let answers = false;
+  const page = await open(t, {
+    setup: (p) => p.routeWebSocket(/\/__screensquire\/ws$/, (ws) => {
+      const hubSide = ws.connectToServer();
+      ws.onMessage((m) => (answers || !m.includes('resolveSource')) && hubSide.send(m));
+    }),
+  });
+  await throwFromBundle(page);
+  await expectBadge(page, '1');
+  await expandTriage(page);
+  const row = triageRow(page, 'Bundled boom');
+  await row.locator('summary').click();
+  await pause(page, 1700); // longer than the widget waits for an answer
+  assert.equal(await row.locator('.triage-detail-bar').isVisible(), false);
+  assert.match(await row.locator('pre').textContent(), /dist\/app\.js:3:1/);
+  answers = true;
+  await row.locator('summary').click();
+  await row.locator('summary').click();
+  await row.locator('.triage-loc', { hasText: 'src/Buy.tsx:4:1' }).waitFor();
+  assert.equal(await row.locator('pre').textContent(), 'Error: Bundled boom\n    at buy (src/Buy.tsx:4:1)\n    at lib (https://cdn.example.com/lib.js:1:1)');
+  await attachAll(page);
+  await page.locator('.chip').waitFor();
+  const { context } = await send(page);
+  assert.deepEqual(context.triageProblems[0].source, { file: 'src/Buy.tsx', line: 4, column: 1 });
+});
+
+test('a React 18 source shows in the badge and the preview, and says so when it cannot be copied', { skip }, async (t) => {
+  writeDist();
+  const page = await open(t, { init: () => {
+    navigator.mediaDevices.getDisplayMedia = () => Promise.reject(new DOMException('Declined', 'NotAllowedError'));
+    Object.defineProperty(navigator, 'clipboard', { value: undefined });
+  } });
+  await page.evaluate((fileName) => {
+    const el = document.querySelector('#target');
+    el.__reactFiber$e2e = { type: 'button', stateNode: el, return: { type: function BuyButton() {}, stateNode: null, return: null, memoizedProps: {} }, _debugSource: { fileName, lineNumber: 12, columnNumber: 5 } };
+  }, path.join(tmp, 'src/Buy.tsx'));
+  await startPick(page);
+  await page.mouse.move(...(await middle(page.locator('#target'))));
+  assert.equal(await page.locator('.el-picker-badge .el-picker-src').textContent(), 'src/Buy.tsx:12');
+  await page.mouse.click(...(await middle(page.locator('#target'))));
+  await page.locator('.chip > button').first().click();
+  await page.locator('.preview-src-path', { hasText: /^src\/Buy\.tsx:12:5$/ }).waitFor();
+  await page.getByRole('button', { name: 'Copy source location' }).click();
+  await page.locator('.preview-copy-msg', { hasText: 'Press Ctrl/Cmd+C' }).waitFor();
+  assert.equal(await page.evaluate(() => document.querySelector('[data-screensquire]').shadowRoot.getSelection().toString()), 'src/Buy.tsx:12:5');
+  await closeSettings(page);
+  const { context } = await send(page);
+  assert.deepEqual(context.pickedElement.source, { file: 'src/Buy.tsx', line: 12, column: 5, framework: 'react' });
+});
+
+test('an error loop asks for one stack at a time and ends with the latest', { skip }, async (t) => {
+  const page = await open(t, { openPanel: false });
+  const result = await page.evaluate(async () => {
+    const { createTriage } = await import('/__screensquire/triage.js');
+    const asked = [];
+    let inFlight = 0;
+    let most = 0;
+    let ok = true;
+    const triage = createTriage({ onAttach() {}, isEnabled: () => true, onResolveStack: async (sig, detail) => {
+      asked.push(detail);
+      most = Math.max(most, ++inFlight);
+      await new Promise((r) => setTimeout(r, 40));
+      inFlight--;
+      return ok ? { ok, mapped: `mapped ${detail}`, primary: { file: 'src/a.js', line: 1 } } : { ok };
+    } });
+    document.body.append(triage.strip);
+    const push = (id) => {
+      triage.push({ id, at: 't', kind: 'console', summary: 'Loop', detail: `Loop\n${id}` }, {});
+      triage.sync();
+    };
+    const rest = () => new Promise((r) => setTimeout(r, 200));
+    push(1);
+    triage.strip.querySelector('.triage-toggle').click();
+    const details = triage.strip.querySelector('details');
+    details.open = true;
+    for (let id = 2; id <= 20; id++) {
+      push(id);
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    await rest();
+    const loop = { most, few: asked.length <= 6, last: asked.at(-1), shown: details.querySelector('pre').textContent };
+    // A failed request is made again, an answered one is not.
+    ok = false;
+    push(21);
+    await rest();
+    const failed = asked.length;
+    const reopen = async () => {
+      details.open = false;
+      await rest();
+      details.open = true;
+      await rest();
+    };
+    ok = true;
+    await reopen();
+    const retried = asked.length - failed;
+    await reopen();
+    const again = asked.length - failed - retried;
+    const shown = details.querySelector('pre').textContent;
+    triage.destroy();
+    triage.strip.remove();
+    return { loop, retried, again, shown };
+  });
+  assert.deepEqual(result, { loop: { most: 1, few: true, last: 'Loop\n20', shown: 'mapped Loop\n20' }, retried: 1, again: 0, shown: 'mapped Loop\n21' });
 });
 
 test('the companion page has no layout controls and survives a resize with Settings open', { skip }, async (t) => {

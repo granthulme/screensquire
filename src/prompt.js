@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { parseStackLine } from '../widget/stack.js';
+import { formatSourceLocation } from './sourcemap.js';
 
 const INTRO = `The user is writing from ScreenSquire, a chat box inside the app they are running and testing. Your working directory is that app's project. They may attach screenshots, or clips as a series of frames, each with a context file holding the app's state at that moment (URL, elements, component names, console, network, storage, app state). The message carries only a summary; read the context file when you need more. Keep replies short, because the chat box is small.`;
 
@@ -8,6 +10,16 @@ const line = (v, max = 300) => {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 
+// The whole message on one line, and the frames that say most: those of the project, or else the first ones.
+function formatMappedStack(mappedText, { maxFrames = 5 } = {}) {
+  const lines = mappedText.split(/\r?\n/);
+  const at = lines.findIndex((l) => parseStackLine(l));
+  const message = (at < 0 ? lines : lines.slice(0, at)).filter((l) => l.trim()).join(' ');
+  const frames = (at < 0 ? [] : lines.slice(at)).map((text) => ({ text, file: parseStackLine(text)?.file })).filter((f) => f.file);
+  const ours = frames.filter(({ file }) => !file.includes('://') && !/^(?:\/|[A-Za-z]:[\\/])/.test(file) && !/(^|\/)node_modules(\/|$)/.test(file));
+  return { message: line(message, 300), frames: (ours.length ? ours : frames).slice(0, maxFrames).map((f) => line(f.text.trim(), 200)) };
+}
+
 const KEY_STYLES = ['display', 'position', 'width', 'height', 'margin', 'padding', 'color', 'backgroundColor', 'fontSize', 'fontWeight', 'borderRadius'];
 function pickedLines(p) {
   const styles = KEY_STYLES.filter((k) => p.styles?.[k]).map((k) => `${k}: ${p.styles[k]}`);
@@ -15,6 +27,7 @@ function pickedLines(p) {
     'Picked element:',
     `- Selector: ${line(p.selector, 240)}`,
     p.components?.length && `- Components: ${line(p.components.join(' < '), 200)}`,
+    p.source?.file && `- Source: ${line(formatSourceLocation(p.source), 240)}${p.source.framework ? ` (${line(p.source.framework, 20)})` : ''}`,
     p.text && `- Text: "${line(p.text, 120)}"`,
     p.box && `- Box [x, y, width, height]: ${line(p.box, 80)}`,
     styles.length && `- Styles: ${line(styles.join('; '), 400)}`,
@@ -40,7 +53,12 @@ export function summarise(c) {
     for (const p of c.triageProblems.slice(0, 10)) {
       const times = p.count > 1 ? ` (${p.count}x)` : '';
       out.push(`- [${line(p.kind, 20)}] ${line(p.summary, 200)}${times}`);
-      if (p.detail && p.detail !== p.summary) out.push(`  Detail: ${line(p.detail, 300)}`);
+      if (p.source?.file) out.push(`  Source: ${line(formatSourceLocation(p.source), 240)}`);
+      if (p.mappedDetail) {
+        const { message, frames } = formatMappedStack(p.mappedDetail);
+        if (message && message !== p.summary) out.push(`  Detail: ${message}`);
+        if (frames.length) out.push('  Stack:', ...frames.map((f) => `    ${f}`));
+      } else if (p.detail && p.detail !== p.summary) out.push(`  Detail: ${line(p.detail, 300)}`);
     }
   }
   if (c.annotations?.count > 0) out.push(annotationLine(c.annotations));
@@ -48,11 +66,18 @@ export function summarise(c) {
   if (Array.isArray(c.elements) && c.elements.length) {
     out.push(`Elements shown (${c.elements.length}, first ${Math.min(15, c.elements.length)}):`);
     for (const e of c.elements.slice(0, 15)) {
-      out.push(`- ${line(e.selector, 160)}${e.text ? ` "${line(e.text, 80)}"` : ''}${e.components?.length ? ` in ${line(e.components.join(' < '), 120)}` : ''}`);
+      out.push(`- ${line(e.selector, 160)}${e.text ? ` "${line(e.text, 80)}"` : ''}${e.components?.length ? ` in ${line(e.components.join(' < '), 120)}` : ''}${e.source?.file ? ` (${line(formatSourceLocation(e.source), 160)})` : ''}`);
     }
   }
   const problems = (c.console ?? []).filter((x) => x.level === 'error' || x.level === 'warn').slice(-8);
-  if (problems.length) out.push('Recent console problems:', ...problems.map((x) => `- ${x.level}: ${line(x.text)}`));
+  if (problems.length) out.push('Recent console problems:');
+  for (const x of problems) {
+    const start = `- ${x.level}:${x.source?.file ? ` [${line(formatSourceLocation(x.source), 160)}]` : ''}`;
+    if (x.mappedText) {
+      const { message, frames } = formatMappedStack(x.mappedText);
+      out.push(`${start} ${message || line(x.text)}`, ...frames.map((f) => `  ${f}`));
+    } else out.push(`${start} ${line(x.text)}`);
+  }
   const failed = (c.network ?? []).filter((x) => x.error || x.status >= 400).slice(-8);
   if (failed.length) out.push('Failed requests:', ...failed.map((x) => `- ${x.method} ${line(x.url, 200)} -> ${line(x.error ?? x.status, 100)}`));
   if (c.actions?.length) out.push('Last user actions:', ...c.actions.slice(-6).map((x) => `- ${x.type} ${line(x.target ?? '', 160)}`));

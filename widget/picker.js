@@ -1,5 +1,5 @@
 // Lets the user point at an element of the page. A transparent shield takes every pointer event, so the app sees none.
-import { componentName, selector } from './context.js';
+import { componentName, elementSourceHint, selector } from './context.js';
 import { h } from './dom.js';
 
 export const PICKER_CSS = `
@@ -7,6 +7,7 @@ export const PICKER_CSS = `
 .el-picker-box{position:fixed;pointer-events:none;border:2px solid var(--act);background:color-mix(in srgb,var(--act) 14%,transparent);border-radius:3px}
 .el-picker-badge{position:fixed;pointer-events:none;max-width:min(420px,calc(100vw - 8px));height:22px;padding:0 7px;border-radius:4px;border:1px solid var(--act);background:var(--bg);color:var(--text);font:12px/20px ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .el-picker-badge b{color:var(--link);font-weight:600;margin-right:6px}
+.el-picker-src{color:var(--dim);margin-right:6px}
 .el-picker-bar{position:fixed;left:50%;top:12px;transform:translateX(-50%);pointer-events:auto;cursor:default;display:flex;align-items:center;gap:10px;width:max-content;max-width:calc(100vw - 16px);padding:6px 8px 6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-size:13px}
 `;
 
@@ -70,7 +71,12 @@ export async function pickElement({ root }) {
     current = el;
     if (el) {
       const name = componentName(el);
-      badge.replaceChildren(...(name ? [h('b', { textContent: name })] : []), selector(el));
+      const src = elementSourceHint(el);
+      badge.replaceChildren(
+        ...(name ? [h('b', { textContent: name })] : []),
+        ...(src ? [h('span', { className: 'el-picker-src', textContent: src })] : []),
+        selector(el),
+      );
     }
     draw();
   };

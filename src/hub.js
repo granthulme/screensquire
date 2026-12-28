@@ -46,6 +46,7 @@ import {
 } from './dictation.js';
 import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
 import { listChats } from './history.js';
+import { RECORDER_DETAIL_CAP, createSourceResolver, originOf } from './sourcemap.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
 const require = createRequire(import.meta.url);
@@ -65,6 +66,7 @@ const FILES = {
   '/triage.js': new URL('../widget/triage.js', import.meta.url),
   '/verify.js': new URL('../widget/verify.js', import.meta.url),
   '/diff.js': new URL('../widget/diff.js', import.meta.url),
+  '/stack.js': new URL('../widget/stack.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
   '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
@@ -102,7 +104,7 @@ function isOwnerAlive(record, { now = Date.now(), bootAt = now - os.uptime() * 1
 const validCaptureIds = (ids) => (Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && CAPTURE_ID_RE.test(id)) : []);
 const captureIdsOf = (items) => (Array.isArray(items) ? items.flatMap((it) => (it?.type === 'user' ? validCaptureIds(it.captureIds) : [])) : []);
 
-// Returns { handle, upgrade, close, url } so it can run alone or inside another dev server under `base`.
+// Returns { handle, upgrade, close, snapshotViteModules } so it can run alone or inside another dev server under `base`.
 export function createHub(options = {}) {
   const config = options.config ?? loadConfig(options.cwd ?? process.cwd());
   const token = options.token ?? loadToken();
@@ -111,6 +113,8 @@ export function createHub(options = {}) {
   const dictationAt = options.dictationFile ?? dictationFile();
   const installedCache = options.installedCache ?? {}; // { ttlMs, now }: how long the list of installed agents is kept
   const getEffectiveDictation = () => resolveEffectiveDictation(config, dictationAt);
+  const sourceResolver = createSourceResolver({ cwd: config.cwd, viteServer: options.viteServer ?? null });
+  const resolveContext = options.resolveContext ?? ((context) => sourceResolver.resolveContext(context));
   const chats = new Map();
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
   const sockets = new Set();
@@ -553,14 +557,14 @@ export function createHub(options = {}) {
   }
 
   function openChat(id, agent) {
-    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache);
-    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns, installedCache });
+    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext);
+    if (!chat || (agent && chat.agent !== agent)) chat = new Chat(config, { agent: config.agents[agent] ? agent : config.agent, turns, installedCache, resolveContext });
     chats.set(chat.id, chat);
     return chat;
   }
 
   function deleteChat(id) {
-    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache);
+    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
     chat.deletedAt = Date.now();
@@ -705,6 +709,21 @@ export function createHub(options = {}) {
     chat.tell(`${what}${r.message ? ' and pushed' : ''} to \`${r.remote}/${r.branch}\`. [View on GitHub](${r.url})${r.message ? `\n${r.message}` : ''}`);
   }
 
+  // Always an answer, whatever was sent.
+  function resolveForWidget(m) {
+    const isId = (v) => typeof v === 'string' || typeof v === 'number';
+    const pageOrigin = typeof m.origin === 'string' ? originOf(m.origin) : null;
+    const reply = { t: 'sourceResolved', reqId: isId(m.reqId) ? m.reqId : null };
+    if (m.source !== undefined) reply.source = sourceResolver.resolveSource(m.source, { pageOrigin });
+    if (Array.isArray(m.stacks)) {
+      reply.stacks = m.stacks.slice(0, 10).map((s) => {
+        const { mapped, primary } = sourceResolver.resolveStack(s?.text, { pageOrigin, inputCap: RECORDER_DETAIL_CAP });
+        return { id: isId(s?.id) ? s.id : '', mapped, primary };
+      });
+    }
+    return reply;
+  }
+
   function onSocket(ws) {
     let chat = null;
     let authed = false;
@@ -737,7 +756,7 @@ export function createHub(options = {}) {
         if (m.t === 'new') join(openChat(null, m.agent ?? chat.agent));
         else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
         else if (m.t === 'open') {
-          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache)) throw new Error('That chat is no longer there.');
+          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache, resolveContext)) throw new Error('That chat is no longer there.');
           join(openChat(m.id));
         } else if (m.t === 'delete') deleteChat(m.id);
         else if (m.t === 'undelete') undeleteChat(m.id);
@@ -799,7 +818,8 @@ export function createHub(options = {}) {
             reply = { error: err.message, diagnostics: await buildDiagnostics().catch(() => null) };
           }
           ws.send(JSON.stringify({ t: 'capturesPruned', ...reply }));
-        } else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
+        } else if (m.t === 'resolveSource') ws.send(JSON.stringify(resolveForWidget(m)));
+        else if (m.t === 'branch') await gitAction(ws, () => changeBranch(chat, String(m.name ?? ''), m.create === true));
         else if (m.t === 'commit') await gitAction(ws, () => commit(ws, chat, m));
         else if (m.t === 'fileRead' || m.t === 'fileWrite' || m.t === 'revertTurn') {
           const requestId = m.requestId;
@@ -851,7 +871,7 @@ export function createHub(options = {}) {
     deleted.clear();
   }
 
-  return { config, token, handle, upgrade, close };
+  return { config, token, handle, upgrade, close, snapshotViteModules: sourceResolver.snapshotViteModules };
 }
 
 export async function startHub(options = {}) {

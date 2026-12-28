@@ -1,5 +1,8 @@
 // Records what the app does and describes what is on screen. Everything returned here is already redacted.
 import { REDACTED, SECRET_KEY, redactText, toPlain } from './redact.js';
+import { parseStackFrames } from './stack.js';
+
+export { parseStackFrames };
 
 const logs = [];
 const requests = [];
@@ -74,11 +77,27 @@ function isOwnRequest(rawUrl, ignorePrefix) {
   return resolved.includes('/__screensquire/') || Boolean(ignorePrefix && resolved.startsWith(ignorePrefix));
 }
 
+// Astro's dev toolbar takes its source attributes off the page once it has read them, so they are kept here. An observer of
+// just these two attributes costs other apps nothing.
+const ASTRO_FILE = 'data-astro-source-file';
+const ASTRO_LOC = 'data-astro-source-loc';
+const astroMeta = new WeakMap(); // element -> { file, loc }
+function keepAstroSources() {
+  if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+  new MutationObserver((records) => {
+    for (const { target, attributeName, oldValue } of records) {
+      if (oldValue === null || !(target instanceof Element) || target.hasAttribute(attributeName)) continue;
+      astroMeta.set(target, { ...astroMeta.get(target), [attributeName === ASTRO_FILE ? 'file' : 'loc']: oldValue });
+    }
+  }).observe(document, { subtree: true, attributes: true, attributeFilter: [ASTRO_FILE, ASTRO_LOC], attributeOldValue: true });
+}
+
 let recording = false;
 // `ignorePrefix` is where a standalone hub lives; requests to it are not the app's.
 export function startRecording({ ignorePrefix = null } = {}) {
   if (recording) return;
   recording = true;
+  keepAstroSources();
 
   for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
     const original = console[level];
@@ -325,7 +344,7 @@ function liveFiber(fiber) {
   return live ?? fiber;
 }
 
-// Nearest named React or Vue components, innermost first, with the innermost one's props.
+// Nearest named React or Vue components, innermost first, with the innermost one's props. Of Svelte, the name of the file.
 // `owner` is that innermost component, for finding what else it renders.
 function components(el, max = 5) {
   const names = [];
@@ -355,9 +374,93 @@ function components(el, max = 5) {
       names.push(name);
     }
   }
+  if (!names.length) {
+    const source = extractElementSource(el);
+    const name = source?.framework === 'svelte' && /([^\\/]+)\.svelte$/.exec(source.file)?.[1];
+    if (name) names.push(name);
+  }
   return { names, props, owner };
 }
 export const componentName = (el) => components(el, 1).names[0];
+
+// ---------- where an element comes from ----------
+const positiveInt = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
+const fromZero = (v) => (Number.isInteger(v) && v >= 0 ? v + 1 : undefined);
+const cleanFile = (file) => (typeof file === 'string' && file.trim() ? redactText(file.trim()).slice(0, 500) : null);
+// `/deps/x.js?v=...` is a library that Vite bundled, wherever its cache folder is.
+const isNonProjectFrame = (file) =>
+  /\/node_modules\/|\/deps\/[^/?]+\?v=|\/@vite\/|\/@react-refresh|\/@id\/|\/__screensquire\/|^(?:node|vite):/.test(file.replace(/\\/g, '/'));
+const sourceAt = (framework, file, line, column) => (file ? { file, ...(line && { line }), ...(line && column && { column }), framework } : null);
+// The first hit on the way up from `start`, itself included.
+function climb(start, up, max, look) {
+  for (let n = start, i = 0; n && i < max; n = n[up], i++) {
+    const hit = look(n);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function reactSource(el) {
+  const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+  const start = key && liveFiber(el[key]);
+  // React 18 has the original location. React 19 only has a stack, with the lines of the code as the browser got it.
+  const original = climb(start, 'return', 12, ({ _debugSource: s }) => sourceAt('react', cleanFile(s?.fileName), positiveInt(s?.lineNumber), positiveInt(s?.columnNumber)));
+  return original ?? climb(start, 'return', 12, (fiber) => {
+    const frames = parseStackFrames(fiber._debugStack?.stack, { maxLines: 20, transformFile: (f) => redactText(f).slice(0, 500) })
+      .filter((f) => !isNonProjectFrame(f.file)).slice(0, 6);
+    if (!frames.length) return null;
+    return {
+      ...sourceAt('react', frames[0].file, frames[0].line, frames[0].column),
+      rawUrl: true,
+      ...(frames.length > 1 && {
+        candidateFrames: frames.map(({ fn, file, line, column }) => ({ file, line, ...(column && { column }), ...(fn && { fn }) })),
+      }),
+    };
+  });
+}
+function vueSource(el) {
+  const instance = climb(el, 'parentElement', Infinity, (n) => n.__vueParentComponent);
+  return climb(instance, 'parent', 8, (c) => sourceAt('vue', cleanFile(c.type?.__file)));
+}
+const svelteSource = (el) => climb(el, 'parentElement', 5, ({ __svelte_meta: meta }) => {
+  const loc = meta?.loc;
+  if (!loc) return null;
+  const isSvelte4 = typeof loc.char === 'number' && !('parent' in meta); // counts lines from 0, Svelte 5 from 1
+  return sourceAt('svelte', cleanFile(loc.file), isSvelte4 ? fromZero(loc.line) : positiveInt(loc.line), fromZero(loc.column));
+});
+const astroSource = (el) => climb(el, 'parentElement', 5, (n) => {
+  const kept = astroMeta.get(n);
+  const [, line, column] = /^(\d+)(?::(\d+))?$/.exec(n.getAttribute?.(ASTRO_LOC) ?? kept?.loc ?? '') ?? [];
+  return sourceAt('astro', cleanFile(n.getAttribute?.(ASTRO_FILE) ?? kept?.file), positiveInt(Number(line)), positiveInt(Number(column)));
+});
+
+// { file, line?, column?, framework, rawUrl?, candidateFrames? } or null. With `rawUrl` the location is that of the code as
+// the browser got it, which only the hub can translate.
+export function extractElementSource(el) {
+  try {
+    return reactSource(el) ?? vueSource(el) ?? svelteSource(el) ?? astroSource(el);
+  } catch {
+    return null;
+  }
+}
+
+// A short form to show at once. Never a home folder, and never a line number that is not the original one.
+export function formatSourceHint(source) {
+  if (typeof source?.file !== 'string' || !source.file) return '';
+  let s = source.file.replace(/\\/g, '/').split(/[?#]/, 1)[0]
+    .replace(/^https?:\/\/[^/]*/i, '')
+    .replace(/^file:\/\/(?:\/(?=[A-Za-z]:\/))?/i, '')
+    .replace(/^\/@fs\/(?=[A-Za-z]:\/)/, '')
+    .replace(/^\/@fs\//, '/');
+  const isAbs = /^(?:\/|[A-Za-z]:\/)/.test(s);
+  if (isAbs) s = s.replace(/^(?:\/(?:home|Users)\/[^/]+|\/root|[A-Za-z]:\/Users\/[^/]+)(?:\/|$)/i, '').replace(/^(?:[A-Za-z]:)?\/+/, '');
+  const known = /(?:^|\/)((?:src|app|pages|components|lib|routes|views|packages)\/.+)$/.exec(s);
+  if (known) s = known[1];
+  else if (isAbs) s = s.split('/').filter(Boolean).slice(-2).join('/');
+  const line = !source.rawUrl && positiveInt(source.line) ? `:${source.line}` : '';
+  return s && s.slice(-(120 - line.length)) + line;
+}
+export const elementSourceHint = (el) => formatSourceHint(extractElementSource(el));
 
 // ---------- secrets in component props ----------
 // A password field's value also sits in the `value` prop of the component around it, under a name that gives nothing away.
@@ -442,6 +545,7 @@ const STYLES = [
 function inspectElement(el, boxOverride = null) {
   const r = el.getBoundingClientRect();
   const { names, props, owner } = components(el, 8);
+  const source = extractElementSource(el);
   const attributes = {};
   for (const name of ATTRIBUTES) {
     const value = el.getAttribute(name);
@@ -459,6 +563,7 @@ function inspectElement(el, boxOverride = null) {
     text: redactText(label(el)).slice(0, 120),
     box: boxOverride ?? [r.x, r.y, r.width, r.height].map(Math.round),
     ...(names.length && { components: names }),
+    ...(source && { source }),
     ...(props !== undefined && { props: redactProps(el, owner, props) }),
     attributes,
     styles,
@@ -482,6 +587,8 @@ export function elementsIn(rect, max) {
     const { names, props, owner } = components(el);
     const item = { selector: selector(el), text: label(el), box: [r.x, r.y, r.width, r.height].map(Math.round) };
     if (names.length) item.components = names;
+    const { candidateFrames: _, ...source } = extractElementSource(el) ?? {};
+    if (source.file) item.source = source;
     if (props) item.props = redactProps(el, owner, props);
     if (el.disabled) item.disabled = true;
     if (el.getAttribute('aria-invalid') === 'true') item.invalid = true;

@@ -56,10 +56,17 @@ export default function screensquire({ optIn = false, ...overrides } = {}) {
           `[screensquire] Agent: ${config.agents[config.agent].label} (auto-selected because "${config.autoAgent.from}" is not installed)`,
         );
       }
-      const hub = createHub({ config, base: BASE });
+      const hub = createHub({ config, base: BASE, viteServer: server });
       server.middlewares.use(hub.handle);
       server.httpServer?.on('upgrade', hub.upgrade);
       server.httpServer?.on('close', hub.close);
+      // Before Vite's own listeners, which drop the source maps of the changed modules.
+      const onFsEvent = (file) => hub.snapshotViteModules(file);
+      const events = ['change', 'add', 'unlink'];
+      for (const ev of events) server.watcher?.prependListener(ev, onFsEvent);
+      server.httpServer?.on('close', () => {
+        for (const ev of events) server.watcher?.removeListener(ev, onFsEvent);
+      });
     },
     // First in <head>, so console and network are recorded before the app's own code runs.
     transformIndexHtml: () => (on ? [{ tag: 'script', attrs: { type: 'module', src: `${BASE}/widget.js` }, injectTo: 'head-prepend' }] : []),
