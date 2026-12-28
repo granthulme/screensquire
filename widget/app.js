@@ -172,6 +172,7 @@ textarea::placeholder{color:var(--dim)}
 .tooltip-box p{margin:0}.tooltip-box strong{font-weight:600;color:var(--text)}.tooltip-box code{font-size:11.5px;overflow-wrap:anywhere}
 .dict-status{font-size:13px;overflow-wrap:anywhere}
 .field-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.field-check input{accent-color:var(--act)}
+.commit-note{color:var(--dim);font-size:13px}
 .rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
 .pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
 .pick canvas{position:absolute}.pick .box{position:absolute;border:2px solid var(--act);box-shadow:0 0 0 9999px #0008;pointer-events:none}
@@ -1450,9 +1451,15 @@ function renderRepo() {
     if (b.usedIn) menu.options[i + options.length - 1 - repo.branches.length].disabled = true;
   });
   const n = repo.files.length;
-  const commit = repo.github && h('button', { type: 'button', className: 'btn', disabled: off || !repo.branch || (!n && !repo.ahead), title: `Commit and push to ${repo.github}`, onclick: openCommit },
-    icon('commit'), n || !repo.ahead ? `Commit${n ? ` (${n})` : ''}` : `Push (${repo.ahead})`);
-  repoBar.replaceChildren(menu, ...(commit ? [commit] : []));
+  const canPush = Boolean(repo.remote && repo.ahead);
+  const target = repo.remoteLabel ?? (repo.remote ? `${repo.remote}/${repo.branch ?? ''}` : repo.branch);
+  const aheadNote = canPush && n ? ` (${plural(repo.ahead, 'commit')} ready to push)` : '';
+  const commitTitle = !repo.branch ? 'No branch is checked out'
+    : !repo.remote ? `Commit locally on ${repo.branch}`
+      : n || !canPush ? `Commit or push to ${target}${aheadNote}` : `Push ${plural(repo.ahead, 'commit')} to ${target}`;
+  const commit = h('button', { type: 'button', className: 'btn', disabled: off || !repo.branch || (!n && !canPush), title: commitTitle, onclick: openCommit },
+    icon('commit'), n || !canPush ? `Commit${n ? ` (${n})` : ''}` : `Push (${repo.ahead})`);
+  repoBar.replaceChildren(menu, commit);
 }
 
 function openSheet(title, submitText, onsubmit, ...content) {
@@ -1505,16 +1512,35 @@ function openCommit() {
   const list = h('div', { className: 'files' }, ...repo.files.map((f, i) => h('label', {}, boxes[i], f.path, h('span', { textContent: f.risky ? 'may hold secrets' : word(f.status) }))));
   const message = h('textarea', { 'aria-label': 'Commit message', placeholder: 'Message (leave empty and AI writes it)' });
   const chosen = () => boxes.filter((b) => b.checked).map((b) => b.value);
-  const me = openSheet(`Commit to ${repo.github}`, '', () => post({ t: 'commit', paths: chosen(), message: message.value }),
-    ...(boxes.length ? [list, message] : [h('p', { style: 'flex:1', textContent: 'Everything is committed. Some commits are not on GitHub yet.' })]));
+  const upstream = `${repo.remote}/${repo.branch}`;
+  const pushBox = boxes.length && repo.remote ? h('input', { type: 'checkbox', checked: true, onchange: () => update() }) : null;
+  const aheadNote = pushBox && repo.ahead > 0 ? h('p', { className: 'commit-note' }) : null;
+  const wantsPush = () => Boolean(repo.remote && (pushBox ? pushBox.checked : true));
+  const content = boxes.length
+    ? [list, message,
+      pushBox
+        ? h('label', { className: 'field-check' }, pushBox, `Push to ${upstream}`)
+        : h('p', { className: 'commit-note', textContent: 'No remote configured. Commits stay local.' }),
+      ...(aheadNote ? [aheadNote] : [])]
+    : [h('p', { style: 'flex:1', textContent: `Everything is committed. ${repo.ahead === 1 ? '1 commit has' : `${repo.ahead} commits have`} not been pushed to ${repo.remote} yet.` })];
+  const me = openSheet(repo.remote ? `Commit to ${repo.remoteLabel ?? upstream}` : `Commit on ${repo.branch}`, '',
+    () => post({ t: 'commit', paths: chosen(), message: message.value, push: wantsPush() }), ...content);
   function update() {
     const n = chosen().length;
-    me.label = `${n ? `Commit ${n} ${n === 1 ? 'file' : 'files'} and push` : 'Push'} to ${repo.remote}/${repo.branch}`;
+    const filesWord = plural(n, 'file');
+    const wantPush = wantsPush();
+    const canPush = wantPush && repo.ahead > 0;
+    if (aheadNote) {
+      aheadNote.hidden = !wantPush;
+      aheadNote.textContent = `${plural(repo.ahead, 'earlier commit')} ${n > 0 ? 'will also be pushed' : 'ready to push'}.`;
+    }
+    if (n > 0) me.label = wantPush ? `Commit ${filesWord} and push to ${upstream}` : `Commit ${filesWord} on ${repo.branch}`;
+    else me.label = canPush ? `Push ${plural(repo.ahead, 'commit')} to ${upstream}` : 'Select files to commit';
     me.go.textContent = me.label;
-    me.go.disabled = !n && !repo.ahead;
+    me.go.disabled = !n && !canPush;
   }
   update();
-  message.focus();
+  (boxes.length ? message : me.go).focus();
 }
 
 function renderChips() {

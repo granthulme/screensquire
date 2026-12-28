@@ -261,3 +261,30 @@ Decisions made while implementing `docs/plans/dev_proxy_nextjs_plan.md`, where t
 ### Found, not changed
 
 - **`screensquire shot`, `clip` and `mcp` do not know the proxy.** They call `http://127.0.0.1:<port>/api/trigger` and `/mcp`, but the proxy has its hub under `/__screensquire`. With the proxy on that port, the request goes on to the dev server, with the pairing token in its `Authorization` header. For `mcp`, pass `--url http://127.0.0.1:4747/__screensquire/mcp`; `shot` and `clip` have no such option.
+
+## Commit and push with any git provider
+
+Decisions made while implementing `docs/plans/provider_agnostic_git_plan.md`, where the plan was silent or ambiguous.
+
+### Remotes and errors
+
+- **A URL with a backslash is refused before it is parsed.** The plan checks the parsed path, but `new URL()` has turned the backslash into a slash by then, so `https://github.com\@evil.com/…` would have read as github.com.
+- **All paths are replaced in one pass**, longest first, so a label that was just inserted is never searched again.
+- **A path known under two labels keeps the first**, in the order remote, project, home. With the remote `.`, the project folder is therefore shown as `<remote>`.
+- **An empty user name in a remote (`https://@host`) is skipped.** Replacing it literally, as the plan says, would have changed every `@` in the message.
+- **The whole commit phase is cleaned**, including errors from writing the message with the agent.
+
+### Tests
+
+- **The fake ssh ignores the host and path.** Its variant `simple` does not allow a port, so remotes such as `ssh://git@altssh.gitlab.com:443/…` are only covered by the parser's tests.
+- `gitHubFor()` in `test/hub.test.js` is reused, with a bare repository added, for the commit tests of the hub.
+
+### Verification
+
+- `pnpm test` passes (240 tests), `pnpm run test:types` passes, and so do both halves of the browser suite, `test:e2e:widget` (58) and `test:e2e:verify` (12).
+- One earlier run of the full `pnpm test:e2e` had a timeout in the Next.js 16 webpack test ("App boom" was not reported). It passed in the next run, without changes to the code it tests. The cause was not looked into.
+- **Not tested:** a push to a real hosted provider, Windows and macOS, and the look of the new sheet in both themes.
+
+### Rollout
+
+- Nothing was committed. The countersign audit (stage 3), which sends the changes to a second AI provider, was not started and is left to the owner.

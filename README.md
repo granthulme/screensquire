@@ -383,7 +383,12 @@ This lives in the open tab only: after a reload, older cards show just their cha
 
 In a git project, a row under the header shows the branch being edited. Pick another to switch, or choose **New branch…**. Git refuses a switch that would overwrite uncommitted changes; otherwise they come along. A branch that is open in another worktree cannot be picked: start ScreenSquire in that folder.
 
-If the branch's remote is on GitHub, **Commit** lists the changed files, commits the ticked ones and pushes to the branch of the same name. Leave the message empty and the chosen agent writes it from the diff; the commit then goes ahead without showing it first. Files that look like secrets start unticked. Pushing uses your own git sign-in.
+**Commit** works in any git repository. It lists the changed files and commits the ticked ones. Leave the message empty and the chosen agent writes it from the diff; the commit then goes ahead without showing it first. Files that look like secrets start unticked.
+
+- **With a remote**, wherever it is hosted, the commit is also pushed to the branch of the same name. Untick **Push to …** to only commit. Earlier commits that are not on the remote yet are mentioned, and go along with the next push. When nothing else has changed, the button becomes **Push**.
+- **Without a remote**, commits stay local.
+
+Pushing uses your own git sign-in. After a push to GitHub, GitLab, Bitbucket, Codeberg or Azure DevOps, the chat links to the commit. Other servers get no link, because the address of a commit differs between them.
 
 ## Security
 

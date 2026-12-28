@@ -2,8 +2,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseHunks } from '../widget/diff.js';
 import { askOnce } from './acp.js';
 
@@ -45,8 +46,11 @@ function git(cwd, args, { input = '', env, ms = 30_000 } = {}) {
     });
     p.on('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve(out);
-      else reject(new Error((err.trim() || out.trim() || `git ${args[0]} failed`).slice(-1500)));
+      if (code === 0) return resolve(out);
+      const raw = err.trim() || out.trim() || `git ${args[0]} failed`;
+      const error = new Error(stripUrlUserinfo(raw).slice(-1500));
+      error.rawMessage = raw; // uncut, for publicGitError
+      reject(error);
     });
   });
 }
@@ -54,8 +58,227 @@ const attempt = (...args) => git(...args).then((s) => s.trim(), () => '');
 const lines = (s) => s.split('\n').filter(Boolean);
 const withPaths = ['--pathspec-from-file=-', '--pathspec-file-nul'];
 
-// null when the project is not in a git repository.
-export async function readRepo(cwd) {
+// ---------- remotes and error messages ----------
+const UNSAFE_SEGMENT = /[\x00-\x1f\x7f<>[\]()`"'\\]/;
+
+// What a push URL says about its host, without credentials. null for local paths, transport helpers and anything malformed.
+export function parseRemote(rawUrl) {
+  const url = String(rawUrl ?? '').trim();
+  if (!url || url.length > 2048 || /[\x00-\x1f\x7f\s]/.test(url)) return null;
+  let host;
+  let rawPath;
+  const isProtocolUrl = url.includes('://');
+  if (isProtocolUrl) {
+    // new URL() would turn a backslash into a slash, and so could report another host than git connects to.
+    if (!/^(?:https?|ssh|git):\/\//i.test(url) || url.includes('\\')) return null;
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      return null;
+    }
+    if (u.search || u.hash || !u.hostname) return null;
+    host = u.hostname.toLowerCase();
+    rawPath = u.pathname;
+  } else {
+    if (/^(?:\/|\.\.?\/|~|[A-Za-z]:[\\/])/.test(url) || url.includes('::')) return null;
+    const m = /^[^@:/\s]+@([A-Za-z0-9.-]+):(.+)$/.exec(url) ?? /^([A-Za-z0-9.-]+\.[A-Za-z]{2,}):(.+)$/.exec(url);
+    if (!m || /^[.-]|[.-]$|\.\./.test(m[1])) return null;
+    host = m[1].toLowerCase();
+    rawPath = m[2];
+  }
+  if (/[\\?#]/.test(rawPath)) return null;
+  let segments = rawPath.replace(/^\/+|\/+$/g, '').split('/');
+  segments.push(segments.pop().replace(/\.git$/i, '')); // a lone ".git" becomes empty, which is refused below
+  if (isProtocolUrl || host === 'ssh.dev.azure.com') {
+    try {
+      segments = segments.map((s) => decodeURIComponent(s));
+    } catch {
+      return null;
+    }
+  }
+  if (segments.some((s) => !s || s === '.' || s === '..' || s !== s.trim() || s.includes('/') || UNSAFE_SEGMENT.test(s))) return null;
+
+  const known = (provider, providerLabel, webHost, parts) => ({
+    provider,
+    providerLabel,
+    host,
+    segments,
+    remoteLabel: `${webHost}/${parts.join('/')}`.slice(0, 120),
+    github: provider === 'github' ? parts.join('/') : null,
+  });
+  const n = segments.length;
+  if ((host === 'github.com' || host === 'ssh.github.com') && n === 2) return known('github', 'GitHub', 'github.com', segments);
+  if ((host === 'gitlab.com' || host === 'altssh.gitlab.com') && n >= 2 && !segments.includes('-')) return known('gitlab', 'GitLab', 'gitlab.com', segments);
+  if ((host === 'bitbucket.org' || host === 'altssh.bitbucket.org') && n === 2) return known('bitbucket', 'Bitbucket', 'bitbucket.org', segments);
+  if (host === 'codeberg.org' && n === 2) return known('codeberg', 'Codeberg', 'codeberg.org', segments);
+  const azure = azureParts(host, segments);
+  if (azure) return known('azure', 'Azure DevOps', 'dev.azure.com', azure);
+  return known('generic', null, host, segments);
+}
+
+// [organization, project, repository], or null.
+function azureParts(host, s) {
+  if (s.length !== 4) return null;
+  if (host === 'dev.azure.com' && s[2] === '_git') return [s[0], s[1], s[3]];
+  if (host === 'ssh.dev.azure.com' && s[0] === 'v3') return s.slice(1);
+  return null;
+}
+
+// null when the provider is unknown: self-hosted servers do not agree on the address of a commit.
+export function commitWebUrl(remoteInfo, sha) {
+  if (!remoteInfo || typeof sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(sha)) return null;
+  const { provider, host, segments } = remoteInfo;
+  const at = (parts) => parts.map((s) => encodeURIComponent(s)).join('/');
+  if (provider === 'github') return `https://github.com/${at(segments)}/commit/${sha}`;
+  if (provider === 'gitlab') return `https://gitlab.com/${at(segments)}/-/commit/${sha}`;
+  if (provider === 'bitbucket') return `https://bitbucket.org/${at(segments)}/commits/${sha}`;
+  if (provider === 'codeberg') return `https://codeberg.org/${at(segments)}/commit/${sha}`;
+  if (provider === 'azure') {
+    const [org, project, name] = azureParts(host, segments);
+    return `https://dev.azure.com/${at([org, project])}/_git/${at([name])}/commit/${sha}`;
+  }
+  return null;
+}
+
+const TOKEN_USER = /^(?:gh[pousr]_|github_pat_|glpat-|gl[a-z]{2,4}-|ATBB|bb_[a-z]+_|npm_|xox[a-z]-)/;
+const escapeRegex = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+// Greedy up to the last "@" before a slash, since a password may hold an "@" itself.
+const stripUrlUserinfo = (s) => s.replace(/((?:https?|ssh|git):\/\/)[^/\s]*@/gi, '$1***@');
+const replaceTokenBounded = (text, token, replacement) =>
+  text.replace(new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(token)}(?![A-Za-z0-9_-])`, 'g'), () => replacement);
+
+function withDecoded(value) {
+  try {
+    return [...new Set([value, decodeURIComponent(value)])];
+  } catch {
+    return [value];
+  }
+}
+
+// Removes the credentials of one configured HTTP(S) remote, also where they stand outside a URL.
+function scrubRemoteCredentials(text, raw) {
+  const authority = /^https?:\/\/([^/?#]*)/i.exec(raw)?.[1] ?? '';
+  const userinfo = authority.slice(0, Math.max(0, authority.lastIndexOf('@')));
+  if (!userinfo) return text;
+  let out = text.replaceAll(raw, () => stripUrlUserinfo(raw)).replaceAll(`${userinfo}@`, '***@');
+  const colon = userinfo.indexOf(':');
+  const user = colon < 0 ? userinfo : userinfo.slice(0, colon);
+  const pass = colon < 0 ? '' : userinfo.slice(colon + 1);
+  for (const p of withDecoded(pass)) {
+    if (p.length >= 4 && p !== 'x-oauth-basic') out = replaceTokenBounded(out, p, '***');
+  }
+  const userIsSecret = !pass || pass === 'x-oauth-basic';
+  for (const u of withDecoded(user)) {
+    const opaque = userIsSecret && u.length >= 16 && u !== 'x-access-token' && u !== 'oauth2';
+    if (TOKEN_USER.test(u) || opaque) out = replaceTokenBounded(out, u, '***');
+  }
+  return out;
+}
+
+const stripTrailingSeps = (p) => p.replace(/[\\/]+$/, '');
+
+// Every spelling of a path that may show up in a message. The first label given to a spelling stays.
+function addPathVariants(map, candidate, label, { allowRelativeWithSep = false } = {}) {
+  const add = (p) => {
+    const key = stripTrailingSeps(p);
+    if (!key || /^(?:[A-Za-z]|file):$/i.test(key)) return; // a file system root
+    if (!map.has(key)) map.set(key, label);
+  };
+  if (!candidate) return;
+  if (/^file:\/\//i.test(candidate)) {
+    add(candidate);
+    return;
+  }
+  if (!path.isAbsolute(candidate)) {
+    if (allowRelativeWithSep && /[\\/]/.test(candidate) && !/^\.{1,2}$/.test(stripTrailingSeps(candidate))) add(candidate);
+    return;
+  }
+  if (path.parse(candidate).root === candidate) return;
+  const abs = stripTrailingSeps(candidate);
+  if (!abs) return;
+  const forms = [abs];
+  try {
+    forms.push(realpathSync(abs));
+  } catch {
+    try {
+      forms.push(path.join(realpathSync(path.dirname(abs)), path.basename(abs)));
+    } catch {} // the folder around it is gone too
+  }
+  for (const p of forms) {
+    if (path.parse(p).root === p) continue;
+    add(p);
+    add(toPosix(p));
+    add(pathToFileURL(p).href);
+  }
+}
+
+// The one filter for git errors on their way to the page: no credentials, and no local paths.
+export function publicGitError(input, { root = null, gitDir = null, gitCommonDir = null, remoteUrls = [], homeDir = homedir() } = {}) {
+  let text = typeof input === 'string' ? input : String(input?.rawMessage ?? input?.message ?? '');
+  text = stripUrlUserinfo(text);
+  for (const raw of remoteUrls) text = scrubRemoteCredentials(text, raw);
+
+  const paths = new Map();
+  const addRemotePathWithGitSuffixes = (p, opts) => {
+    const base = stripTrailingSeps(p);
+    if (!base) return;
+    // git also tries these two for a local remote, and names the one it settled on.
+    const forms = /\.git$/i.test(base) ? [p] : [p, `${base}.git`, `${base}/.git`];
+    for (const form of forms) addPathVariants(paths, form, '<remote>', opts);
+  };
+  for (const raw of remoteUrls) {
+    if (/^file:\/\//i.test(raw)) {
+      addPathVariants(paths, raw, '<remote>');
+      try {
+        addRemotePathWithGitSuffixes(fileURLToPath(raw));
+      } catch {} // not a valid file URL
+    } else if (parseRemote(raw) === null) {
+      addRemotePathWithGitSuffixes(raw, { allowRelativeWithSep: true });
+      addRemotePathWithGitSuffixes(path.resolve(root || process.cwd(), raw));
+    }
+  }
+  const mainRoot = gitCommonDir && path.basename(gitCommonDir) === '.git' ? path.dirname(gitCommonDir) : null;
+  for (const p of [root, gitDir, gitCommonDir, mainRoot]) addPathVariants(paths, p, '<project>');
+  addPathVariants(paths, homeDir, '<home>');
+
+  if (paths.size) {
+    const keys = [...paths.keys()].sort((a, b) => b.length - a.length).map(escapeRegex).join('|');
+    const found = new RegExp(`(?<![A-Za-z0-9_./\\\\-])(?<!@[A-Za-z0-9.-]+:)(?:${keys})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, 'g');
+    text = text.replace(found, (key) => paths.get(key));
+  }
+  return text.slice(-1500);
+}
+
+// Only for error paths, as it starts several git processes.
+async function readGitErrorContext(cwd) {
+  const top = await attempt(cwd, ['rev-parse', '--show-toplevel']);
+  const root = top || cwd;
+  if (!top) return { root };
+  // From the root, because git answers relative to the folder it runs in.
+  const [gitDirRel, gitCommonRel, configured, remotes] = await Promise.all([
+    attempt(root, ['rev-parse', '--git-dir']),
+    attempt(root, ['rev-parse', '--git-common-dir']),
+    attempt(root, ['config', '--null', '--get-regexp', '^remote\\..*\\.(url|pushurl)$']),
+    attempt(root, ['remote']),
+  ]);
+  const pushUrls = await Promise.all(lines(remotes).map((name) => attempt(root, ['remote', 'get-url', '--push', '--', name])));
+  const urls = configured.split('\0').map((entry) => entry.slice(entry.indexOf('\n') + 1).trim());
+  return {
+    root,
+    gitDir: gitDirRel ? path.resolve(root, gitDirRel) : null,
+    gitCommonDir: gitCommonRel ? path.resolve(root, gitCommonRel) : null,
+    remoteUrls: [...new Set([...urls, ...pushUrls])].filter(Boolean),
+  };
+}
+
+export async function sanitizeGitError(cwd, err) {
+  return publicGitError(err, await readGitErrorContext(cwd));
+}
+
+// ---------- the repository ----------
+// null when the project is not in a git repository. `remoteInfo` is for building links.
+async function readRepoDetailed(cwd) {
   const root = await attempt(cwd, ['rev-parse', '--show-toplevel']);
   if (!root) return null;
   const [current, refs, remotes, status] = await Promise.all([
@@ -70,73 +293,117 @@ export async function readRepo(cwd) {
   });
   const names = lines(remotes);
   const preferred = branches.find((b) => b.name === current)?.remote;
-  const remote = [preferred, 'origin', names[0]].find((r) => names.includes(r));
-  const url = remote ? await attempt(root, ['remote', 'get-url', '--push', remote]) : '';
-  const github = /github\.com[:/]+([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url)?.[1];
+  const remote = [preferred, 'origin', names[0]].find((r) => names.includes(r)) ?? null;
+  const pushUrl = remote ? await attempt(root, ['remote', 'get-url', '--push', '--', remote]) : '';
+  const remoteInfo = pushUrl ? parseRemote(pushUrl) : null;
   const files = status.split('\0').filter(Boolean).map((l) => {
     const file = l.slice(3);
     return { path: file, status: l.slice(0, 2), risky: LIKELY_SECRET.test(file) || undefined };
   });
-  // Commits that are not on GitHub yet, as far as the last fetch or push knows.
+  // Commits that are not on the remote yet, as far as the last fetch or push knows.
   const ahead = remote && current ? Number(await attempt(root, ['rev-list', '--count', 'HEAD', '--not', `--remotes=${remote}`])) || 0 : 0;
-  return { root, branch: current || null, branches: branches.map(({ name, usedIn }) => ({ name, usedIn })), remote, github, files, ahead };
+  const repo = {
+    root,
+    branch: current || null,
+    branches: branches.map(({ name, usedIn }) => ({ name, usedIn })),
+    remote,
+    github: remoteInfo?.github ?? null,
+    provider: remoteInfo?.provider ?? null,
+    providerLabel: remoteInfo?.providerLabel ?? null,
+    remoteLabel: remoteInfo?.remoteLabel ?? null,
+    files,
+    ahead,
+  };
+  return { repo, remoteInfo };
+}
+
+export async function readRepo(cwd) {
+  return (await readRepoDetailed(cwd))?.repo ?? null;
 }
 
 export async function switchBranch(cwd, name, create) {
-  const repo = await readRepo(cwd);
+  const { repo } = (await readRepoDetailed(cwd)) ?? {};
   if (!repo) throw new Error('This project is not in a git repository.');
+  const change = (...args) => git(repo.root, ['switch', ...args]).catch(async (err) => {
+    throw new Error(await sanitizeGitError(repo.root, err));
+  });
   if (create) {
     await git(repo.root, ['check-ref-format', '--branch', name]).catch(() => {
       throw new Error(`"${name}" is not a valid branch name.`);
     });
-    await git(repo.root, ['switch', '-c', name]);
+    await change('-c', name);
   } else {
     const target = repo.branches.find((b) => b.name === name);
     if (!target) throw new Error(`There is no local branch "${name}".`);
     if (target.usedIn) throw new Error(`"${name}" is checked out in the folder ${target.usedIn}. Start ScreenSquire there to work on it.`);
-    await git(repo.root, ['switch', '--no-guess', name]);
+    await change('--no-guess', name);
   }
   return repo.files.length;
 }
 
-// Commits exactly `paths`, whatever else is changed or staged, then pushes the branch to the same name on GitHub.
-// With no paths it only pushes. `writeMessage` is called when `message` is empty.
-export async function commitAndPush(cwd, { paths = [], message = '', writeMessage, onStep = () => {} }) {
-  const repo = await readRepo(cwd);
-  if (!repo?.github) throw new Error('This project has no GitHub remote.');
+// Commits exactly `paths`, whatever else is changed or staged, then pushes the branch to the same name on its remote.
+// `push` defaults to whether there is a remote. With no paths it only pushes. `writeMessage` is called when `message` is empty.
+export async function commitAndPush(cwd, { paths = [], message = '', push, writeMessage, onStep = () => {} } = {}) {
+  const detailed = await readRepoDetailed(cwd);
+  if (!detailed) throw new Error('This project is not in a git repository.');
+  const { repo, remoteInfo } = detailed;
   if (!repo.branch) throw new Error('No branch is checked out. Pick one first.');
+  if (push !== undefined && typeof push !== 'boolean') throw new Error('Invalid push option.');
+  const shouldPush = push ?? Boolean(repo.remote);
+  if (shouldPush && !repo.remote) throw new Error('This project has no git remote to push to.');
   const { root, remote, branch } = repo;
   const known = new Map(repo.files.map((f) => [f.path, f]));
   const gone = paths.find((p) => !known.has(p));
   if (gone !== undefined) throw new Error(`"${gone}" no longer has changes. Check the list and try again.`);
-  if (!paths.length && !repo.ahead) throw new Error('There is nothing to commit or push.');
+  const committed = paths.length > 0;
+  if (!committed && !shouldPush) throw new Error('Select at least one file to commit.');
+  if (!committed && !repo.ahead) throw new Error('There is nothing to commit or push.');
 
-  let text = message.trim();
-  if (paths.length) {
-    if (!text) {
-      onStep('Writing the message…');
-      text = await writeMessage(await describeChanges(root, paths));
-    }
-    onStep('Committing…');
-    const input = paths.join('\0');
-    const untracked = paths.filter((p) => known.get(p).status === '??');
-    if (untracked.length) await git(root, ['add', ...withPaths], { input: untracked.join('\0') });
+  let text = '';
+  if (committed) {
+    text = message.trim();
     try {
-      await git(root, ['commit', '--only', '-m', text, ...withPaths], { input, ms: 300_000 });
+      if (!text) {
+        onStep('Writing the message…');
+        text = await writeMessage(await describeChanges(root, paths));
+      }
+      onStep('Committing…');
+      const input = paths.join('\0');
+      const untracked = paths.filter((p) => known.get(p).status === '??');
+      if (untracked.length) await git(root, ['add', ...withPaths], { input: untracked.join('\0') });
+      try {
+        await git(root, ['commit', '--only', '-m', text, ...withPaths], { input, ms: 300_000 });
+      } catch (err) {
+        if (untracked.length) await attempt(root, ['reset', '-q', ...withPaths], { input: untracked.join('\0') });
+        throw err;
+      }
     } catch (err) {
-      if (untracked.length) await attempt(root, ['reset', '-q', ...withPaths], { input: untracked.join('\0') });
-      throw err;
+      throw new Error(await sanitizeGitError(root, err));
     }
   }
   const sha = (await git(root, ['rev-parse', 'HEAD'])).trim();
-  const result = { sha, message: text, branch, remote, url: `https://github.com/${repo.github}/commit/${sha}` };
+  const result = {
+    committed,
+    sha,
+    message: text,
+    branch,
+    remote,
+    provider: repo.provider,
+    providerLabel: repo.providerLabel,
+    remoteLabel: repo.remoteLabel,
+    pushed: false,
+    url: null,
+  };
+  if (!shouldPush) return result;
   onStep('Pushing…');
   try {
     const upstream = await attempt(root, ['rev-parse', '--abbrev-ref', `${branch}@{upstream}`]);
     const ref = `refs/heads/${branch}`;
-    await git(root, ['push', ...(upstream ? [] : ['-u']), remote, `${ref}:${ref}`], { ms: 300_000 });
+    await git(root, ['push', ...(upstream ? [] : ['-u']), '--', remote, `${ref}:${ref}`], { ms: 300_000 });
+    result.pushed = true;
+    result.url = commitWebUrl(remoteInfo, sha);
   } catch (err) {
-    result.pushError = err.message;
+    result.pushError = await sanitizeGitError(root, err);
   }
   return result;
 }

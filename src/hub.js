@@ -53,7 +53,7 @@ import {
   testSpeechServer,
   transcribeAudio,
 } from './dictation.js';
-import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, switchBranch, writeFileEdit } from './git.js';
+import { askForMessage, commitAndPush, GitOpError, readFileForEdit, readRepo, revertPaths, sanitizeGitError, switchBranch, writeFileEdit } from './git.js';
 import { listChats } from './history.js';
 import {
   DEFAULT_PROTOCOL,
@@ -1016,7 +1016,13 @@ export function createHub(options = {}) {
       cwdHash: projectFingerprint(config.cwd),
       agent: config.agent,
       agents: Object.entries(config.agents).map(([id, spec]) => ({ id, label: spec.label, installed: installed.includes(id) })),
-      git: repo ? { branch: repo.branch, dirty: repo.files.length, github: repo.github ?? null } : null,
+      git: repo ? {
+        branch: repo.branch,
+        dirty: repo.files.length,
+        remote: repo.remote ?? null,
+        provider: repo.provider ?? null,
+        github: repo.github ?? null,
+      } : null,
       dictation: {
         configured: Boolean(eff.url),
         origin: urlOrigin(eff.url),
@@ -1341,6 +1347,19 @@ export function createHub(options = {}) {
     broadcastChat({ t: 'undeleted', id });
   }
 
+  // Without `root`: the page has no need for a local path.
+  const publicRepo = (repo) => repo && {
+    branch: repo.branch,
+    branches: repo.branches,
+    remote: repo.remote,
+    github: repo.github,
+    provider: repo.provider,
+    providerLabel: repo.providerLabel,
+    remoteLabel: repo.remoteLabel,
+    files: repo.files,
+    ahead: repo.ahead,
+  };
+
   // One git action at a time, and never while an agent is editing.
   let gitBusy = false;
   async function withGitLock(run) {
@@ -1352,7 +1371,7 @@ export function createHub(options = {}) {
     } finally {
       gitBusy = false;
       const repo = await readRepo(config.cwd).catch(() => null);
-      broadcastChat({ t: 'git', repo });
+      broadcastChat({ t: 'git', repo: publicRepo(repo) });
     }
   }
   async function gitAction(ws, run) {
@@ -1361,7 +1380,7 @@ export function createHub(options = {}) {
       await withGitLock(run);
       done();
     } catch (err) {
-      done(err.message);
+      done(await sanitizeGitError(config.cwd, err));
     }
   }
 
@@ -1449,20 +1468,24 @@ export function createHub(options = {}) {
     for (const c of chats.values()) if (c !== chat && c.items.length) c.tell(text);
   }
 
-  async function commit(ws, chat, { paths, message }) {
+  async function commit(ws, chat, { paths, message, push }) {
     const model = chat.acp?.settings?.find((s) => s.id === 'model')?.value ?? chat.chosen.model;
     const r = await commitAndPush(config.cwd, {
       paths: (Array.isArray(paths) ? paths : []).map(String),
       message: String(message ?? ''),
+      push: typeof push === 'boolean' ? push : undefined,
       writeMessage: (changes) => askForMessage(config.agents[chat.agent], config.cwd, model, changes),
       onStep: (text) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'gitStep', text })),
     });
-    const what = r.message ? `Committed \`${r.sha.slice(0, 7)}\`` : 'Pushed';
+    const what = r.committed ? `Committed \`${r.sha.slice(0, 7)}\`` : 'Pushed';
+    const body = r.committed && r.message ? `\n${r.message}` : '';
     if (r.pushError) {
-      chat.tell(`${r.message ? `${what} on \`${r.branch}\`, but it was not pushed.\n${r.message}` : `\`${r.branch}\` could not be pushed.`}`);
+      chat.tell(r.committed ? `${what} on \`${r.branch}\`, but it was not pushed.${body}` : `\`${r.branch}\` could not be pushed.`);
       return chat.add({ type: 'error', text: `Push failed: ${r.pushError}` });
     }
-    chat.tell(`${what}${r.message ? ' and pushed' : ''} to \`${r.remote}/${r.branch}\`. [View on GitHub](${r.url})${r.message ? `\n${r.message}` : ''}`);
+    if (!r.pushed) return chat.tell(`${what} on \`${r.branch}\`.${body}`);
+    const link = r.url ? ` [View on ${r.providerLabel ?? 'remote'}](${r.url})` : '';
+    chat.tell(`${what}${r.committed ? ' and pushed' : ''} to \`${r.remote}/${r.branch}\`.${link}${body}`);
   }
 
   // Always an answer, whatever was sent.
@@ -1511,7 +1534,7 @@ export function createHub(options = {}) {
     let authed = false;
     let handshaking = false;
     const bufferedMessages = [];
-    const fail = (err) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'error', text: err.message }));
+    const fail = (text) => ws.readyState === 1 && ws.send(JSON.stringify({ t: 'error', text }));
     const requireChat = () => {
       if (!chat) throw new Error('No chat is joined on this connection.');
       return chat;
@@ -1822,7 +1845,7 @@ export function createHub(options = {}) {
           } catch (err) {
             ws.send(JSON.stringify({ t: 'dictationConfigError', error: err.message }));
           }
-        } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: await readRepo(config.cwd), agents: requireChat().agentOptions() }));
+        } else if (m.t === 'git') ws.send(JSON.stringify({ t: 'git', repo: publicRepo(await readRepo(config.cwd)), agents: requireChat().agentOptions() }));
         else if (m.t === 'diagnostics') ws.send(JSON.stringify({ t: 'diagnostics', diagnostics: await buildDiagnostics() }));
         else if (m.t === 'pruneCaptures') {
           let reply; // always sent, or the button would stay disabled
@@ -1855,11 +1878,11 @@ export function createHub(options = {}) {
               send({ t: 'revertDone', requestId, itemId, paths });
             }
           } catch (err) {
-            send({ t: 'fileError', requestId, itemId, path: relPath, code: err.code ?? 'error', text: err.message });
+            send({ t: 'fileError', requestId, itemId, path: relPath, code: err.code ?? 'error', text: await sanitizeGitError(config.cwd, err) });
           }
         }
       } catch (err) {
-        fail(err);
+        fail(await sanitizeGitError(config.cwd, err));
         if (chat) ws.send(JSON.stringify({ t: 'status', busy: chat.busy, ready: Boolean(chat.ready), settings: chat.acp?.settings ?? [] }));
       }
     }

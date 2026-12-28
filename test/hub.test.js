@@ -12,6 +12,7 @@ import { MAX_TURN_FILES } from '../src/git.js';
 import { startHub } from '../src/hub.js';
 import { DEFAULT_PREFS, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from '../widget/prefs.js';
 import { REDACTED, redactText, toPlain } from '../widget/redact.js';
+import { configureFakeSsh } from './git-ssh-fixture.js';
 
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const cwd = mkdtempSync(path.join(tmpdir(), 'screensquire-'));
@@ -453,6 +454,98 @@ async function gitHubFor(t) {
   return { dir, run, c, id, edit, read };
 }
 
+// The same, with a local bare repository as `origin`, and a way to commit and read what the chat says about it.
+async function committing(t) {
+  const site = await gitHubFor(t);
+  const { dir, run, c } = site;
+  const outside = mkdtempSync(path.join(tmpdir(), 'screensquire-hub-bare-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const bare = path.join(outside, 'bare.git');
+  run('init', '-q', '--bare', bare);
+  run('remote', 'add', 'origin', bare);
+  const frames = [];
+  c.ws.on('message', (d) => frames.push(String(d)));
+  const change = (text) => writeFileSync(path.join(dir, 'app.css'), text);
+  // `notes` are the items added to the chat.
+  const commit = async (m) => {
+    const from = frames.length;
+    c.send({ t: 'commit', paths: ['app.css'], message: '', ...m });
+    const { error } = await c.until((x) => x.t === 'gitDone');
+    const notes = frames.slice(from).map((f) => JSON.parse(f)).filter((x) => x.t === 'item').map((x) => x.item.text);
+    return { error, notes, sha: run('rev-parse', 'HEAD') };
+  };
+  const assertClean = () => {
+    for (const f of frames) for (const s of [dir, outside]) assert.equal(f.includes(s), false, `"${s}" in: ${f}`);
+  };
+  return { ...site, bare, change, commit, assertClean };
+}
+
+test('git hub: the chat says what was committed and what was pushed', async (t) => {
+  const { dir, run, c, bare, change, commit, assertClean } = await committing(t);
+  const repoNow = async () => {
+    c.send({ t: 'git' });
+    return (await c.until((m) => m.t === 'git' && m.agents)).repo;
+  };
+  const local = await repoNow();
+  assert.equal('root' in local, false);
+  assert.deepEqual([local.remote, local.provider, local.providerLabel, local.remoteLabel, local.github], ['origin', null, null, null, null]);
+
+  change('b{}\n');
+  const both = await commit({ message: 'Two' });
+  assert.deepEqual([both.error, both.notes], [undefined, [`Committed \`${both.sha.slice(0, 7)}\` and pushed to \`origin/main\`.\nTwo`]]);
+
+  change('c{}\n');
+  const only = await commit({ message: 'Three', push: false });
+  assert.deepEqual([only.error, only.notes], [undefined, [`Committed \`${only.sha.slice(0, 7)}\` on \`main\`.\nThree`]]);
+  assert.equal((await repoNow()).ahead, 1);
+
+  const push = await commit({ paths: [], message: 'typed' });
+  assert.deepEqual([push.error, push.notes, push.sha], [undefined, ['Pushed to `origin/main`.'], only.sha]);
+
+  configureFakeSsh(dir, bare);
+  run('remote', 'set-url', 'origin', 'git@gitlab.com:team/web/app.git');
+  const hosted = await repoNow();
+  assert.deepEqual([hosted.remote, hosted.provider, hosted.providerLabel, hosted.remoteLabel, hosted.github], ['origin', 'gitlab', 'GitLab', 'gitlab.com/team/web/app', null]);
+  change('d{}\n');
+  const linked = await commit({ message: 'Four' });
+  assert.deepEqual(linked.notes, [`Committed \`${linked.sha.slice(0, 7)}\` and pushed to \`origin/main\`. [View on GitLab](https://gitlab.com/team/web/app/-/commit/${linked.sha})\nFour`]);
+
+  run('remote', 'remove', 'origin');
+  change('e{}\n');
+  const alone = await commit({ message: 'Five' });
+  assert.deepEqual([alone.error, alone.notes], [undefined, [`Committed \`${alone.sha.slice(0, 7)}\` on \`main\`.\nFive`]]);
+  assertClean();
+});
+
+test('git hub: no error names a local folder', async (t) => {
+  const { dir, run, c, bare, change, commit, assertClean } = await committing(t);
+  run('push', '-q', '-u', 'origin', 'main');
+  run('commit', '-q', '--allow-empty', '-m', 'Theirs');
+  run('push', '-q');
+  run('reset', '-q', '--hard', 'HEAD~1');
+  change('b{}\n');
+  const rejected = await commit({ message: 'Mine' });
+  assert.match(rejected.notes[0], /^Committed `\w{7}` on `main`, but it was not pushed\.\nMine$/);
+  assert.match(rejected.notes[1], /^Push failed: [\s\S]*<remote>/);
+
+  rmSync(bare, { recursive: true });
+  const gone = await commit({ paths: [], message: 'typed' });
+  assert.equal(gone.notes[0], '`main` could not be pushed.');
+  assert.match(gone.notes[1], /^Push failed: [\s\S]*<remote>/);
+
+  change('c{}\n');
+  writeFileSync(path.join(dir, '.git/index.lock'), '');
+  const locked = await commit({ message: 'Locked' });
+  assert.match(locked.error, /<project>\/\S*index\.lock/);
+  assert.deepEqual(locked.notes, []);
+  rmSync(path.join(dir, '.git/index.lock'));
+
+  writeFileSync(path.join(dir, '.git/index'), 'not an index');
+  c.send({ t: 'git' });
+  assert.match((await c.until((m) => m.t === 'error')).text, /index/);
+  assertClean();
+});
+
 for (const kind of ['fileWrite', 'revertTurn']) {
   test(`git hub: ${kind} updates the chat it was sent from, even when the socket moves to a new chat meanwhile`, async (t) => {
     const { c, id, edit, read } = await gitHubFor(t);
@@ -638,7 +731,14 @@ test('/api/health needs the token and holds no secrets, with or without git', as
 
   execFileSync('git', ['init', '-q', '-b', 'trunk'], { cwd: s.dir });
   const { git } = await (await get('/api/health', { headers })).json();
-  assert.deepEqual([git.branch, git.github, typeof git.dirty], ['trunk', null, 'number']);
+  assert.deepEqual([git.branch, git.remote, git.provider, git.github, typeof git.dirty], ['trunk', null, null, null, 'number']);
+
+  execFileSync('git', ['remote', 'add', 'origin', 'https://user:hidden-pass@gitlab.com/team/app.git'], { cwd: s.dir });
+  const withRemote = await (await get('/api/health', { headers })).text();
+  for (const secret of ['hidden-pass', 'user:', s.dir]) assert.equal(withRemote.includes(secret), false, secret);
+  const after = JSON.parse(withRemote).git;
+  assert.deepEqual(Object.keys(after), ['branch', 'dirty', 'remote', 'provider', 'github']);
+  assert.deepEqual([after.remote, after.provider, after.github], ['origin', 'gitlab', null]);
 });
 
 test('diagnostics and pruning answer over the socket, also when something is wrong', async (t) => {

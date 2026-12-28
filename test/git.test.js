@@ -4,27 +4,41 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeEach, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   askForMessage,
   commitAndPush,
+  commitWebUrl,
   diffTrees,
   MAX_EDIT_BYTES,
   MAX_FILE_DIFF_BYTES,
+  parseRemote,
+  publicGitError,
   readFileForEdit,
   readRepo,
   revertPaths,
+  sanitizeGitError,
   snapshotTree,
   switchBranch,
   writeFileEdit,
 } from '../src/git.js';
 import { applyHunkEdit } from '../widget/diff.js';
+import { configureFakeSsh } from './git-ssh-fixture.js';
 
 const fake = { command: process.execPath, args: [path.join(import.meta.dirname, 'fake-agent.js')] };
-let cwd, bare, run;
+let dir, cwd, bare, run;
 const put = (name, text) => writeFileSync(path.join(cwd, name), text);
+const hook = (name, script) => {
+  mkdirSync(path.join(dir, 'hooks'), { recursive: true });
+  writeFileSync(path.join(dir, 'hooks', name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+};
+const onRemote = (branch = 'main') => execFileSync('git', ['rev-parse', branch], { cwd: bare, encoding: 'utf8', stdio: 'pipe' }).trim();
+const assertNoLeak = (text, ...secrets) => {
+  for (const s of [dir, bare, cwd, ...secrets]) assert.equal(text.includes(s), false, `"${s}" in: ${text}`);
+};
 beforeEach(() => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-git-'));
-  bare = path.join(dir, 'github.com/me/app.git'); // reads as GitHub, but is a local folder
+  dir = mkdtempSync(path.join(tmpdir(), 'screensquire-git-'));
+  bare = path.join(dir, 'bare.git');
   cwd = path.join(dir, 'work');
   execFileSync('git', ['init', '-q', '--bare', bare]);
   execFileSync('git', ['init', '-q', '-b', 'main', cwd]);
@@ -48,7 +62,7 @@ test('only the chosen files are committed, and an empty message is written by th
   rmSync(path.join(cwd, 'a.txt'));
   put('.env', 'KEY=1');
   const repo = await readRepo(cwd);
-  assert.equal(repo.github, 'me/app');
+  assert.deepEqual([repo.remote, repo.provider, repo.providerLabel, repo.remoteLabel, repo.github], ['origin', null, null, null, null]);
   assert.deepEqual(repo.files.filter((f) => f.risky).map((f) => f.path), ['.env']);
   let asked;
   const r = await commitAndPush(cwd, { paths: ['a.txt', 'new [1].txt'], writeMessage: (c) => ((asked = c), askForMessage(fake, cwd, 'big', c)) });
@@ -60,7 +74,7 @@ test('only the chosen files are committed, and an empty message is written by th
   assert.equal(r.pushError, undefined);
   assert.equal(run('ls-remote', 'origin', 'refs/heads/main').split('\t')[0], r.sha);
   assert.equal((await readRepo(cwd)).ahead, 0);
-  assert.equal(r.url, `https://github.com/me/app/commit/${run('rev-parse', 'HEAD')}`);
+  assert.deepEqual([r.committed, r.pushed, r.url], [true, true, null]);
 });
 
 test('a failed message or commit changes nothing', async () => {
@@ -83,6 +97,9 @@ test('a rejected push keeps the commit, which can be pushed later', async () => 
   put('a.txt', 'mine\n');
   const r = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Mine' });
   assert.match(r.pushError, /rejected/);
+  assert.match(r.pushError, /<remote>/);
+  assert.deepEqual([r.committed, r.pushed, r.url], [true, false, null]);
+  assertNoLeak(r.pushError);
   assert.equal((await readRepo(cwd)).ahead, 1);
   run('pull', '-q', '--rebase');
   assert.equal((await commitAndPush(cwd, {})).pushError, undefined);
@@ -100,6 +117,268 @@ test('branches are created, switched and protected', async () => {
   run('worktree', 'add', '-q', path.join(cwd, '../other'), 'main');
   assert.equal((await readRepo(cwd)).branches.find((b) => b.name === 'main').usedIn, 'other');
   await assert.rejects(switchBranch(cwd, 'main'), /folder other/);
+});
+
+const SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+
+test('remotes of known providers are recognized, and link to the commit', () => {
+  const gh = `https://github.com/me/app/commit/${SHA}`;
+  const nested = `https://gitlab.com/org/platform/web/app/-/commit/${SHA}`;
+  const azure = `https://dev.azure.com/org/My%20Proj/_git/app/commit/${SHA}`;
+  const cases = [
+    ['https://github.com/me/app.git', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['https://github.com/me/app/', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['git@github.com:me/app.git', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['github.com:me/app.git', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['ssh://git@ssh.github.com:443/me/app.git', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['HTTPS://GitHub.COM/Me/App', 'github', 'GitHub', 'github.com/Me/App', `https://github.com/Me/App/commit/${SHA}`],
+    ['https://user:ghp_secret@github.com/me/app.git', 'github', 'GitHub', 'github.com/me/app', gh],
+    ['https://gitlab.com/team/app.git', 'gitlab', 'GitLab', 'gitlab.com/team/app', `https://gitlab.com/team/app/-/commit/${SHA}`],
+    ['git@gitlab.com:org/platform/web/app.git', 'gitlab', 'GitLab', 'gitlab.com/org/platform/web/app', nested],
+    ['ssh://git@altssh.gitlab.com:443/org/sub/app.git', 'gitlab', 'GitLab', 'gitlab.com/org/sub/app', `https://gitlab.com/org/sub/app/-/commit/${SHA}`],
+    ['https://bitbucket.org/ws/app.git', 'bitbucket', 'Bitbucket', 'bitbucket.org/ws/app', `https://bitbucket.org/ws/app/commits/${SHA}`],
+    ['ssh://git@altssh.bitbucket.org:443/ws/app.git', 'bitbucket', 'Bitbucket', 'bitbucket.org/ws/app', `https://bitbucket.org/ws/app/commits/${SHA}`],
+    ['https://codeberg.org/me/app.git', 'codeberg', 'Codeberg', 'codeberg.org/me/app', `https://codeberg.org/me/app/commit/${SHA}`],
+    ['git@codeberg.org:me/app.git', 'codeberg', 'Codeberg', 'codeberg.org/me/app', `https://codeberg.org/me/app/commit/${SHA}`],
+    ['https://dev.azure.com/org/My%20Proj/_git/app', 'azure', 'Azure DevOps', 'dev.azure.com/org/My Proj/app', azure],
+    ['git@ssh.dev.azure.com:v3/org/My%20Proj/app', 'azure', 'Azure DevOps', 'dev.azure.com/org/My Proj/app', azure],
+    ['https://org@dev.azure.com/org/proj/_git/app.git', 'azure', 'Azure DevOps', 'dev.azure.com/org/proj/app', `https://dev.azure.com/org/proj/_git/app/commit/${SHA}`],
+    ['ssh://git@ssh.dev.azure.com:22/v3/org/proj/app', 'azure', 'Azure DevOps', 'dev.azure.com/org/proj/app', `https://dev.azure.com/org/proj/_git/app/commit/${SHA}`],
+  ];
+  for (const [url, provider, providerLabel, remoteLabel, link] of cases) {
+    const r = parseRemote(url);
+    assert.deepEqual([r?.provider, r?.providerLabel, r?.remoteLabel], [provider, providerLabel, remoteLabel], url);
+    assert.equal(r.github, provider === 'github' ? remoteLabel.replace('github.com/', '') : null, url);
+    assert.equal(commitWebUrl(r, SHA), link, url);
+    assert.doesNotMatch(JSON.stringify(r), /ghp_secret|user|git@/, url);
+  }
+});
+
+test('other servers are generic and get no link, and anything unsafe is not a remote', () => {
+  const generic = {
+    'git@git.company.com:team/app.git': 'git.company.com/team/app',
+    'https://bob:hunter22@git.corp.local:8443/team/app.git': 'git.corp.local/team/app',
+    'git@my-alias:team/app.git': 'my-alias/team/app',
+    'http://localhost:3000/me/app.git': 'localhost/me/app',
+    'https://myorg.visualstudio.com/proj/_git/app': 'myorg.visualstudio.com/proj/_git/app',
+    'myorg@vs-ssh.visualstudio.com:v3/myorg/proj/app': 'vs-ssh.visualstudio.com/v3/myorg/proj/app',
+    'https://github.com.evil.com/me/app.git': 'github.com.evil.com/me/app',
+    'https://evil.com/github.com/me/app.git': 'evil.com/github.com/me/app',
+    'https://github.com/me/app/extra': 'github.com/me/app/extra',
+    'https://gitlab.com/team/app/-/tree/main': 'gitlab.com/team/app/-/tree/main',
+  };
+  for (const [url, label] of Object.entries(generic)) {
+    const r = parseRemote(url);
+    assert.deepEqual([r?.provider, r?.providerLabel, r?.github, r?.remoteLabel], ['generic', null, null, label], url);
+    assert.equal(commitWebUrl(r, SHA), null, url);
+  }
+  assert.equal(parseRemote(`https://git.corp.local/${'a'.repeat(300)}`).remoteLabel.length, 120);
+
+  for (const url of [
+    '', '   ', null, undefined, '/tmp/bare.git', '/tmp/github.com/me/app.git', 'file:///tmp/app.git', './bare.git', '../bare.git', '~/app.git', 'bare',
+    'C:\\repos\\app.git', 'C:/repos/app.git', 'javascript:alert(1)', 'data:text/html,x', 'ftp://github.com/me/app', 'ext::sh -c id', 'ext::sh', 'fd::7',
+    'https://github.com/me/app?x=1', 'https://github.com/me/app#x', 'https://github.com/me/app)evil', 'https://github.com/me/%2e%2e%2fapp',
+    'https://github.com/me/app%0Aevil', 'https://github.com/me//app', 'https://github.com/me/.git', 'https://github.com\\@evil.com/me/app', 'https://github.com',
+    'git@ssh.dev.azure.com:v3/org/My%2GProj/app', 'git@-host:me/app', 'git@a..b:me/app', `https://github.com/me/${'a'.repeat(2100)}`,
+  ]) assert.equal(parseRemote(url), null, String(url));
+
+  const known = parseRemote('https://github.com/me/app');
+  for (const sha of ['', 'abc', 'main', `${SHA})`, null, 1234567]) assert.equal(commitWebUrl(known, sha), null);
+  assert.equal(commitWebUrl(null, SHA), null);
+});
+
+test('credentials are removed from errors, in URLs and on their own', () => {
+  const clean = (text, ...remoteUrls) => publicGitError(text, { remoteUrls, homeDir: null });
+  assert.equal(clean('to https://alice:p@ss@host/repo.git failed'), 'to https://***@host/repo.git failed');
+  assert.equal(clean('HTTPS://User:SecRet@Host/org/repo.git'), 'HTTPS://***@Host/org/repo.git');
+
+  const dummy = clean("unexpected exit: ghp_token987654 at 'https://ghp_token987654:x@github.com/me/app.git'", 'https://ghp_token987654:x@github.com/me/app.git');
+  assert.equal(dummy, "unexpected exit: *** at 'https://***@github.com/me/app.git'");
+  for (const [token, suffix] of [['ghp_token987654', ''], ['longsecrettoken12345', ''], ['longsecrettoken12345', ':x-oauth-basic']]) {
+    const url = `https://${token}${suffix}@host/repo.git`;
+    assert.equal(clean(`${url} refused ${token}.`, url), 'https://***@host/repo.git refused ***.');
+  }
+  assert.equal(clean('denied for p%40ss-word and p@ss-word', 'https://bob:p%40ss-word@host/x'), 'denied for *** and ***');
+
+  const plain = 'commit message for some organization file';
+  for (const url of ['https://me@bitbucket.org/ws/app.git', 'https://org@dev.azure.com/org/proj/_git/app', 'https://@host/x']) {
+    assert.equal(clean(`${plain} ${url}`, url), `${plain} ${url.replace(/\/\/[^@]*@/, '//***@')}`);
+  }
+  assert.equal(clean('git@github.com: Permission denied', 'git@github.com:me/app.git'), 'git@github.com: Permission denied');
+
+  // Cutting first would leave the end of the password without the "https://" that gives it away.
+  const secret = 'straddling-secret-value';
+  const rawMessage = `${'x'.repeat(2100)} https://alice:${secret}@host/repo.git `.padEnd(2100 + 1530, 'y');
+  const message = rawMessage.slice(-1500);
+  assert.match(message, /^[a-z-]+@host/);
+  const cut = publicGitError(Object.assign(new Error(message), { rawMessage }), { homeDir: null });
+  assert.ok(cut.length <= 1500);
+  assert.doesNotMatch(cut, /value|secret/);
+});
+
+test('local paths are removed from errors, but only whole ones', () => {
+  const clean = (text, context) => publicGitError(text, { homeDir: null, ...context });
+  for (const text of ['https://github.com/me/app.git', 'git@host:/app', '/application', '/app-2', '/app.git']) assert.equal(clean(text, { root: '/app' }), text);
+  assert.equal(clean("'/app/.git/index.lock'", { root: '/app' }), "'<project>/.git/index.lock'");
+
+  const root = '/srv/work/app';
+  for (const [text, expected] of [
+    ['file:///srv/work/app/scripts/check.js:3:9', '<project>/scripts/check.js:3:9'],
+    ['`/srv/work/app`', '`<project>`'],
+    ['/srv/work/app|cat', '<project>|cat'],
+    ['/srv/work/app>', '<project>>'],
+    ['in /srv/work/app.', 'in <project>.'],
+    ['PATH=/usr/bin:/srv/work/app/bin', 'PATH=/usr/bin:<project>/bin'],
+  ]) assert.equal(clean(text, { root }), expected);
+  assert.equal(clean('file:///srv/my%20app/x.js', { root: '/srv/my app' }), '<project>/x.js');
+  assert.equal(clean('a / b /etc', { root: '/', homeDir: '/' }), 'a / b /etc');
+
+  assert.equal(clean('Done. See /srv/work/app/x', { root, remoteUrls: ['.'] }), 'Done. See <remote>/x');
+  assert.equal(clean("'../bare.git' or /srv/work/bare.git", { root, remoteUrls: ['../bare.git'] }), "'<remote>' or <remote>");
+  assert.equal(clean('/srv/app /srv/app.git /srv/app/.git', { root, remoteUrls: ['/srv/app'] }), '<remote> <remote> <remote>');
+  assert.equal(clean('file:///srv/r.git and /srv/r.git', { root, remoteUrls: ['file:///srv/r.git'] }), '<remote> and <remote>');
+
+  const worktree = { root: '/srv/wt', gitDir: '/srv/main/.git/worktrees/wt', gitCommonDir: '/srv/main/.git' };
+  assert.equal(clean('/srv/wt/a /srv/main/.git/worktrees/wt/index.lock /srv/main/.git/config /srv/main/b', worktree),
+    '<project>/a <project>/index.lock <project>/config <project>/b');
+  assert.equal(publicGitError('/home/me/app/x /home/me/r.git /home/me/.netrc', { root: '/home/me/app', remoteUrls: ['/home/me/r.git'], homeDir: '/home/me' }),
+    '<project>/x <remote> <home>/.netrc');
+
+  // A remote that is gone is still known by the real path of its folder.
+  mkdirSync(path.join(dir, 'real'));
+  symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'));
+  const gone = path.join(dir, 'link/gone.git');
+  assert.equal(clean(`${path.join(dir, 'real/gone.git')} ${gone}`, { root, remoteUrls: [gone] }), '<remote> <remote>');
+});
+
+test('errors are cleaned relative to the repository, also from a subfolder', async () => {
+  mkdirSync(path.join(cwd, 'packages/web'), { recursive: true });
+  const sibling = path.join(dir, 'other/.git');
+  const text = await sanitizeGitError(path.join(cwd, 'packages/web'), new Error(`${cwd}/a.txt ${cwd}/.git/index.lock ${bare} ${sibling}`));
+  assert.equal(text, `<project>/a.txt <project>/index.lock <remote> ${sibling}`);
+});
+
+test('a push to a folder that is gone fails without naming it', async () => {
+  put('a.txt', 'two\n');
+  rmSync(bare, { recursive: true });
+  const r = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Two' });
+  assert.deepEqual([r.committed, r.pushed, r.url], [true, false, null]);
+  assert.match(r.pushError, /<remote>/);
+  assertNoLeak(r.pushError);
+});
+
+test('a locked index in a linked worktree does not reveal either folder', async () => {
+  const tree = path.join(dir, 'linked');
+  run('worktree', 'add', '-q', '-b', 'side', tree);
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: tree, encoding: 'utf8' }).trim();
+  writeFileSync(path.join(gitDir, 'index.lock'), '');
+  writeFileSync(path.join(tree, 'a.txt'), 'two\n');
+  await assert.rejects(commitAndPush(tree, { paths: ['a.txt'], message: 'x' }), (err) => {
+    assert.match(err.message, /<project>\S*index\.lock/);
+    assertNoLeak(err.message, tree);
+    return true;
+  });
+});
+
+test('what hooks print is cleaned too', async () => {
+  put('a.txt', 'two\n');
+  hook('pre-commit', `echo "at ${pathToFileURL(cwd).href}/scripts/check.js:3:9" >&2\nexit 1`);
+  await assert.rejects(commitAndPush(cwd, { paths: ['a.txt'], message: 'x' }), (err) => {
+    assert.match(err.message, /at <project>\/scripts\/check\.js:3:9/);
+    assertNoLeak(err.message);
+    return true;
+  });
+  rmSync(path.join(dir, 'hooks/pre-commit'));
+  hook('pre-push', `echo "https://alice:hook-p@ss-secret@gitlab.example/team/app.git ${bare}" >&2\nexit 1`);
+  const r = await commitAndPush(cwd, { paths: ['a.txt'], message: 'x' });
+  assert.deepEqual([r.committed, r.pushed, r.url], [true, false, null]);
+  assert.match(r.pushError, /https:\/\/\*\*\*@gitlab\.example\/team\/app\.git <remote>/);
+  assertNoLeak(r.pushError, 'hook-p@ss-secret', 'p@ss', 'ss-secret');
+});
+
+test('the password of an unreachable remote is not repeated', async () => {
+  run('remote', 'set-url', 'origin', 'https://user:supersecret@127.0.0.1:1/me/app.git');
+  put('a.txt', 'two\n');
+  const r = await commitAndPush(cwd, { paths: ['a.txt'], message: 'x' });
+  assert.deepEqual([r.provider, r.remoteLabel, r.pushed, r.url], ['generic', '127.0.0.1/me/app', false, null]);
+  assert.ok(r.pushError);
+  assertNoLeak(r.pushError, 'supersecret');
+});
+
+test('a repository without a remote takes commits only', async () => {
+  run('remote', 'remove', 'origin');
+  put('a.txt', 'two\n');
+  put('b.txt', 'staged\n');
+  run('add', 'b.txt');
+  await assert.rejects(commitAndPush(cwd, { paths: ['a.txt'], message: 'x', push: true }), /no git remote/);
+  await assert.rejects(commitAndPush(cwd, { paths: ['a.txt'], message: 'x', push: 'yes' }), /Invalid push option/);
+  await assert.rejects(commitAndPush(cwd), /at least one file/);
+  const r = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Two' });
+  assert.deepEqual([r.committed, r.pushed, r.remote, r.url, r.pushError], [true, false, null, null, undefined]);
+  assert.equal(r.sha, run('rev-parse', 'HEAD'));
+  assert.equal(run('show', '--name-only', '--format=', 'HEAD'), 'a.txt');
+  assert.equal(run('diff', '--cached', '--name-only'), 'b.txt');
+  await assert.rejects(commitAndPush(tmpdir(), { paths: ['a.txt'], message: 'x' }), /not in a git repository/);
+});
+
+test('the first commit of a repository leaves other staged files alone, and a failed one changes nothing', async () => {
+  cwd = path.join(dir, 'fresh');
+  execFileSync('git', ['init', '-q', '-b', 'main', cwd]);
+  for (const [key, value] of [['user.name', 'T'], ['user.email', 't@example.com'], ['commit.gpgsign', 'false'], ['core.hooksPath', path.join(dir, 'hooks')]]) run('config', key, value);
+  put('first.txt', '1\n');
+  put('staged.txt', '1\n');
+  run('add', 'staged.txt');
+  const before = run('status', '--porcelain');
+  hook('pre-commit', 'exit 1');
+  await assert.rejects(commitAndPush(cwd, { paths: ['first.txt'], message: 'First' }));
+  assert.equal(run('status', '--porcelain'), before);
+  rmSync(path.join(dir, 'hooks/pre-commit'));
+  const r = await commitAndPush(cwd, { paths: ['first.txt'], message: 'First' });
+  assert.deepEqual([r.committed, r.pushed], [true, false]);
+  assert.equal(run('ls-tree', '--name-only', 'HEAD'), 'first.txt');
+  assert.equal(run('status', '--porcelain'), 'A  staged.txt');
+});
+
+test('a commit can stay local, and be pushed later without the typed message counting as one', async () => {
+  run('push', '-q', '-u', 'origin', 'main');
+  put('a.txt', 'two\n');
+  const local = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Two', push: false });
+  assert.deepEqual([local.committed, local.pushed, local.url, local.remote], [true, false, null, 'origin']);
+  assert.equal((await readRepo(cwd)).ahead, 1);
+  assert.notEqual(onRemote(), local.sha);
+  await assert.rejects(commitAndPush(cwd, { push: false }), /at least one file/);
+  const later = await commitAndPush(cwd, { paths: [], message: 'typed but unused' });
+  assert.deepEqual([later.committed, later.message, later.pushed, later.sha], [false, '', true, local.sha]);
+  assert.equal(onRemote(), local.sha);
+  await assert.rejects(commitAndPush(cwd), /nothing to commit or push/);
+});
+
+test('a push to a known provider links to the commit', async () => {
+  configureFakeSsh(cwd, bare);
+  for (const [url, provider, providerLabel, link] of [
+    ['git@github.com:me/app.git', 'github', 'GitHub', 'https://github.com/me/app/commit/'],
+    ['git@gitlab.com:org/sub/app.git', 'gitlab', 'GitLab', 'https://gitlab.com/org/sub/app/-/commit/'],
+  ]) {
+    run('remote', 'set-url', 'origin', url);
+    put('a.txt', `${provider}\n`);
+    const r = await commitAndPush(cwd, { paths: ['a.txt'], message: provider });
+    assert.equal(r.pushError, undefined);
+    assert.deepEqual([r.pushed, r.provider, r.providerLabel, r.url], [true, provider, providerLabel, link + r.sha]);
+    assert.equal(onRemote(), r.sha);
+  }
+});
+
+test('the remote need not be called origin, and pushRemote is respected', async () => {
+  run('remote', 'rename', 'origin', 'gitlab');
+  put('a.txt', 'two\n');
+  const only = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Two' });
+  assert.deepEqual([only.remote, only.pushed, onRemote()], ['gitlab', true, only.sha]);
+
+  run('remote', 'add', 'origin', path.join(dir, 'unused.git'));
+  run('config', 'branch.main.pushRemote', 'gitlab');
+  put('a.txt', 'three\n');
+  const chosen = await commitAndPush(cwd, { paths: ['a.txt'], message: 'Three' });
+  assert.deepEqual([chosen.remote, chosen.pushed, onRemote()], ['gitlab', true, chosen.sha]);
 });
 
 test('snapshotTree and diffTrees detect changes without touching real index, handle brackets, secrets, truncation, caps, submodules, and racy-clean edits', async () => {

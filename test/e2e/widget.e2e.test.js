@@ -1,6 +1,5 @@
 // Drives the real widget in Chromium against a real hub and the fake agent.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -11,6 +10,7 @@ import WebSocket from 'ws';
 import { loadConfig } from '../../src/config.js';
 import { createHub } from '../../src/hub.js';
 import { DEFAULT_PREFS } from '../../widget/prefs.js';
+import { gitSite as startGitSite } from './git-site.js';
 
 const skip = process.env.SCREENSQUIRE_E2E_SKIP === '1' && 'SCREENSQUIRE_E2E_SKIP=1';
 const TOKEN = 'e2e-test-token';
@@ -1249,35 +1249,7 @@ test('settings sits in the title bar, mic is icon-only next to send, right-click
 const checks = [];
 const check = (name, run) => checks.push([name, run]);
 // A project with git, because only there a turn that edits files gets a `changes` card. Returns its address.
-async function gitSite(t) {
-  const cwd = mkdtempSync(path.join(tmpdir(), 'screensquire-e2e-git-'));
-  const run = (...args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
-  run('init', '-q', '-b', 'main');
-  run('config', 'user.email', 'test@example.com');
-  run('config', 'user.name', 'Test');
-  run('config', 'commit.gpgsign', 'false');
-  writeFileSync(path.join(cwd, 'app.txt'), 'v1\n');
-  run('add', 'app.txt');
-  run('commit', '-qm', 'init');
-  const fake = { label: 'Fake', command: process.execPath, args: [path.join(import.meta.dirname, '../fake-agent.js')] };
-  const gitHub = createHub({
-    config: loadConfig(cwd, { agent: 'fake', agents: { fake } }), base: '/__screensquire', token: TOKEN,
-    prefsFile: path.join(cwd, '.git/preferences.json'), dictationFile: path.join(cwd, '.git/dictation.json'),
-  });
-  const gitServer = http.createServer((req, res) => gitHub.handle(req, res, () => {
-    res.writeHead(req.url === '/' ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(req.url === '/' ? FIXTURE : '');
-  }));
-  gitServer.on('upgrade', (req, socket, head) => gitHub.upgrade(req, socket, head) || socket.destroy());
-  await new Promise((r) => gitServer.listen(0, '127.0.0.1', r));
-  t.after(async () => {
-    gitHub.close();
-    gitServer.closeAllConnections();
-    await new Promise((r) => gitServer.close(r));
-    rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  });
-  return `http://127.0.0.1:${gitServer.address().port}`;
-}
+const gitSite = async (t) => (await startGitSite(t, { fixture: FIXTURE, token: TOKEN })).url;
 
 const BLUE = [30, 100, 220];
 const RED = [210, 30, 30];

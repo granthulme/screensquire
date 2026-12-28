@@ -25,7 +25,7 @@ src/
   config.js         Config loading (`screensquire.config.json`), user prefs & dictation config merging
   dictation.js      OpenAI-compatible `/audio/transcriptions` client + contained headless ACP cleanup
   captures.js       Data-URL parsing, `.screensquire/captures/` persistence, listing, measurement & symlink-safe pruning (limits + deleted-chat orphan cleanup)
-  git.js            Branch switching, commit/push, git-tree turn snapshots, inline edits, safe revert
+  git.js            Remote parsing, git error sanitization, branch switching, commit/push, git-tree turn snapshots, inline edits, safe revert
   history.js        `.screensquire/chats/` listing and search with mtime caching
   prompt.js         Prompt assembly with randomized data tags (`<app-data-*>`) against prompt injection
   sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history), local `.map` files and Next.js's build folder (`createSourceResolver`)
@@ -71,6 +71,8 @@ test/
   - `withScreenSquire` acts in `phase-development-server` only. `SCREENSQUIRE_NEXT_HUB_URL` counts only with a matching `SCREENSQUIRE_NEXT_HUB_PROJECT` and a loopback URL. Both, and `NEXT_PUBLIC_SCREENSQUIRE_URL`, are removed from the environment of agents in `src/acp.js`.
   - Files in Next.js's `distDir` are read for their source maps only and never reported as source files. `turbopack:///[project]/` is also looked up from the folders above `cwd`, but only files inside `cwd` count.
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
+- **Any git remote**: `parseRemote` (`src/git.js`) recognizes providers by exact host, never by substring; other hosts are `generic`, and local paths give `null`. All of them can be pushed to. `commitWebUrl` is only used after a push that succeeded, and gives no link for unknown hosts.
+- **Git errors and paths**: `publicRepo` (`src/hub.js`) drops `root` before the repository is sent to the page. Git errors reach the page only through `sanitizeGitError` / `publicGitError`, which work on the uncut output (`error.rawMessage`). They remove URL userinfo before cutting, token-like HTTP(S) credentials of the configured remotes, and the paths and `file://` URLs of the project, worktree, local remotes and home folder, at safe boundaries only. The context for this is read after an error, so successful actions start no extra git processes.
 
 ## Commands
 
