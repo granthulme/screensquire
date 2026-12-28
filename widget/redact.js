@@ -4,9 +4,78 @@ const SECRET_VALUE = /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|\b(?:sk|pk|rk|whsec|ghp|
 export const REDACTED = '[redacted]';
 
 export function redactText(text) {
-  return text
+  return redactKeyValuePairs(text
     .replace(SECRET_VALUE, REDACTED)
-    .replace(/([?&#;]|^)([\w.-]+)=([^&#;\s]+)/g, (all, sep, key) => (SECRET_KEY.test(key) ? `${sep}${key}=${REDACTED}` : all));
+    .replace(/([?&#;]|^)([\w.-]+)=([^&#;\s]+)/g, (all, sep, key) => (SECRET_KEY.test(key) ? `${sep}${key}=${REDACTED}` : all)));
+}
+
+const QUOTE_START = /(\\*)(["'])/y;
+const quoteAt = (text, i) => {
+  QUOTE_START.lastIndex = i;
+  return QUOTE_START.exec(text);
+};
+// Finds the end of the string whose (possibly escaped) opening quote is at `start`. An unclosed one ends with the text.
+function scanQuoted(text, start) {
+  const [open, esc, q] = quoteAt(text, start);
+  let slashes = 0;
+  for (let i = start + open.length; i < text.length; i++) {
+    if (text[i] === '\\') slashes++;
+    else {
+      // In escaped JSON, \" ends the string and \\\" is a quote inside it.
+      if (text[i] === q && (esc ? slashes === esc.length : slashes % 2 === 0)) return { end: i + 1, esc, q };
+      slashes = 0;
+    }
+  }
+  return { end: text.length, esc, q };
+}
+
+// The end of the [...] or {...} at `start`, or of the text if it was cut off.
+function scanContainer(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; ) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '\\') {
+      if (quoteAt(text, i)) {
+        i = scanQuoted(text, i).end;
+        continue;
+      }
+      while (text[i + 1] === '\\') i++; // backslashes without a quote: skipped at once, to stay linear
+    } else if (c === '[' || c === '{') depth++;
+    else if ((c === ']' || c === '}') && --depth === 0) return i + 1;
+    i++;
+  }
+  return text.length;
+}
+
+// Secrets in text that holds JSON or JavaScript objects without being valid JSON itself. One pass, in linear time.
+const NUMBER = /-?\d+(?:\.\d+)?(?=[,\s}\]]|$)/y;
+function redactKeyValuePairs(text) {
+  // The limit on backslashes keeps a long run of them from being scanned again from each position.
+  const pair = /(?:(\\{0,64})(["'])([\w.-]+)\1\2|(?<![\w.-])([\w.-]+))\s*:\s*/g;
+  let out = '';
+  let pos = 0;
+  for (let m; (m = pair.exec(text)); ) {
+    if (!SECRET_KEY.test(m[3] ?? m[4])) continue;
+    const start = m.index + m[0].length;
+    if (text.startsWith(REDACTED, start)) continue;
+    let end;
+    let value;
+    NUMBER.lastIndex = start;
+    if (quoteAt(text, start)) {
+      const s = scanQuoted(text, start);
+      end = s.end;
+      value = `${s.esc}${s.q}${REDACTED}${s.esc}${s.q}`;
+    } else if (text[start] === '[' || text[start] === '{') {
+      end = scanContainer(text, start);
+      value = `${m[1] ?? ''}"${REDACTED}${m[1] ?? ''}"`;
+    } else if (NUMBER.test(text)) {
+      end = NUMBER.lastIndex;
+      value = `"${REDACTED}"`;
+    } else continue; // ordinary prose, e.g. "Invalid password: please try again"
+    out += text.slice(pos, start) + value;
+    pos = pair.lastIndex = end;
+  }
+  return out + text.slice(pos);
 }
 
 // Turns any value into plain JSON data: bounded in size, safe with cycles and DOM nodes, secrets removed.

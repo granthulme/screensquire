@@ -99,3 +99,42 @@ Decisions made while implementing `docs/plans/resizable_dockable_panel_plan.md`,
 
 - **A late answer from the hub can briefly bring back an older value.** The hub sends every saved preference back to its sender. If two saves follow each other faster than that round trip, the first answer undoes the second until the second one arrives. All preferences work this way; the plan only protects a drag or key press that is still going on. With quick separate key presses on a handle over a slow connection, a step can flicker or be lost.
 - **A classic scrollbar that appears without a window resize** is only taken into account at the next layout update. It matters for a docked panel in a window up to 480px wide.
+
+## Runtime error triage
+
+Decisions made while implementing `docs/plans/proactive_error_triage_plan.md`, where the plan was silent, ambiguous or inconsistent.
+
+### Redaction
+
+- **At most 64 backslashes are read before a key's quote.** The plan's `\\*` takes quadratic time on a long run of backslashes, while the plan asks for linear time.
+- **A value that already is `[redacted]` is left alone**, so redacting twice changes nothing. Otherwise it would be taken for a container.
+
+### Problem feed
+
+- **Network summaries are cut to 160 characters** like all others. The plan gives both that limit and an uncut text.
+- **The `loadend` listener on an `XMLHttpRequest` runs once.** The old one stayed on the object, so a reused request would have reported its problems several times.
+
+### List
+
+- **The strip shrinks when the panel is low** (`flex: 0 1 auto` with a minimum height, instead of the plan's `flex: none`). In a 360px high panel the open list pushed Send 69px out of view.
+- **The badge and the list count different problems**, not occurrences. Occurrences are shown per row.
+- **Dismiss all is an icon button**, so the bar fits the narrowest panel.
+- **When rows change order, the focused row stays in place** and the others move around it, because a moved node loses the focus.
+- **Details are hidden when they only repeat the summary.**
+- **`plural()` in `widget.js` is now a function declaration**, because the button's label needs it while the module is still loading.
+
+### Tests
+
+- An extra end-to-end test covers focus, scroll position and open details during an error loop.
+
+### Verification
+
+- `pnpm test` passes (117 tests) and `pnpm test:e2e` passes (22 tests).
+- The badge and the list, collapsed and open, were captured in headless Chromium in the dark theme (floating) and the light theme (docked, and floating at the smallest size).
+- **Not tested:** Firefox and Safari. Their stack format is only covered by unit tests with sample stacks.
+
+### Found, not changed
+
+- **A secret can be missed in escaped JSON when the secret value before it ends in a backslash.** Example: `{\"password\":\"abc\\\\\",\"token\":\"sec9\"}` keeps `sec9`. The plan says an escaped string ends at a quote with exactly as many backslashes as its opening quote; here the closing quote has more, so the scan runs on into the next key. Ending it when `slashes % (2 * (esc.length + 1)) === esc.length` should cover this case and the plan's own examples. Not applied, because the plan states the rule explicitly.
+- **A multi-line error message is repeated at the top of its details** in Chromium: `errorText()`, taken literally from the plan, looks for the whole message in the first line of the stack.
+- **A screenshot drawn from the page can have a black thumbnail** when the page's body has a background color but is shorter than the window. From reading `frameFromPage()`, which only fills in white when the body has no color; that part was not changed.

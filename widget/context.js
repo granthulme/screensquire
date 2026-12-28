@@ -11,8 +11,72 @@ const push = (list, item, max) => {
 const now = () => new Date().toISOString();
 const inWidget = (e) => e.composedPath?.().some((n) => n.dataset?.screensquire !== undefined);
 
+// ---------- live problems ----------
+// Facts only; grouping them is up to widget/triage.js.
+let problemSeq = 0;
+// The latest 100, for getProblems(). Older ones are lost in a burst, on purpose. Whoever needs exact counts subscribes with
+// onProblem(), as the triage list does.
+const problems = [];
+const problemListeners = new Set();
+let notifying = false; // a listener that logs an error must not call itself
+
+export const IGNORED_WINDOW_ERROR = /^ResizeObserver loop/i; // harmless, but browsers report it as an error
+export const INTERNAL_FETCH = Symbol.for('screensquire.internalFetch'); // marks requests of our own libraries, in `init`
+
+export function onProblem(listener) {
+  problemListeners.add(listener);
+  return () => problemListeners.delete(listener);
+}
+export const getProblems = ({ afterId = 0 } = {}) => problems.filter((p) => p.id > afterId).map((p) => ({ ...p }));
+export const latestProblemId = () => problemSeq;
+
+function notify(entry, meta) {
+  if (notifying) return;
+  notifying = true;
+  for (const listener of problemListeners) {
+    try {
+      listener({ ...entry }, meta);
+    } catch {
+      // must never break the app
+    }
+  }
+  notifying = false;
+}
+// Every string in `fields` is already redacted.
+function emitProblem(fields) {
+  const entry = { id: ++problemSeq, at: now(), ...fields };
+  push(problems, entry, 100);
+  notify(entry, {});
+  return entry;
+}
+
+// Firefox and Safari leave `Name: message` out of the stack.
+export function errorText(err) {
+  const name = err?.name ? String(err.name) : 'Error';
+  const msg = err?.message ? String(err.message) : '';
+  const header = msg ? `${name}: ${msg}` : name;
+  const stack = typeof err?.stack === 'string' ? err.stack.trim() : '';
+  if (!stack) return redactText(header);
+  const firstLine = stack.split('\n', 1)[0].trim();
+  const hasHeader = firstLine === header || (Boolean(msg) && firstLine.includes(name) && firstLine.includes(msg));
+  return redactText(hasHeader ? stack : `${header}\n${stack}`);
+}
+const firstLine = (text, max = 160) => (text.split('\n').find((l) => l.trim()) ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+const isAbortError = (err) => err?.name === 'AbortError'; // not TimeoutError, which is a real failure
+
+function isOwnRequest(rawUrl, ignorePrefix) {
+  let resolved = String(rawUrl);
+  try {
+    resolved = new URL(resolved, location.href).href;
+  } catch {
+    // not a URL: compared as it is
+  }
+  return resolved.includes('/__screensquire/') || Boolean(ignorePrefix && resolved.startsWith(ignorePrefix));
+}
+
 let recording = false;
-export function startRecording() {
+// `ignorePrefix` is where a standalone hub lives; requests to it are not the app's.
+export function startRecording({ ignorePrefix = null } = {}) {
   if (recording) return;
   recording = true;
 
@@ -21,10 +85,12 @@ export function startRecording() {
     console[level] = function (...args) {
       try {
         const text = args.map((a) => {
+          if (a instanceof Error) return errorText(a);
           const p = toPlain(a, { depth: 4, items: 40, nodes: 500 });
-          return typeof p === 'string' ? p : a instanceof Error ? p.stack || p.message : JSON.stringify(p);
-        });
-        push(logs, { at: now(), level, text: text.join(' ').slice(0, 4000) }, 200);
+          return typeof p === 'string' ? p : JSON.stringify(p);
+        }).join(' ');
+        push(logs, { at: now(), level, text: text.slice(0, 4000) }, 200);
+        if (level === 'error') emitProblem({ kind: 'console', summary: firstLine(text), detail: text.slice(0, 2000) });
       } catch {
         // recording must never break the app's own logging
       }
@@ -33,33 +99,73 @@ export function startRecording() {
   }
   addEventListener('error', (e) => {
     const failed = e.target !== window && (e.target?.src || e.target?.href);
-    const text = failed ? `Failed to load ${failed}` : e.error?.stack || e.message;
-    push(logs, { at: now(), level: 'error', text: redactText(String(text)).slice(0, 4000) }, 200);
+    if (failed) {
+      const url = redactText(String(failed));
+      const text = `Failed to load ${url}`;
+      push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+      emitProblem({ kind: 'resource', url, summary: firstLine(text), detail: text.slice(0, 2000) });
+      return;
+    }
+    const { error } = e;
+    const text = error && typeof error === 'object' && ('stack' in error || 'message' in error) ? errorText(error) : redactText(String(e.message || 'Uncaught error'));
+    push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+    if (!IGNORED_WINDOW_ERROR.test(String(e.message ?? ''))) emitProblem({ kind: 'exception', summary: firstLine(text), detail: text.slice(0, 2000) });
   }, true);
   addEventListener('unhandledrejection', (e) => {
-    push(logs, { at: now(), level: 'error', text: redactText(`Unhandled rejection: ${e.reason?.stack || e.reason}`).slice(0, 4000) }, 200);
+    let reason;
+    if (e.reason instanceof Error) reason = errorText(e.reason);
+    else {
+      const p = toPlain(e.reason, { depth: 3, items: 20, nodes: 200 });
+      reason = typeof p === 'string' ? p : JSON.stringify(p);
+    }
+    const text = redactText(`Unhandled rejection: ${reason}`);
+    push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+    if (!isAbortError(e.reason)) emitProblem({ kind: 'rejection', summary: firstLine(text), detail: text.slice(0, 2000) });
   });
 
   const track = (method, url) => {
     const entry = { at: now(), method: method.toUpperCase(), url: redactText(String(url)), status: null };
     const began = performance.now();
     push(requests, entry, 100);
-    return (result) => Object.assign(entry, { ms: Math.round(performance.now() - began) }, result);
+    return { entry, done: (result) => Object.assign(entry, { ms: Math.round(performance.now() - began) }, result) };
   };
   const realFetch = window.fetch;
   window.fetch = async function (input, init) {
+    if (init?.[INTERNAL_FETCH]) {
+      const { [INTERNAL_FETCH]: _, ...cleanInit } = init;
+      return realFetch.call(this, input, cleanInit);
+    }
     const url = input?.url ?? String(input);
-    if (url.includes('/__screensquire/')) return realFetch.call(this, input, init);
-    const done = track(init?.method ?? input?.method ?? 'GET', url);
+    if (isOwnRequest(url, ignorePrefix)) return realFetch.call(this, input, init);
+    const { entry, done } = track(init?.method ?? input?.method ?? 'GET', url);
+    const { method } = entry;
     try {
       const res = await realFetch.call(this, input, init);
       done({ status: res.status });
       if (res.status >= 400) {
-        res.clone().text().then((t) => done({ status: res.status, response: bodyText(t) }), () => {});
+        const text = `${method} ${entry.url} -> ${res.status}`;
+        const prob = emitProblem({ kind: 'network', method, url: entry.url, status: res.status, summary: firstLine(text), detail: text.slice(0, 2000) });
+        res.clone().text().then((t) => {
+          const body = bodyText(t);
+          if (!body) return;
+          done({ status: res.status, response: body });
+          prob.detail = `${text}\n${body}`.slice(0, 2000);
+          notify(prob, { updated: true });
+        }).catch(() => {});
       }
       return res;
     } catch (err) {
-      done({ error: String(err) });
+      const error = redactText(String(err));
+      done({ error });
+      const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : input?.signal);
+      const isTimeout = err?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError';
+      if (isTimeout || !(isAbortError(err) || signal?.aborted)) {
+        emitProblem({
+          kind: 'network', method, url: entry.url, status: null, error,
+          summary: firstLine(`${method} ${entry.url} -> ${error}`),
+          detail: redactText(`${method} ${entry.url} -> ${errorText(err)}`).slice(0, 2000),
+        });
+      }
       throw err;
     }
   };
@@ -71,11 +177,23 @@ export function startRecording() {
   };
   XMLHttpRequest.prototype.send = function (body) {
     const [method, url] = meta.get(this) ?? ['GET', ''];
-    const done = track(method, url);
+    if (isOwnRequest(url, ignorePrefix)) return send.call(this, body);
+    const { entry, done } = track(method, url);
+    let aborted = false;
+    this.addEventListener('abort', () => {
+      aborted = true;
+    }, { once: true });
     this.addEventListener('loadend', () => {
-      const text = this.status >= 400 && ['', 'text'].includes(this.responseType) ? { response: bodyText(this.responseText) } : {};
-      done(this.status ? { status: this.status, ...text } : { error: 'Request failed' });
-    });
+      const { status } = this;
+      const response = status >= 400 && ['', 'text'].includes(this.responseType) ? bodyText(this.responseText) : null;
+      done(status ? { status, ...(response !== null && { response }) } : { error: 'Request failed' });
+      if (aborted || (status && status < 400)) return;
+      const text = `${entry.method} ${entry.url} -> ${status || 'Request failed'}`;
+      emitProblem({
+        kind: 'network', method: entry.method, url: entry.url, status: status || null, error: status ? undefined : 'Request failed',
+        summary: firstLine(text), detail: (response ? `${text}\n${response}` : text).slice(0, 2000),
+      });
+    }, { once: true }); // a request object can be used again
     return send.call(this, body);
   };
 
@@ -93,9 +211,14 @@ export function startRecording() {
   }, 500);
 }
 
-function bodyText(t) {
-  const p = toPlain(t.slice(0, 20000));
-  return (typeof p === 'string' ? p : JSON.stringify(p)).slice(0, 2000);
+export function bodyText(t) {
+  if (typeof t !== 'string' || !t) return '';
+  if (t.length > 200_000) {
+    // Beyond what toPlain() parses, so secrets in it could not be found by key.
+    return /^\s*[{[]/.test(t) ? '[response body omitted: >200KB JSON]' : redactText(t.slice(0, 4000)).slice(0, 2000);
+  }
+  const p = toPlain(t); // the whole text: cut JSON cannot be parsed
+  return (typeof p === 'string' ? redactText(t.slice(0, 20_000)) : JSON.stringify(p)).slice(0, 2000);
 }
 
 const describe = (el) => {

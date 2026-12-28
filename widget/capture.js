@@ -1,4 +1,6 @@
 // Turns the screen, or the page, into images and clips.
+import { INTERNAL_FETCH } from './context.js';
+
 let stream = null;
 
 export const canShareScreen = () => Boolean(navigator.mediaDevices?.getDisplayMedia);
@@ -37,6 +39,9 @@ async function frameFromStream() {
   return canvas;
 }
 
+// The default of modern-screenshot.
+const PLACEHOLDER_IMAGE = 'data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
 async function frameFromPage() {
   const { domToCanvas } = await import('./modern-screenshot.js');
   return domToCanvas(document.documentElement, {
@@ -47,6 +52,13 @@ async function frameFromPage() {
     backgroundColor: getComputedStyle(document.body).backgroundColor === 'rgba(0, 0, 0, 0)' ? '#fff' : undefined,
     style: { transform: `translate(${-scrollX}px, ${-scrollY}px)`, transformOrigin: '0 0' },
     filter: (n) => n.dataset?.screensquire === undefined,
+    // The library's own requests are not the app's. Its createContext() spreads our options last, so this object replaces
+    // its whole `fetch` default: every field is restated here, and only the marker is new.
+    fetch: {
+      requestInit: { [INTERNAL_FETCH]: true, cache: 'force-cache' },
+      placeholderImage: PLACEHOLDER_IMAGE,
+      bypassingCache: false,
+    },
   });
 }
 

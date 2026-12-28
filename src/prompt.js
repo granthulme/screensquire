@@ -35,6 +35,14 @@ export function summarise(c) {
   if (c.title) out.push(`Title: ${line(c.title)}`);
   if (c.viewport) out.push(`Viewport: ${c.viewport.width}x${c.viewport.height} at ${c.viewport.scale}x`);
   if (c.region) out.push(`Selected region: ${line(c.region)}`);
+  if (Array.isArray(c.triageProblems) && c.triageProblems.length) {
+    out.push(`Triaged runtime problems (${c.triageProblems.length}):`);
+    for (const p of c.triageProblems.slice(0, 10)) {
+      const times = p.count > 1 ? ` (${p.count}x)` : '';
+      out.push(`- [${line(p.kind, 20)}] ${line(p.summary, 200)}${times}`);
+      if (p.detail && p.detail !== p.summary) out.push(`  Detail: ${line(p.detail, 300)}`);
+    }
+  }
   if (c.annotations?.count > 0) out.push(annotationLine(c.annotations));
   if (c.pickedElement) out.push(...pickedLines(c.pickedElement));
   if (Array.isArray(c.elements) && c.elements.length) {

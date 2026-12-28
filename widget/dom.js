@@ -34,6 +34,8 @@ export const ICONS = {
   arrow: 'M5 19L19 5M10 5h9v9',
   pen: 'M3 16c3-9 6-9 7-4s3 6 5 1 3-6 6-5',
   undo: 'M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4',
+  alert: 'M12 4L2.5 20h19zM12 10v4.5M12 17.2h.01',
+  chevron: 'M6 9l6 6l6-6',
   clear: 'M9 19l-5-5L14 4l6 6-9 9zM8.5 9.5l6 6M9 19h11',
 };
 export function icon(name) {

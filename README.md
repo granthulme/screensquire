@@ -99,6 +99,14 @@ Drag the panel's inner edges or corner to resize it. The edges also take the key
 
 The dock button in the header puts the panel along the left or right edge of the window at full height, and back. **Settings → Appearance** has the same choice, with the current size and **Reset size**. A docked panel lies over the page and does not change its layout. It keeps its own width. Size and position are saved with your other preferences. In a window up to 480px wide the size is fixed.
 
+## Runtime error triage
+
+When the app logs an error with `console.error`, throws, fails to load a file or gets a failed request, a badge on the ScreenSquire button shows how many different problems there are. The chat lists them above the message box: repeats are counted together, and **Details** has the stack trace or response, with recognized secrets removed.
+
+**Attach & fix** adds a screenshot, the app's state and up to 10 of the problems to your message, and writes a short request if the message box is empty. **Fix** does the same for one problem. Nothing is sent until you press Send; the problems you sent then leave the list. A dismissed problem comes back if it happens again.
+
+Warnings, cancelled requests and ScreenSquire's own requests are not listed. To hide the badge and the list, turn off **Settings → Appearance → Show runtime error badge**. Errors are then still part of the data sent with a capture.
+
 ## Drawing on a screenshot
 
 Press the pencil on an attachment, or in its preview, to draw boxes, arrows and freehand lines in three colors. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.

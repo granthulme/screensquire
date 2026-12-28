@@ -20,6 +20,7 @@ export const DEFAULT_PREFS = {
   keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
   cleanupModels: {},
   panel: { mode: 'floating', width: 390, height: 600, dockWidth: 440 },
+  errorBadge: true, // the badge on the button and the list of runtime problems
 };
 
 const COMBO = /^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?[A-Z][A-Za-z0-9]{0,24}$/;
@@ -32,6 +33,7 @@ export const clampInt = (value, min, max, fallback) =>
 export function cleanPrefs(raw) {
   const out = { ...DEFAULT_PREFS, keys: { ...DEFAULT_PREFS.keys }, cleanupModels: {}, panel: { ...DEFAULT_PREFS.panel } };
   if (Object.hasOwn(THEMES, raw?.theme ?? '')) out.theme = raw.theme;
+  if (typeof raw?.errorBadge === 'boolean') out.errorBadge = raw.errorBadge;
   if (ENTER_KEYS.includes(raw?.send) && ENTER_KEYS.includes(raw?.newline) && raw.send !== raw.newline) {
     out.send = raw.send;
     out.newline = raw.newline;

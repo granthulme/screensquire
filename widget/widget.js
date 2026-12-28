@@ -1,18 +1,19 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, startRecording } from './context.js';
+import { collect, componentName, getProblems, onProblem, startRecording } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { h, icon } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { PICKER_CSS, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
+import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createTriage } from './triage.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
 const companion = script?.dataset.companion !== undefined;
 const BASE = new URL('.', import.meta.url);
 const KEY = 'screensquire';
 const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
-if (!companion) startRecording();
+if (!companion) startRecording({ ignorePrefix: BASE.href });
 
 const load = (store, name) => {
   try {
@@ -42,9 +43,9 @@ button:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.4;cu
 :focus-visible{outline:2px solid var(--link);outline-offset:1px}
 svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;display:block}
 .fab{position:fixed;width:56px;height:56px;border-radius:50%;border:2px solid var(--act);background:var(--deep);
-  overflow:hidden;box-shadow:0 0 0 2px var(--deep),0 6px 20px #000b,0 0 16px color-mix(in srgb,var(--act) 38%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab;transition:transform .15s ease,box-shadow .15s ease}
+  box-shadow:0 0 0 2px var(--deep),0 6px 20px #000b,0 0 16px color-mix(in srgb,var(--act) 38%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab;transition:transform .15s ease,box-shadow .15s ease}
 .fab:hover:not(.drag){background:var(--deep);transform:scale(1.06);box-shadow:0 0 0 2px var(--deep),0 8px 24px #000c,0 0 20px color-mix(in srgb,var(--act) 58%,transparent)}
-.fab.drag{cursor:grabbing;transition:none}.fab.busy{outline:2px solid var(--glow);outline-offset:3px}.fab img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.fab.drag{cursor:grabbing;transition:none}.fab.busy{outline:2px solid var(--glow);outline-offset:3px}.fab img{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none}
 .root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
 .root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
 .root{--gap:16px;--w:390px;--h:600px;--bx:2px;--radius:12px}
@@ -202,12 +203,34 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS].join('\n') }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
 const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
 const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.jpeg', BASE).href, alt: '' }));
+let activeProblems = 0; // as shown on the badge
+const triage = createTriage({
+  isEnabled: () => !companion && prefs.errorBadge !== false,
+  onAttach: attachTriage,
+  onChange: (count) => {
+    activeProblems = count;
+    updateFabLabel();
+  },
+  onDismissEmpty: () => input.focus(),
+});
+fab.append(triage.badge);
+function updateFabLabel() {
+  const label = activeProblems > 0 ? `Open ScreenSquire (${plural(activeProblems, 'runtime problem')})` : 'Open ScreenSquire';
+  const combo = prefs.keys.chat;
+  fab.setAttribute('aria-label', label);
+  fab.title = combo ? `${label} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : label;
+}
+if (!companion) {
+  triage.seed(getProblems()); // recorded before this line
+  triage.sync();
+  onProblem((problem, meta) => triage.push(problem, meta));
+}
 const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => clip?.stop() });
 const picks = h('div', { className: 'picks' });
 const repoBar = h('div', { className: 'repo', hidden: true });
@@ -262,6 +285,7 @@ const chatBox = h(
   }), dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false))),
   repoBar,
   log,
+  triage.strip,
   h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
     screenBtn, regionBtn, pickBtn, clipBtn, micBtn, button('settings', 'Settings', openSettings), sendBtn)),
 );
@@ -1196,12 +1220,19 @@ function renderChips() {
       mark, remove);
   }));
 }
+const MAX_DRAFTS = 10;
+const DRAFTS_FULL = 'Up to 10 attachments per message.';
+// Says whether it was added.
 function addDraft(d) {
   if (main.hidden) setOpen(true); // taken with a shortcut while the chat was closed
-  if (state.drafts.length >= 10) return flash('Up to 10 attachments per message.');
+  if (state.drafts.length >= MAX_DRAFTS) {
+    flash(DRAFTS_FULL);
+    return false;
+  }
   state.drafts.push(d);
   renderChips();
   if (!main.hidden) input.focus();
+  return true;
 }
 const canAnnotate = (d) => d.images?.length === 1; // a clip has several frames
 async function annotate(d) {
@@ -1253,12 +1284,13 @@ function applyPrefs(next) {
     pick: [pickBtn, 'Pick a page element'],
     clip: [clipBtn, 'Record up to a minute'],
     dictate: [micBtn, 'Dictate with your voice'],
-    chat: [fab, 'Open ScreenSquire'],
   };
   for (const [id, [el, title]] of Object.entries(targets)) {
     const combo = prefs.keys[id];
     el.title = combo ? `${title} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : title;
   }
+  triage.sync();
+  updateFabLabel();
   if (!state.items.length && ws?.readyState === 1) renderLog();
   settings?.draw();
   layout.sync(); // after the settings, which draw the saved size and not the one being dragged
@@ -1305,7 +1337,9 @@ function refocus(el) {
   if (!page.activeElement || page.activeElement === page.body) el?.focus();
 }
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
 function formatBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
   let n = bytes;
@@ -1445,6 +1479,9 @@ function openSettings() {
         row('Theme', h('div', { className: 'seg', role: 'group', 'aria-label': 'Theme' }, ...Object.entries(THEMES).map(([value, name]) =>
           h('button', { type: 'button', textContent: name, 'aria-label': `${name} theme`, 'aria-pressed': String(prefs.theme === value), onclick: () => savePrefs({ theme: value }) })))),
         ...panelRows,
+        ...(companion ? [] : [h('label', { className: 'field-check' }, h('input', {
+          type: 'checkbox', 'aria-label': 'Show runtime error badge', checked: prefs.errorBadge !== false, onchange: (e) => savePrefs({ errorBadge: e.target.checked }),
+        }), 'Show runtime error badge')]),
         h('h3', { textContent: 'Message box' }),
         enterPick('Send', 'send', 'newline'),
         enterPick('New line', 'newline', 'send'),
@@ -1479,13 +1516,19 @@ function openSettings() {
 
 // ---------- capturing ----------
 let capturing = false;
+// Resolves with whether `run` went through without an error.
 async function attempt(run) {
-  if (capturing) return;
+  if (capturing) {
+    flash('A capture is already in progress.');
+    return false;
+  }
   capturing = true;
   try {
     await run();
+    return true;
   } catch (err) {
     flash(err?.message || String(err));
+    return false;
   } finally {
     capturing = false;
   }
@@ -1519,6 +1562,34 @@ async function shoot() {
   await prepare();
   const { canvas } = await grab({ hide });
   addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() });
+}
+
+// `groups` are copies of what the list showed, so they do not change while the screenshot is taken.
+async function attachTriage(groups) {
+  if (!groups.length) return;
+  if (state.drafts.length >= MAX_DRAFTS) {
+    flash(DRAFTS_FULL); // before a screenshot is taken for nothing
+    return;
+  }
+  const total = groups.length;
+  const sent = groups.slice(0, MAX_ATTACH_GROUPS);
+  return attempt(async () => {
+    await prepare();
+    const { canvas } = await grab({ hide });
+    const context = { ...(await contextFor()), triageProblems: buildTriageContextEntry(sent) };
+    const added = addDraft({
+      kind: 'error triage',
+      name: sent.length > 1 ? `${sent.length} errors` : sent[0].kind === 'network' ? 'Failed req' : 'Error',
+      images: [toImage(canvas)],
+      thumb: toThumb(canvas),
+      context,
+      triageRefs: sent.map(({ signature, lastId, count, totalCount }) => ({ signature, lastId, count, totalCount })),
+    });
+    if (!added) return;
+    if (!input.value.trim()) input.value = buildTriagePrompt(sent); // fixed wording: nothing from the page may pose as the user
+    if (total > sent.length) flash(`${sent.length} of ${total} problems attached — ${total - sent.length} remaining.`);
+    input.focus();
+  });
 }
 
 async function shootRegion() {
@@ -1703,7 +1774,9 @@ function send() {
   const text = input.value.trim();
   if (state.busy || (!text && !state.drafts.length)) return;
   const captures = state.drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
+  const triageRefs = state.drafts.flatMap((d) => d.triageRefs ?? []);
   if (!post({ t: 'prompt', text, captures })) return flash('Not connected to the hub.');
+  triage.markSent(triageRefs);
   clearLastInsertion();
   input.value = '';
   state.drafts = [];
