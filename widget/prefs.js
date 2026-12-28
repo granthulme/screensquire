@@ -2,6 +2,7 @@
 export const ACTIONS = {
   screen: 'Screenshot',
   region: 'Region screenshot',
+  pick: 'Pick element',
   clip: 'Start or stop a clip',
   dictate: 'Start or stop voice dictation',
   chat: 'Open or close the chat',
@@ -14,7 +15,7 @@ export const DEFAULT_PREFS = {
   theme: 'system',
   send: 'Enter',
   newline: 'Shift+Enter',
-  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
+  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
   cleanupModels: {},
 };
 
@@ -32,6 +33,10 @@ export function cleanPrefs(raw) {
   for (const id of Object.keys(ACTIONS)) {
     const combo = raw?.keys?.[id];
     if (combo === '' || (typeof combo === 'string' && COMBO.test(combo))) out.keys[id] = combo;
+  }
+  // An action newer than the saved file must not take over a combination the user already gave to another.
+  for (const id of Object.keys(ACTIONS)) {
+    if (raw?.keys?.[id] === undefined && Object.keys(ACTIONS).some((k) => k !== id && out.keys[k] === DEFAULT_PREFS.keys[id])) out.keys[id] = '';
   }
   if (raw?.cleanupModels && typeof raw.cleanupModels === 'object' && !Array.isArray(raw.cleanupModels)) {
     let count = 0;

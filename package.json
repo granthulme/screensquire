@@ -40,7 +40,8 @@
   ],
   "scripts": {
     "start": "node bin/cli.js",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node --test test/e2e/*.test.js"
   },
   "dependencies": {
     "modern-screenshot": "^4.7.0",
@@ -53,5 +54,8 @@
     "vite": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1"
   }
 }

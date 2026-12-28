@@ -58,8 +58,9 @@ function toCanvas(source, width, height) {
   return canvas;
 }
 
-export async function grab({ hide }) {
-  if (!isSharing()) return { canvas: await frameFromPage(), matchesPage: true };
+// `pageOnly` draws the page even while something is shared.
+export async function grab({ hide, pageOnly = false }) {
+  if (pageOnly || !isSharing()) return { canvas: await frameFromPage(), matchesPage: true };
   const restore = hide();
   try {
     await settle();
