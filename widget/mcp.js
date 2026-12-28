@@ -344,7 +344,8 @@ export async function executeMcpTool({
       ...(g.url && { url: g.url }),
       ...(g.method && { method: g.method }),
       ...(g.status != null && { status: g.status }),
-      ...(g.at && { at: g.at }),
+      ...(g.error && { error: g.error }),
+      ...(g.latestAt && { latestAt: g.latestAt }),
     }));
     const out = { page: pageInfo(pageId), activeProblems };
     if (args.includeConsole || args.includeNetwork) {

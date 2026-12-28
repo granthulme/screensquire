@@ -260,6 +260,7 @@ const syncHubClock = (serverNow) => {
 };
 const cancelledMcpReqs = new Set();
 let chatJoined = false;
+let joinRequested = false;
 let mcpSheet = null;
 let lastPresenceProbeAt = 0;
 let presenceProbing = false;
@@ -633,8 +634,10 @@ async function initPresence({ force = false } = {}) {
 async function connect({ join = true } = {}) {
   if (ws) {
     if (join) {
-      if (ws.readyState === 1 && !chatJoined) post({ t: 'joinChat', chat: state.chat });
-      else if (ws.pendingJoin === false) ws.pendingJoin = true;
+      if (ws.readyState === 1 && !chatJoined && !joinRequested) {
+        joinRequested = true;
+        post({ t: 'joinChat', chat: state.chat });
+      } else if (ws.pendingJoin === false) ws.pendingJoin = true;
     }
     return;
   }
@@ -653,6 +656,7 @@ async function connect({ join = true } = {}) {
   const socket = (ws = new WebSocket(url));
   socket.onopen = () => {
     const joinNow = Boolean(shouldJoin || !main.hidden || companion);
+    if (joinNow) joinRequested = true;
     socket.send(
       JSON.stringify({
         t: 'hello',
@@ -666,6 +670,7 @@ async function connect({ join = true } = {}) {
   socket.onclose = (e) => {
     ws = null;
     chatJoined = false;
+    joinRequested = false;
     state.ready = false;
     for (const reqId of pendingSourceReqs.keys()) settleSourceReq(reqId, null);
     if (sheet?.go.disabled) sheet.done('The connection was lost. Check the branch and log before trying again.');
@@ -753,7 +758,10 @@ function receive(m) {
     if (typeof m.pageId === 'string' && m.pageId) pageId = m.pageId;
     syncHubClock(m.serverNow);
     if (m.mcp !== undefined) state.mcp = m.mcp;
-    if (!main.hidden && !chatJoined) post({ t: 'joinChat', chat: state.chat });
+    if (!main.hidden && !chatJoined && !joinRequested) {
+      joinRequested = true;
+      post({ t: 'joinChat', chat: state.chat });
+    }
     settings?.draw();
     mcpSheet?.draw();
   } else if (m.t === 'mcp') {
@@ -804,6 +812,7 @@ function receive(m) {
     );
   } else if (m.t === 'chat') {
     chatJoined = true;
+    joinRequested = false;
     if (typeof m.pageId === 'string' && m.pageId) pageId = m.pageId;
     syncHubClock(m.serverNow);
     const switched = state.chat && state.chat !== m.id;
@@ -2892,19 +2901,27 @@ function openMcpSetup() {
     draw: () => {
       const mcp = mcpStateOrDefault();
       const endpoint = mcp.endpoint ?? new URL('mcp', BASE).href;
+      let remoteEndpoint = false;
+      try {
+        const hostName = new URL(endpoint).hostname.toLowerCase();
+        remoteEndpoint = hostName !== '127.0.0.1' && hostName !== 'localhost' && !hostName.endsWith('.localhost') && hostName !== '[::1]';
+      } catch {
+        remoteEndpoint = false;
+      }
+      const stdioArgs = ['-y', 'screensquire', 'mcp', '--url', endpoint, ...(remoteEndpoint ? ['--allow-remote'] : [])];
       const stdioJson = JSON.stringify(
         {
           mcpServers: {
             screensquire: {
               command: 'npx',
-              args: ['-y', 'screensquire', 'mcp', '--url', endpoint],
+              args: stdioArgs,
             },
           },
         },
         null,
         2,
       );
-      const claudeCmd = `claude mcp add screensquire -- npx -y screensquire mcp --url ${endpoint}`;
+      const claudeCmd = `claude mcp add screensquire -- npx ${stdioArgs.join(' ')}`;
       const httpJson = JSON.stringify(
         {
           mcpServers: {
@@ -2953,6 +2970,7 @@ function openMcpSetup() {
         ),
         ...(transport === 'stdio'
           ? [
+              ...(remoteEndpoint ? [h('small', { style: 'color:var(--dim)', textContent: 'Non-loopback hub address detected — --allow-remote is included for the stdio bridge.' })] : []),
               makeCopySnippet('.mcp.json (no secrets stored)', stdioJson, 'Copy JSON'),
               makeCopySnippet('Claude Code CLI', claudeCmd, 'Copy command'),
             ]

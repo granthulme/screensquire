@@ -954,3 +954,130 @@ test('prompt summarise() tags by: "agent" actions with [agent]', () => {
   assert.match(text, /- \[agent\] click #save "Save"/);
   assert.match(text, /- \[agent\] navigate http:\/\/127\.0\.0\.1\/settings/);
 });
+
+test('both tabs reloading, chat-scoped x-screensquire-chat routing, immediate queued restriction, and non-loopback --allow-remote', async () => {
+  const dir = makeTmp();
+  const prefsPath = path.join(dir, 'cfg/preferences.json');
+  const mcpPath = path.join(dir, 'cfg/mcp.json');
+  const logFile = path.join(dir, 'mcp-remote-log.json');
+  let hub;
+  let remoteHub;
+  try {
+    writeUserMcp(mcpPath, { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
+    hub = await startHub({ config: fakeConfig(dir), token: 'tok', prefsFile: prefsPath, mcpReconnectGraceMs: 800, mcpCallBudgetMs: 1500 });
+    const mcpUrl = `${hub.url}/mcp`;
+    const wsUrl = `${hub.url.replace('http', 'ws')}/ws`;
+
+    // 1. Both Tab A and Tab B reloading simultaneously: write refuses listing both; read waits for most recently active tab (Tab A)
+    const tabA = await openWs(wsUrl, { t: 'hello', token: 'tok', join: false, page: { pageId: 'rel-a', url: 'http://127.0.0.1/a', title: 'A', visible: true, focused: true, mcp: 1 } });
+    await tabA.waitFor((m) => m.t === 'presence');
+    const tabB = await openWs(wsUrl, { t: 'hello', token: 'tok', join: false, page: { pageId: 'rel-b', url: 'http://127.0.0.1/b', title: 'B', visible: true, focused: false, mcp: 1 } });
+    await tabB.waitFor((m) => m.t === 'presence');
+    await Promise.all([tabA.close(), tabB.close()]);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const writeBoth = await postMcp(mcpUrl, 'tok', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'scroll_page', arguments: { to: 'top' } } });
+    assert.equal(writeBoth.json.result.isError, true);
+    assert.match(writeBoth.json.result.content[0].text, /rel-a/);
+    assert.match(writeBoth.json.result.content[0].text, /rel-b/);
+
+    // Read call waits for most recently active reloading tab (rel-a) to reconnect
+    const readPromise = postMcp(mcpUrl, 'tok', { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_page_context', arguments: {} } });
+    await new Promise((r) => setTimeout(r, 60));
+    const tabAReborn = await openWs(
+      wsUrl,
+      { t: 'hello', token: 'tok', join: false, page: { pageId: 'rel-a', url: 'http://127.0.0.1/a', title: 'A', visible: true, focused: true, mcp: 1 } },
+      {
+        autoReply: () => ({
+          ok: true,
+          result: {
+            page: { pageId: 'rel-a', url: 'http://127.0.0.1/a', title: 'A', visible: true, visibilityState: 'visible' },
+            viewport: { width: 800, height: 600 },
+            counts: { consoleErrors: 0, consoleWarnings: 0, failedRequests: 0, activeProblems: 0 },
+            recentActions: [],
+          },
+        }),
+      },
+    );
+    const readRes = await readPromise;
+    assert.equal(readRes.json.result.isError, undefined);
+    assert.equal(JSON.parse(readRes.json.result.content[0].text).page.pageId, 'rel-a');
+
+    // Wait for rel-b grace to expire
+    await new Promise((r) => setTimeout(r, 850));
+
+    // 2. Chat-scoped routing via x-screensquire-chat when chat's own tab closed: read falls back, write refuses
+    const chatTab = await openWs(wsUrl, { t: 'hello', token: 'tok', page: { pageId: 'chat-own', url: 'http://127.0.0.1/chat', title: 'ChatTab', visible: true, mcp: 1 } });
+    const chatSnap = await chatTab.waitFor((m) => m.t === 'chat');
+    const chatId = chatSnap.id;
+    await chatTab.close();
+    // Wait for chat-own reconnect grace to expire so only rel-a remains
+    await new Promise((r) => setTimeout(r, 850));
+
+    const chatRead = await postMcp(
+      mcpUrl,
+      'tok',
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_page_context', arguments: {} } },
+      { 'x-screensquire-chat': chatId },
+    );
+    assert.equal(chatRead.json.result.isError, undefined, 'read tool falls back to another tab when chat tab closed');
+    assert.equal(JSON.parse(chatRead.json.result.content[0].text).page.pageId, 'rel-a');
+
+    const chatWrite = await postMcp(
+      mcpUrl,
+      'tok',
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'scroll_page', arguments: { to: 'top' } } },
+      { 'x-screensquire-chat': chatId },
+    );
+    assert.equal(chatWrite.json.result.isError, true, 'write tool refuses when chat tab closed');
+    assert.match(chatWrite.json.result.content[0].text, /rel-a/);
+
+    // 3. Switching MCP Off while a 2nd interactive call is queued prevents the queued call from dispatching
+    let dispatches = 0;
+    const queueTab = await openWs(
+      wsUrl,
+      { t: 'hello', token: 'tok', join: false, page: { pageId: 'q-off', url: 'http://127.0.0.1/q', mcp: 1 } },
+      {
+        autoReply: async () => {
+          dispatches++;
+          await new Promise((r) => setTimeout(r, 150));
+          return {
+            ok: true,
+            result: { ok: true, target: 'window', scrollX: 0, scrollY: 10, scrollWidth: 800, scrollHeight: 1200, clientWidth: 800, clientHeight: 600, page: { pageId: 'q-off', url: 'http://127.0.0.1/q', title: 'Q', visible: true, visibilityState: 'visible' } },
+          };
+        },
+      },
+    );
+    await queueTab.waitFor((m) => m.t === 'presence');
+    const q1 = postMcp(mcpUrl, 'tok', { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'scroll_page', arguments: { pageId: 'q-off', to: 'bottom' } } });
+    const q2 = postMcp(mcpUrl, 'tok', { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'scroll_page', arguments: { pageId: 'q-off', to: 'top' } } });
+    await new Promise((r) => setTimeout(r, 30));
+    writeUserMcp(mcpPath, { mode: 'off', autoAttach: false, tools: { ...OFF_MCP_TOOLS } });
+    const [r1, r2] = await Promise.all([q1, q2]);
+    assert.equal(r1.json.result.isError, undefined);
+    assert.equal(r2.json.result.isError, true);
+    assert.match(r2.json.result.content[0].text, /disabled/i);
+    assert.equal(dispatches, 1, 'queued call must not dispatch after MCP was switched Off');
+    await queueTab.close();
+    await tabAReborn.close();
+
+    // 4. Non-loopback advertised hub URL appends --allow-remote to ACP stdio fallback args
+    writeUserMcp(mcpPath, { mode: 'read-only', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
+    remoteHub = await startHub({
+      config: fakeConfig(dir, { fakeAgent: { env: { FAKE_AGENT_MCP_LOG_FILE: logFile } } }),
+      token: 'rem-tok',
+      prefsFile: prefsPath,
+      getHubUrl: () => 'http://192.168.1.50:4747',
+    });
+    const rc = await openWs(`${remoteHub.url.replace('http', 'ws')}/ws`, { t: 'hello', token: 'rem-tok' });
+    await rc.waitFor((m) => m.t === 'status' && m.ready === true);
+    const remLog = JSON.parse(readFileSync(logFile, 'utf8'));
+    assert.equal(remLog.mcpServers[0].name, 'screensquire-live');
+    assert.ok(remLog.mcpServers[0].args.includes('--allow-remote'), 'non-loopback stdio auto-attach must include --allow-remote');
+    await rc.close();
+  } finally {
+    await hub?.close();
+    await remoteHub?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

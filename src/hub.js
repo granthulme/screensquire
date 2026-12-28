@@ -684,6 +684,18 @@ export function createHub(options = {}) {
     }
 
     const executeOnTarget = async () => {
+      const checkFreshTools = () => {
+        const fresh = getEffectiveMcp();
+        if (!fresh.effectiveTools.includes(tool)) {
+          throw new Error(
+            fresh.enabled
+              ? `Tool "${tool}" is disabled by current ScreenSquire MCP settings. Enable it in Settings → MCP server.`
+              : 'ScreenSquire MCP server is disabled in Settings (or restricted by project config). Enable it in Settings → MCP server.',
+          );
+        }
+        return fresh.effectiveTools;
+      };
+      let freshTools = checkFreshTools();
       let ws = findLiveSocketByPageId(targetPageId) ?? targetWs;
       if (ws.readyState !== 1) {
         if (tier === 'write') {
@@ -692,13 +704,14 @@ export function createHub(options = {}) {
         const reconnected = await waitForReconnect(targetPageId, Math.min(mcpReconnectGraceMs, Math.max(0, rem())));
         if (!reconnected) throw new Error('Target page disconnected before running tool.');
         ws = reconnected;
+        freshTools = checkFreshTools();
       }
 
       if (tool === 'navigate_page') {
         const metaBefore = socketMeta.get(ws);
         const fromUrl = metaBefore?.url ?? '';
         const navWaitPromise = waitForTabNavigation(targetPageId, fromUrl, args.action, Math.min(mcpReconnectGraceMs, Math.max(0, rem())));
-        const res = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+        const res = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools: freshTools, callDeadline });
         if (!res?.navigating) return res;
         const settledPage = await navWaitPromise;
         if (settledPage) {
@@ -713,7 +726,7 @@ export function createHub(options = {}) {
       }
 
       try {
-        const result = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+        const result = await sendMcpCallToSocket(ws, targetPageId, { tool, args, tier, effectiveTools: freshTools, callDeadline });
         if (tool === 'get_page_context' && !pageId && !chatId && candidates.length > 1) {
           const others = briefCandidates(getMcpCandidates().filter((c) => c.pageId !== targetPageId));
           if (others.length) result.otherPages = others;
@@ -728,7 +741,8 @@ export function createHub(options = {}) {
           const waitMs = Math.min(mcpReconnectGraceMs, Math.max(0, rem()));
           const reconnected = await waitForReconnect(targetPageId, waitMs);
           if (reconnected && reconnected.readyState === 1 && rem() > 50) {
-            const retryResult = await sendMcpCallToSocket(reconnected, targetPageId, { tool, args, tier, effectiveTools, callDeadline });
+            const retryTools = checkFreshTools();
+            const retryResult = await sendMcpCallToSocket(reconnected, targetPageId, { tool, args, tier, effectiveTools: retryTools, callDeadline });
             if (tool === 'get_page_context' && !pageId && !chatId && candidates.length > 1) {
               const others = briefCandidates(getMcpCandidates().filter((c) => c.pageId !== targetPageId));
               if (others.length) retryResult.otherPages = others;
@@ -804,11 +818,17 @@ export function createHub(options = {}) {
       options.token === undefined && existsSync(tokenFile())
         ? [{ name: 'SCREENSQUIRE_TOKEN_FILE', value: tokenFile() }]
         : [{ name: 'SCREENSQUIRE_TOKEN', value: token }];
+    let remoteEndpoint = false;
+    try {
+      remoteEndpoint = !isLoopback(new URL(endpoint).hostname.toLowerCase());
+    } catch {
+      remoteEndpoint = false;
+    }
     return [
       {
         name: 'screensquire-live',
         command: process.execPath,
-        args: [CLI_PATH, 'mcp', '--url', endpoint, '--chat', chatId],
+        args: [CLI_PATH, 'mcp', '--url', endpoint, '--chat', chatId, ...(remoteEndpoint ? ['--allow-remote'] : [])],
         env,
       },
     ];

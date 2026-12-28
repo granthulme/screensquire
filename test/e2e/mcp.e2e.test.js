@@ -236,9 +236,20 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       getHubUrl: () => baseUrl,
       mcpReconnectGraceMs: 4000,
     });
+    let slowAssetDelayMs = 0;
     server = http.createServer((req, res) => {
       const { pathname } = new URL(req.url, 'http://x');
       if (pathname.startsWith('/__screensquire/')) return hub.handle(req, res);
+      if (pathname === '/slow-capture-asset.svg') {
+        const delay = slowAssetDelayMs;
+        slowAssetDelayMs = 0;
+        const send = () => {
+          res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'no-store' });
+          res.end('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="green"/></svg>');
+        };
+        if (delay > 0) return setTimeout(send, delay);
+        return send();
+      }
       if (pathname === '/page2') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(PAGE2_HTML);
@@ -246,6 +257,7 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(PAGE_HTML);
     });
+    hub.__setSlowAssetDelay = (ms) => { slowAssetDelayMs = ms; };
     server.on('upgrade', (req, socket, head) => hub.upgrade(req, socket, head) || socket.destroy());
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     origin = `http://127.0.0.1:${server.address().port}`;
@@ -513,10 +525,12 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       assert.equal(qShadow.elements.length, 1);
       assert.equal(qShadow.elements[0].selectorSteps.length, 2, 'shadow path should have host + inner step');
 
-      // get_runtime_problems captures console error
+      // get_runtime_problems captures console error with latestAt timestamp
       await page.evaluate(() => console.error('E2E runtime boom'));
       const probs = parseToolJson(await callTool(origin, 'get_runtime_problems', { pageId: pid, includeConsole: true }));
-      assert.ok(probs.activeProblems.some((p) => p.summary.includes('E2E runtime boom')));
+      const boomProb = probs.activeProblems.find((p) => p.summary.includes('E2E runtime boom'));
+      assert.ok(boomProb);
+      assert.equal(typeof boomProb.latestAt, 'string', 'triage problem must include latestAt');
 
       // HiDPI 2x capture_screenshot of #green-box -> exact green pixel & 2x dimensions
       const shot = await callTool(origin, 'capture_screenshot', { pageId: pid, target: 'element', selector: '#green-box' });
@@ -545,24 +559,58 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       assert.equal(qBulk.scanLimited, true);
 
       // Activation-safe capture priority with stubbed getDisplayMedia:
-      // Transient InvalidStateError must NOT disable future getDisplayMedia calls, and getDisplayMedia must run BEFORE waiting for an in-flight MCP capture.
+      // 1) Transient InvalidStateError must NOT permanently disable getDisplayMedia.
+      // 2) With an MCP capture in flight and a 2nd queued, clicking Screen invokes getDisplayMedia BEFORE the 1st MCP capture completes,
+      //    and finishes the user capture ahead of the 2nd queued MCP capture.
+      // 3) Opening a ScreenSquire overlay aborts a queued MCP capture.
       await page.locator('[data-screensquire] .fab').click();
       await page.evaluate(() => {
         window.__gdmCalls = [];
+        window.__events = [];
         navigator.mediaDevices = navigator.mediaDevices || {};
         navigator.mediaDevices.getDisplayMedia = async () => {
           window.__gdmCalls.push(Date.now());
-          const err = new DOMException('transient', 'InvalidStateError');
-          throw err;
+          window.__events.push('gdm');
+          throw new DOMException('transient', 'InvalidStateError');
         };
       });
       await page.locator('[data-screensquire] button.tool-btn', { hasText: 'Screen' }).click();
       await waitUntil(async () => (await page.locator('[data-screensquire] .chip').count()) === 1);
-      // Click Screen a second time -> getDisplayMedia MUST be called again because InvalidStateError did not set declined=true!
+
+      // Add a tiny no-store SVG asset and arm a 400ms server delay on the next fetch so mcpShot1 stays genuinely in-flight asynchronously
+      await page.evaluate(async () => {
+        const img = document.createElement('img');
+        img.src = '/slow-capture-asset.svg';
+        img.width = 10;
+        img.height = 10;
+        document.body.append(img);
+        await img.decode();
+      });
+      hub.__setSlowAssetDelay(400);
+
+      // Kick off two concurrent MCP captures (1st held async for 400ms) and immediately click Screen!
+      const mcpShot1 = callTool(origin, 'capture_screenshot', { pageId: pid, target: 'viewport' }, 101).then((r) => ({ kind: 'mcp1', at: Date.now(), r }));
+      const mcpShot2 = callTool(origin, 'capture_screenshot', { pageId: pid, target: 'viewport' }, 102).then((r) => ({ kind: 'mcp2', at: Date.now(), r }));
+      await new Promise((r) => setTimeout(r, 80));
+      const clickAt = Date.now();
       await page.locator('[data-screensquire] button.tool-btn', { hasText: 'Screen' }).click();
       await waitUntil(async () => (await page.locator('[data-screensquire] .chip').count()) === 2);
-      const gdmCount = await page.evaluate(() => window.__gdmCalls.length);
-      assert.equal(gdmCount, 2, 'InvalidStateError must not permanently disable getDisplayMedia');
+      const userDoneAt = Date.now();
+      const [s1, s2] = await Promise.all([mcpShot1, mcpShot2]);
+      assert.equal(s1.r.isError, undefined);
+      assert.equal(s2.r.isError, undefined);
+      const gdmCalls = await page.evaluate(() => window.__gdmCalls);
+      assert.equal(gdmCalls.length, 2, 'InvalidStateError must not permanently disable getDisplayMedia');
+      assert.ok(gdmCalls[1] >= clickAt - 10 && gdmCalls[1] < s1.at, `getDisplayMedia (${gdmCalls[1]}) must fire while 1st MCP capture (${s1.at}) is still in flight`);
+      assert.ok(userDoneAt <= s2.at + 50, `user capture (${userDoneAt}) should complete ahead of 2nd queued MCP capture (${s2.at})`);
+
+      // Overlay abort: open Element Picker overlay while requesting capture_screenshot -> rejected while overlay is active
+      await page.locator('[data-screensquire] button.tool-btn', { hasText: 'Pick' }).click();
+      await waitUntil(async () => (await page.locator('[data-screensquire] .el-picker-shield').count()) > 0);
+      const overlayShot = await callTool(origin, 'capture_screenshot', { pageId: pid, target: 'viewport' }, 103);
+      assert.equal(overlayShot.isError, true);
+      assert.match(overlayShot.content[0].text, /overlay is active/i);
+      await page.keyboard.press('Escape');
     } finally {
       await ctx.close();
     }
@@ -810,7 +858,7 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       assert.ok(crossPage.url().startsWith(origin), 'must not have navigated back to cross-origin page');
       await crossPage.close();
 
-      // Background tab test: bring a second tab to front and mark `page` hidden (headless Chromium keeps separate targets visible)
+      // Simulated background-tab metadata & tools (headless Chromium keeps separate targets visible, so visibilityState is overridden here)
       const frontTab = await ctx.newPage();
       await frontTab.goto('about:blank');
       await frontTab.bringToFront();
@@ -825,6 +873,9 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
 
       const bgCtx = parseToolJson(await callTool(origin, 'get_page_context', { pageId: pid }));
       assert.equal(bgCtx.page.visibilityState, 'hidden');
+      const bgInteract = parseToolJson(await callTool(origin, 'interact_element', { pageId: pid, action: 'focus', selector: '#green-box' }));
+      assert.equal(bgInteract.ok, true);
+      assert.equal(bgInteract.page.visibilityState, 'hidden');
       const bgScroll = parseToolJson(await callTool(origin, 'scroll_page', { pageId: pid, y: 120 }));
       assert.equal(bgScroll.ok, true);
       const bgShot = await callTool(origin, 'capture_screenshot', { pageId: pid, target: 'viewport' });
