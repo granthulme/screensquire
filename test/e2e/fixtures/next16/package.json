@@ -1,0 +1,16 @@
+{
+  "name": "screensquire-fixture-next16",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "next": "^16",
+    "react": "^19",
+    "react-dom": "^19",
+    "screensquire": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19",
+    "typescript": "^5.8.0"
+  }
+}

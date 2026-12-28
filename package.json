@@ -29,6 +29,14 @@
       "types": "./src/vite.d.ts",
       "default": "./src/vite.js"
     },
+    "./next": {
+      "types": "./src/next.d.ts",
+      "default": "./src/next.js"
+    },
+    "./next/script": {
+      "types": "./src/next-script.d.ts",
+      "default": "./src/next-script.js"
+    },
     ".": "./src/hub.js",
     "./widget": "./widget/widget.js"
   },
@@ -51,14 +59,23 @@
     "ws": "^8.23.4"
   },
   "peerDependencies": {
+    "next": ">=15 <17",
+    "react": ">=18",
     "vite": ">=5"
   },
   "peerDependenciesMeta": {
+    "next": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
     "vite": {
       "optional": true
     }
   },
   "devDependencies": {
+    "@types/react": "^19",
     "@vitejs/plugin-react": "^6.4.0",
     "playwright": "^1.66.1",
     "react": "^19.3.1",

@@ -2,13 +2,15 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { CONFIG_FILE, loadConfig, loadToken } from '../src/config.js';
+import { CONFIG_FILE, formatHost, loadConfig, loadToken } from '../src/config.js';
 import { startHub } from '../src/hub.js';
 import { runMcpStdio } from '../src/mcp-stdio.js';
+import { PROXY_BASE, startDevProxy } from '../src/proxy.js';
 
 const HELP = `screensquire [command] [options]
 
   start            Start the hub for the project in this folder (default)
+  proxy <target>   Put ScreenSquire in front of a running dev server: a port such as 3000, or its URL
   init             Write ${CONFIG_FILE} here
   shot             Tell the open chat to take a screenshot (bind it to a keyboard shortcut)
   clip             Start or stop a clip in the open chat
@@ -18,7 +20,12 @@ const HELP = `screensquire [command] [options]
   --agent <name>   claude, antigravity, codex, opencode or a custom one
   --model <id>     Model for that agent
   --port <n>       Default 4747
+  --host <addr>    Address to listen on, default 127.0.0.1
   --cwd <dir>      Project folder, default the current one
+  --next-dist-dir <dir>
+                   Next.js \`distDir\` for \`start\` and \`proxy\`, default .next
+  --allow-remote-target
+                   Allow a non-loopback <target> in \`screensquire proxy\`
   --url <url>      MCP endpoint URL for \`screensquire mcp\`
   --chat <id>      Optional chat ID to prefer for \`screensquire mcp\`
   --allow-remote   Allow non-loopback --url in \`screensquire mcp\``;
@@ -29,21 +36,24 @@ const { values, positionals } = parseArgs({
     agent: { type: 'string' },
     model: { type: 'string' },
     port: { type: 'string' },
+    host: { type: 'string' },
     cwd: { type: 'string' },
     url: { type: 'string' },
     chat: { type: 'string' },
+    'next-dist-dir': { type: 'string' },
     'allow-remote': { type: 'boolean' },
+    'allow-remote-target': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
 const command = positionals[0] ?? 'start';
 const cwd = path.resolve(values.cwd ?? '.');
-const load = () => loadConfig(cwd, { agent: values.agent, model: values.model, port: values.port && Number(values.port) });
-
-function formatHost(host) {
-  if (!host || host === '0.0.0.0') return '127.0.0.1';
-  if (host === '::' || host === '::1') return '[::1]';
-  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+const load = () => loadConfig(cwd, { agent: values.agent, model: values.model, host: values.host, port: values.port && Number(values.port) });
+const describeAgent = ({ agent, agents, autoAgent }) =>
+  `${agents[agent].label}${autoAgent ? ` (auto-selected because "${autoAgent.from}" is not installed)` : ''}`;
+function stopOnSignal(running) {
+  const stop = () => running.close().then(() => process.exit(0));
+  process.on('SIGINT', stop).on('SIGTERM', stop);
 }
 
 function readBridgeToken() {
@@ -82,20 +92,33 @@ async function main() {
     if (!res.ok) throw new Error((await res.json()).error);
     return;
   }
+  if (command === 'proxy') {
+    const target = positionals[1];
+    if (!target) throw new Error('Usage: screensquire proxy <target>, where <target> is the port or URL of your running dev server, such as 3000 or http://localhost:3000');
+    const proxy = await startDevProxy({
+      config: load(),
+      target,
+      allowRemoteTarget: Boolean(values['allow-remote-target']),
+      nextDistDir: values['next-dist-dir'],
+    });
+    console.log(`ScreenSquire dev proxy is running for ${cwd}
+Agent: ${describeAgent(proxy.config)}
+Open your app at: ${proxy.openUrl}
+Proxying to:      ${proxy.targetUrl}
+MCP endpoint:     ${proxy.url}${PROXY_BASE}/mcp`);
+    return stopOnSignal(proxy);
+  }
   if (command !== 'start') throw new Error(`Unknown command "${command}"\n\n${HELP}`);
-  const hub = await startHub({ config: load() });
-  const agentLabel = hub.config.agents[hub.config.agent].label;
-  const autoNote = hub.config.autoAgent ? ` (auto-selected because "${hub.config.autoAgent.from}" is not installed)` : '';
+  const hub = await startHub({ config: load(), nextDistDir: values['next-dist-dir'] });
   console.log(`ScreenSquire is running for ${cwd}
-Agent: ${agentLabel}${autoNote}
+Agent: ${describeAgent(hub.config)}
 
 Web app, add to your development page:
   <script type="module" src="${hub.url}/widget.js"></script>
 
 Game, desktop app or emulator, open this in Chrome:
   ${hub.url}/`);
-  const stop = () => hub.close().then(() => process.exit(0));
-  process.on('SIGINT', stop).on('SIGTERM', stop);
+  stopOnSignal(hub);
 }
 
 main().catch((err) => {

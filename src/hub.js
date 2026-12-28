@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -27,6 +27,7 @@ import {
   loadToken,
   mcpFile,
   prefsFile,
+  projectFingerprint,
   publicDictation,
   readPrefs,
   readUserDictation,
@@ -76,6 +77,7 @@ const OWNER_LEASE_MS = 24 * HOURLY_MS;
 const CHAT_ID = /^[0-9a-f-]{36}$/;
 const FILES = {
   '/widget.js': new URL('../widget/widget.js', import.meta.url),
+  '/app.js': new URL('../widget/app.js', import.meta.url),
   '/context.js': new URL('../widget/context.js', import.meta.url),
   '/capture.js': new URL('../widget/capture.js', import.meta.url),
   '/dom.js': new URL('../widget/dom.js', import.meta.url),
@@ -95,14 +97,14 @@ const FILES = {
 };
 const COMPANION = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScreenSquire</title><style>html{color-scheme:light dark}body{margin:0}</style><body><script type="module" src="widget.js" data-companion></script></body></html>`;
 
-const hostname = (host) => {
+export const hostname = (host) => {
   try {
     return new URL(`http://${host}`).hostname;
   } catch {
     return '';
   }
 };
-const isLoopback = (name) => name === 'localhost' || name.endsWith('.localhost') || name === '127.0.0.1' || name === '[::1]';
+export const isLoopback = (name) => name === 'localhost' || name.endsWith('.localhost') || name === '127.0.0.1' || name === '[::1]';
 
 export function formatHostForUrl(addr) {
   if (!addr || typeof addr === 'string') return '127.0.0.1';
@@ -151,7 +153,7 @@ export function createHub(options = {}) {
   };
   const installedCache = options.installedCache ?? {}; // { ttlMs, now }: how long the list of installed agents is kept
   const getEffectiveDictation = () => resolveEffectiveDictation(config, dictationAt);
-  const sourceResolver = createSourceResolver({ cwd: config.cwd, viteServer: options.viteServer ?? null });
+  const sourceResolver = createSourceResolver({ cwd: config.cwd, viteServer: options.viteServer ?? null, nextDistDir: options.nextDistDir ?? '.next' });
   const resolveContext = options.resolveContext ?? ((context) => sourceResolver.resolveContext(context));
   const chats = new Map();
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
@@ -367,11 +369,11 @@ export function createHub(options = {}) {
   // Host stops DNS rebinding. Origin stops other websites. Native clients send no Origin and rely on the token.
   const allowed = (req) => knownHost(hostname(req.headers.host)) && (!req.headers.origin || knownHost(originHost(req)));
   // Only a page on this machine, not arriving through a proxy or tunnel, gets the token without pairing.
-  const isLocalPage = (req) =>
+  const isDirectLocal = (req) =>
     ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) &&
     isLoopback(hostname(req.headers.host)) &&
-    isLoopback(originHost(req)) &&
     !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'cf-connecting-ip', 'x-real-ip'].some((h) => req.headers[h]);
+  const isLocalPage = (req) => isDirectLocal(req) && isLoopback(originHost(req));
 
   const broadcastChat = (msg) => {
     const live = [...chatSockets].filter((ws) => ws.readyState === 1);
@@ -1011,6 +1013,7 @@ export function createHub(options = {}) {
     return {
       version: PACKAGE_VERSION,
       node: process.version,
+      cwdHash: projectFingerprint(config.cwd),
       agent: config.agent,
       agents: Object.entries(config.agents).map(([id, spec]) => ({ id, label: spec.label, installed: installed.includes(id) })),
       git: repo ? { branch: repo.branch, dirty: repo.files.length, github: repo.github ?? null } : null,
@@ -1105,6 +1108,15 @@ export function createHub(options = {}) {
       }
       res.writeHead(result.status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(result.body));
+    }
+    // Proves to another local process that this hub has the user's token and serves that project. Neither side reveals the token.
+    if (route === '/api/identify') {
+      if (req.method !== 'GET' || req.headers.origin || !isDirectLocal(req)) return reply(403, { error: 'Local programs only' });
+      const nonce = new URL(req.url, 'http://x').searchParams.get('nonce') ?? '';
+      if (!/^[0-9a-f]{32,64}$/.test(nonce)) return reply(400, { error: 'Invalid nonce' });
+      const proof = createHmac('sha256', token).update(`${nonce}:${projectFingerprint(config.cwd)}`).digest('hex');
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ service: 'screensquire', proof }));
     }
     if (route === '/api/mcp/state') {
       if (req.method !== 'GET') return reply(405, { error: 'Use GET' });
@@ -1911,10 +1923,22 @@ export async function startHub(options = {}) {
   const hub = createHub({ ...options, getHubUrl: options.getHubUrl ?? (() => hubUrl) });
   const server = http.createServer((req, res) => hub.handle(req, res));
   server.on('upgrade', (req, socket, head) => hub.upgrade(req, socket, head) || socket.destroy());
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(hub.config.port, hub.config.host, resolve);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(hub.config.port, hub.config.host, resolve);
+    });
+  } catch (err) {
+    hub.close();
+    server.close();
+    throw err;
+  }
+  if (options.unref) server.unref();
+  const closeSync = () => {
+    hub.close();
+    server.closeAllConnections();
+    server.close();
+  };
   const addr = server.address();
   const port = addr.port;
   hubUrl = `http://${formatHostForUrl(addr)}:${port}`;
@@ -1922,6 +1946,7 @@ export async function startHub(options = {}) {
     ...hub,
     port,
     url: hubUrl,
+    closeSync, // for exit handlers
     close: () => {
       hub.close();
       server.closeAllConnections();

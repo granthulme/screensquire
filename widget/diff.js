@@ -1,5 +1,5 @@
 // Pure unified-diff hunk parser and safe inline hunk editor.
-// Shared between Node (src/git.js) and the browser widget (widget/widget.js).
+// Shared between Node (src/git.js) and the browser widget (widget/app.js).
 
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 

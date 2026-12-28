@@ -1,7 +1,8 @@
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import { DEFAULT_MCP, DEFAULT_MCP_TOOLS, MCP_MODES, MCP_TOOL_IDS, OFF_MCP, OFF_MCP_TOOLS, cleanPrefs, resolveEffectiveMcp } from '../widget/prefs.js';
 import { AGENTS, detectInstalledAgents } from './agents.js';
 
@@ -360,6 +361,58 @@ export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
     config.agent = installed[0];
   }
   return config;
+}
+
+// The address to reach a server that listens on `host`.
+export function formatHost(host) {
+  if (!host || host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::' || host === '::1') return '[::1]';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+// Identifies a project without giving away its path.
+export function projectFingerprint(cwd) {
+  const resolved = path.resolve(cwd);
+  let canonical = resolved;
+  try {
+    canonical = realpathSync(resolved);
+  } catch {
+    // the folder does not exist
+  }
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+export function readLocalEnv(envDir) {
+  try {
+    return parseEnv(readFileSync(path.join(envDir, '.env.local'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// SCREENSQUIRE in the shell or .env.local: 1 turns it on, 0 turns it off, whatever the project says.
+export function isPluginEnabled(optIn, localEnv, baseEnv = process.env) {
+  const choice = baseEnv.SCREENSQUIRE ?? localEnv.SCREENSQUIRE;
+  return choice ? !/^(0|false|off|no)$/i.test(choice) : !optIn;
+}
+
+export function mergeLocalEnv(envDir, baseEnv = process.env) {
+  const merged = { ...baseEnv };
+  for (const [k, v] of Object.entries(readLocalEnv(envDir))) {
+    if (k.startsWith('SCREENSQUIRE_STT_') && (merged[k] === undefined || merged[k] === '')) merged[k] = v;
+  }
+  return merged;
+}
+
+// Whether someone chose the port, in the options or the config file, rather than getting the default.
+export function hasExplicitPort(cwd, optionsPort) {
+  if (optionsPort !== undefined) return true;
+  try {
+    const raw = JSON.parse(readFileSync(path.join(cwd, CONFIG_FILE), 'utf8'));
+    return isPlainObject(raw) && Object.hasOwn(raw, 'port');
+  } catch {
+    return false;
+  }
 }
 
 // Per user, outside every repository.

@@ -4,16 +4,21 @@ ScreenSquire is an in-app AI coding assistant that lets a developer capture scre
 
 ## Architecture Overview
 
-Zero-build pure ESM (`"type": "module"`), targeting **Node >= 22** with minimal dependencies (`ws`, `modern-screenshot`, optional peer `vite`).
+Zero-build pure ESM (`"type": "module"`), targeting **Node >= 22** with minimal dependencies (`ws`, `modern-screenshot`, optional peers `vite`, `next` and `react`).
 
 ```
-bin/cli.js          CLI entrypoint (`start`, `init`, `shot`, `clip`, `token`, `mcp`)
+bin/cli.js          CLI entrypoint (`start`, `proxy <target>`, `init`, `shot`, `clip`, `token`, `mcp`; `--next-dist-dir` for `start` and `proxy`)
 src/
   hub.js            HTTP + WebSocket server, static widget asset serving, REST, MCP & WS API
   mcp.js            Zero-dependency MCP JSON-RPC 2.0 Streamable HTTP protocol engine, validation, enrichment & 64 KB serialization
   mcp-stdio.js      Concurrent stdio-to-Streamable-HTTP bridge (`screensquire mcp`) with loopback guard and TLS error classification
   vite.js           Vite dev-only plugin (mounts hub at `/__screensquire`, injects widget)
   vite.d.ts         Type declarations for `screensquire/vite`
+  proxy.js          Dev proxy for any dev server: hub at `/__screensquire`, byte-preserving streaming HTML injection, CSP relaxation, header rewriting, upgrade tunnels (`startDevProxy`)
+  next.js           Next.js 15/16 config wrapper, dev only (`withScreenSquire`, `closeNextHub`): one hub for all processes of `next dev`
+  next.d.ts         Type declarations for `screensquire/next`
+  next-script.js    `<ScreenSquire />` for server and client bundles; no Node imports, literal `process.env.*` expressions
+  next-script.d.ts  Type declarations for `screensquire/next/script`
   chat.js           Conversation state, ACP session lifecycle, per-turn git snapshots/diffs
   acp.js            Minimal ACP v1 JSON-RPC client over stdio (`AcpAgent`, `askOnce`)
   agents.js         Built-in ACP harness registry + PATH/executable detection (`getInstalledAgents`)
@@ -23,9 +28,10 @@ src/
   git.js            Branch switching, commit/push, git-tree turn snapshots, inline edits, safe revert
   history.js        `.screensquire/chats/` listing and search with mtime caching
   prompt.js         Prompt assembly with randomized data tags (`<app-data-*>`) against prompt injection
-  sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history) and local `.map` files (`createSourceResolver`)
+  sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history), local `.map` files and Next.js's build folder (`createSourceResolver`)
 widget/
-  widget.js         Shadow DOM UI (FAB, chat panel, history, diff/hunk editor, git sheets, settings, dictation)
+  widget.js         Loader: starts recording, then loads `app.js`, at most once per page and never in a frame of a proxied page (`data-proxy`)
+  app.js            Shadow DOM UI (FAB, chat panel, history, diff/hunk editor, git sheets, settings, dictation)
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
   context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + React/Vue fiber inspection + state collection
   triage.js         Runtime problem grouping (`problemSignature`, `createProblemStore`), FAB error badge + diagnostics strip with "Attach & fix" (`createTriage`)
@@ -46,7 +52,7 @@ test/
 ## Key Invariants & Guardrails
 
 - **Static widget assets**: Every browser module/image served by the hub must be explicitly listed in `FILES` in `src/hub.js` and included via `"files"` in `package.json` (`bin`, `src`, `widget`).
-- **Shadow DOM & XSS safety**: `widget/widget.js` mounts inside an open Shadow DOM (`[data-screensquire]`) and builds all DOM nodes via `h(...)` using `textContent` — never `innerHTML` with untrusted/agent text.
+- **Shadow DOM & XSS safety**: `widget/app.js` (loaded by `widget/widget.js`) mounts inside an open Shadow DOM (`[data-screensquire]`) and builds all DOM nodes via `h(...)` using `textContent` — never `innerHTML` with untrusted/agent text.
 - **Theme & Accessibility**: `test/theme.test.js` enforces **WCAG AA (>= 4.5:1)** contrast across `--bg`, `--soft`, and `--deep` for both dark and light themes, and forbids legacy amber/charcoal/hardcoded diff hex colors. Always use CSS custom properties (`var(--bg)`, `var(--text)`, `var(--dim)`, `var(--line)`, `var(--soft)`, `var(--deep)`, `var(--act)`, `var(--link)`, etc.).
 - **Security boundaries**:
   - Hub binds to `127.0.0.1` and validates `Host` and `Origin` against loopback + `allowedHosts`.
@@ -58,6 +64,12 @@ test/
   - `source`, `mappedDetail` and `mappedText` in a capture are written by the hub only. Whatever the page sent under those names is stripped first (`stripEnrichedSources`), so no home folder ends up in them.
   - A line number is only reported if a source map, framework metadata or an identical file on disk proves it; otherwise only the file is.
   - Live-Page MCP (`src/mcp.js`, `src/mcp-stdio.js`, `widget/mcp.js`): user policy lives in `~/.config/screensquire/mcp.json` (mode `0600`, failing closed to `Off` if damaged, immune to `preferences.json` resets); project/plugin `mcp` options can only restrict (intersect) user access. `POST <base>/mcp` requires `allowed(req)` + timing-safe Bearer token; `screensquire mcp` restricts `--url` to loopback by default and strips `SCREENSQUIRE_TOKEN`/`SCREENSQUIRE_TOKEN_FILE` from spawned ACP agents; presence-only sockets stay isolated from chat broadcasts and spawn zero agents; `interact_element` blocks `[data-screensquire]`, password values, and cross-origin/`target="_blank"`/`/__screensquire/` links/forms; `navigate_page` is strictly same-origin `http(s)` outside hub routes with Navigation API `canGoBack`/`canGoForward` gating; all MCP responses sanitize keys and values via `sanitizeText` and drop `selectorSteps` rather than emitting corrupted selectors.
+  - Dev proxy (`src/proxy.js`): targets are loopback only unless `allowRemoteTarget`; `Host` (and `Origin` on upgrades) is checked before anything is forwarded, against DNS rebinding; `x-screensquire-proxy` and a check of its own port stop loops; TLS certificates are always verified; a refused upgrade closes the connection.
+  - The proxy shows the dev server one identity: `Host`, `Origin` and `Referer` are rewritten together, and `X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded` are removed. Redirects become relative, with `/.` before a path that starts with `//`, so they cannot leave the origin.
+  - HTML is only changed in top-level documents, never in frames, fetches or fragments. A policy that already allows `'self'` never gets a nonce, which would switch off its `'unsafe-inline'`.
+  - `GET <base>/api/identify` proves with an HMAC over nonce and project fingerprint that a hub has the user's token and serves that project. `src/next.js` uses it to probe a taken port and never sends the Bearer token there.
+  - `withScreenSquire` acts in `phase-development-server` only. `SCREENSQUIRE_NEXT_HUB_URL` counts only with a matching `SCREENSQUIRE_NEXT_HUB_PROJECT` and a loopback URL. Both, and `NEXT_PUBLIC_SCREENSQUIRE_URL`, are removed from the environment of agents in `src/acp.js`.
+  - Files in Next.js's `distDir` are read for their source maps only and never reported as source files. `turbopack:///[project]/` is also looked up from the folders above `cwd`, but only files inside `cwd` count.
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
 
 ## Commands
@@ -69,5 +81,5 @@ test/
 ## Conventions
 
 - Keep dependencies minimal; prefer Node 22 built-ins (`node:test`, `node:assert/strict`, `node:util` `parseArgs`/`parseEnv`, native `fetch`/`FormData`).
-- When adding user-facing UI in `widget/widget.js`, verify both dark and light themes and keyboard/focus accessibility.
+- When adding user-facing UI in `widget/app.js` (not in the loader `widget/widget.js`), verify both dark and light themes and keyboard/focus accessibility.
 - Run `pnpm test` after any change and keep all suites green.

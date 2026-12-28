@@ -1,0 +1,4 @@
+packages:
+  - '.'
+  - test/e2e/fixtures/next15
+  - test/e2e/fixtures/next16

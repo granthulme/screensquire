@@ -39,7 +39,27 @@ const attempt = (run) => {
     return null;
   }
 };
-const isV3 = (map) => map?.version === 3 && typeof map.mappings === 'string' && map.mappings !== '';
+const isPosition = (v) => isObject(v) && [v.line, v.column].every((n) => Number.isInteger(n) && n >= 0);
+// A flat map, or an index map made of `sections` that each hold a map of their own (Turbopack).
+function isV3(map, depth = 0) {
+  if (!isObject(map) || map.version !== 3 || depth > 2) return false;
+  if (typeof map.mappings === 'string' && map.mappings !== '') return true;
+  return Array.isArray(map.sections) && map.sections.length > 0 && map.sections.every((s) => isObject(s) && isPosition(s.offset) && isV3(s.map, depth + 1));
+}
+// The `sourceRoot` that counts at a generated position, both counted from 0.
+function sectionSourceRootFor(rawMap, row, col) {
+  if (!Array.isArray(rawMap.sections)) return rawMap.sourceRoot;
+  const section = rawMap.sections.findLast(({ offset: o }) => o.line < row || (o.line === row && o.column <= col));
+  return section?.map.sourceRoot ?? rawMap.sourceRoot;
+}
+// Next.js's build folder relative to the project, as a prefix of posix paths.
+function cleanDistDir(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.includes('\0') || path.isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) return '.next';
+  const rel = path.posix.normalize(slashes(raw.trim())).replace(/\/+$/, '');
+  return !rel || rel === '.' || rel.startsWith('/') || rel.split('/').includes('..') ? '.next' : rel;
+}
+const TURBOPACK_PROJECT = /^turbopack:\/\/\/\[project\]\/(.+)$/;
+const WEBPACK_INTERNAL = /^webpack-internal:\/\/\/(?:\([^)]*\)\/)?(.+)$/;
 const extOf = (p) => path.extname(p).toLowerCase();
 
 export function originOf(rawUrl) {
@@ -122,7 +142,8 @@ function sourceMappingUrl(content) {
   return null;
 }
 
-export function createSourceResolver({ cwd, viteServer = null, readFile = readFileSync } = {}) {
+export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.next', readFile = readFileSync } = {}) {
+  const distPrefix = cleanDistDir(nextDistDir);
   let canonicalRoot = null;
   const getRoot = () => (canonicalRoot ??= attempt(() => realpathSync(cwd)));
 
@@ -132,7 +153,8 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
   const diskMaps = createLru(MAX_DISK_CACHE); // real path of a .map -> its content
 
   // ---------- paths ----------
-  function toProjectRelative(absPath, { allowNodeModules = false } = {}) {
+  // `allowGenerated` lets Next.js's bundles through: they are read for their maps, but are never a source file themselves.
+  function toProjectRelative(absPath, { allowNodeModules = false, allowGenerated = false } = {}) {
     const root = getRoot();
     if (!root || typeof absPath !== 'string' || !absPath || absPath.includes('\0')) return null;
     const real = attempt(() => realpathSync(absPath));
@@ -141,6 +163,7 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
     const posix = rel.split(path.sep).join('/');
     if (/^\.(git|screensquire)(\/|$)/.test(posix)) return null;
+    if (!allowGenerated && (posix === distPrefix || posix.startsWith(`${distPrefix}/`))) return null;
     if (allowNodeModules) return posix;
     const { cacheDir } = viteServer?.config ?? {}; // libraries too, bundled by Vite
     const inCache = typeof cacheDir === 'string' && cacheDir !== '' && real.startsWith((attempt(() => realpathSync(cacheDir)) ?? cacheDir) + path.sep);
@@ -148,7 +171,7 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
   }
   // The real path of a file that may be read, with its stats. Null for anything else.
   function readable(absPath, maxBytes, exts) {
-    if (!toProjectRelative(absPath, { allowNodeModules: true })) return null;
+    if (!toProjectRelative(absPath, { allowNodeModules: true, allowGenerated: true })) return null;
     return attempt(() => {
       const real = realpathSync(absPath);
       if (isSecretForDiskRead(absPath) || isSecretForDiskRead(real) || !exts.has(extOf(real))) return null;
@@ -164,10 +187,20 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     const inside = vite && (vite === root || vite.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
     return inside && vite !== root ? [vite, root] : [root];
   }
+  const inRoots = (rel) => getSearchRoots().map((root) => path.join(root, rel));
+  // Turbopack's `[project]` is the folder of the lockfile, which in a monorepo lies above the app. Callers must check each
+  // candidate with toProjectRelative(), so that nothing outside `cwd` is used.
+  function turbopackCandidates(rel) {
+    const candidates = inRoots(rel);
+    const root = getRoot();
+    if (!root) return candidates;
+    for (let prev = root, dir = path.dirname(root); dir !== prev; prev = dir, dir = path.dirname(dir)) candidates.push(path.join(dir, rel));
+    return candidates;
+  }
   const isFile = (abs) => attempt(() => statSync(abs).isFile()) === true;
   // The first file of the project that a parsed location can mean: { absFile, rel } or null.
   function findOnDisk(parsed) {
-    const candidates = parsed.fsPath ? [parsed.fsPath] : getSearchRoots().map((root) => path.join(root, parsed.relative));
+    const candidates = parsed.fsPath ? [parsed.fsPath] : parsed.turbopackProject ? turbopackCandidates(parsed.relative) : inRoots(parsed.relative);
     for (const absFile of candidates) {
       const rel = isFile(absFile) ? toProjectRelative(absFile) : null;
       if (rel) return { absFile, rel };
@@ -190,7 +223,8 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
   }
 
   // { fsPath | relative, vite?, served } or null. `vite` has what the module graph is searched by; `served` means the
-  // location is that of a file as the browser got it.
+  // location is that of a file as the browser got it. A Next.js bundle gives { generatedOnly, generatedCandidates } instead;
+  // `fileOnly` means that the line can never be proven.
   function parseCandidateLocation(rawFile, { pageOrigin = null } = {}) {
     if (typeof rawFile !== 'string' || !rawFile.trim() || rawFile.includes('\0')) return null;
     const file = rawFile.trim();
@@ -199,6 +233,15 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
       const url = attempt(() => decodeURI(pathname));
       const disk = attempt(() => decodeURIComponent(pathname));
       if (url === null || disk === null || disk.includes('\0')) return null;
+      // After any basePath or assetPrefix. Next 16 keeps the files of its dev server in `dev/`, Next 15 does not.
+      const chunk = /^(?:.*\/)?_next\/static\/(.+)$/.exec(disk)?.[1];
+      // A module that Turbopack replaced by a hot update. Its lines are counted from its own start, not that of the chunk.
+      const updated = chunk && new URLSearchParams(search).get('id');
+      if (updated) {
+        const id = /^\[project\]\/(.+?)(?: [[(].*)?$/.exec(attempt(() => decodeURIComponent(updated)) ?? '');
+        return id && { relative: id[1], turbopackProject: true, served: true, fileOnly: true };
+      }
+      if (chunk) return { generatedCandidates: [`${distPrefix}/dev/static/${chunk}`, `${distPrefix}/static/${chunk}`], served: true, generatedOnly: true };
       const strip = (p) => (typeof base === 'string' && base.startsWith('/') && base !== '/' && p.startsWith(base) ? `/${p.slice(base.length)}` : p);
       const fsPath = extractFsPath(strip(disk));
       return {
@@ -219,6 +262,10 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     if (file.startsWith('/@fs/')) return served(bare, /\?[^#]*/.exec(file)?.[0] ?? '');
     const webpack = /^webpack:\/\/[^/]*\/(.+)$/.exec(bare);
     if (webpack) return { relative: webpack[1], served: true };
+    const turbopack = TURBOPACK_PROJECT.exec(bare);
+    if (turbopack) return { relative: turbopack[1], turbopackProject: true, served: true };
+    const internal = WEBPACK_INTERNAL.exec(bare); // eval-source-map: the line is that of the generated code
+    if (internal) return { relative: internal[1].replace(/^\.\//, ''), served: true, fileOnly: true };
     if (!bare || /^[a-z][a-z0-9+.-]+:/i.test(bare) || bare === 'eval' || bare.startsWith('<')) return null; // vite:, node:, chrome-extension: ...
     return path.isAbsolute(bare) || /^[A-Za-z]:[\\/]/.test(bare) ? { fsPath: bare, served: false } : { relative: slashes(bare), served: false };
   }
@@ -339,7 +386,9 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
       return isV3(rawMap) ? { mapKind: 'inline', rawMap } : none;
     }
     if (target && /^[a-z][a-z0-9+.-]*:/i.test(target)) return none; // never fetched
-    const candidate = target === null ? `${real}.map` : path.resolve(path.dirname(real), target);
+    const decoded = target && attempt(() => decodeURIComponent(target));
+    if (target && (decoded === null || decoded.includes('\0'))) return none;
+    const candidate = target === null ? `${real}.map` : path.resolve(path.dirname(real), decoded);
     const map = loadMapFile(candidate);
     return map ? { mapKind: 'file', mapPath: map.real } : none;
   }
@@ -348,10 +397,11 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     const hasScheme = (s) => /^[a-z][a-z0-9+.-]+:/i.test(s);
     let file = source.replace(/\?[^/]*$/, '');
     if (typeof sourceRoot === 'string' && sourceRoot && !hasScheme(sourceRoot) && !hasScheme(file) && !path.isAbsolute(file)) file = path.join(sourceRoot, file);
-    const inRoots = (rel) => getSearchRoots().map((root) => path.join(root, rel));
     let candidates;
     if (/^file:/i.test(file)) candidates = [attempt(() => fileURLToPath(file))];
     else if (/^webpack:\/\/[^/]*\//.test(file)) candidates = inRoots(file.replace(/^webpack:\/\/[^/]*\//, ''));
+    else if (TURBOPACK_PROJECT.test(file)) candidates = turbopackCandidates(TURBOPACK_PROJECT.exec(file)[1]);
+    else if (WEBPACK_INTERNAL.test(file)) candidates = inRoots(WEBPACK_INTERNAL.exec(file)[1].replace(/^\.\//, ''));
     else if (hasScheme(file)) candidates = [];
     else if (path.isAbsolute(file)) candidates = [file, ...inRoots(file)];
     else candidates = [path.resolve(mapDir, file)];
@@ -368,7 +418,13 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     if (!map) return null;
     const row = line - 1;
     const col = Math.max(0, (column ?? 1) - 1);
-    const original = (entry) => (typeof entry?.originalSource === 'string' && entry.originalSource ? originalFile(entry.originalSource, rawMap.sourceRoot, mapDir) : null);
+    const original = (entry) => {
+      const source = entry?.originalSource;
+      if (typeof source !== 'string' || !source) return null;
+      const sourceRoot = sectionSourceRootFor(rawMap, entry.generatedLine, entry.generatedColumn);
+      const hasRoot = Array.isArray(rawMap.sections) && typeof sourceRoot === 'string' && source.startsWith(sourceRoot);
+      return originalFile(source, hasRoot ? undefined : sourceRoot, mapDir);
+    };
     const entry = map.findEntry(row, col);
     if (entry?.generatedLine === row) {
       const file = original(entry);
@@ -400,6 +456,11 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
   function locate({ file, line, column, rawUrl }, pageOrigin) {
     const parsed = parseCandidateLocation(file, { pageOrigin });
     if (!parsed) return null;
+    if (parsed.generatedOnly) {
+      const bundle = parsed.generatedCandidates.flatMap(inRoots).find((abs) => readable(abs, MAX_SOURCE_BYTES, ALLOWED_READ_EXTS));
+      const map = line && bundle ? loadDiskSourceMap(bundle) : null;
+      return map && applySourceMap(map.rawMap, map.mapDir, line, column);
+    }
     const as = (rel) => ({ file: rel, ...(line && { line }), ...(line && column && { column }) });
     if (!rawUrl && !parsed.served) {
       const found = findOnDisk(parsed);
@@ -415,7 +476,7 @@ export function createSourceResolver({ cwd, viteServer = null, readFile = readFi
     }
     const found = findOnDisk(parsed);
     if (!found) return null;
-    const map = line ? loadDiskSourceMap(found.absFile) : null;
+    const map = line && !parsed.fileOnly ? loadDiskSourceMap(found.absFile) : null;
     return (map && applySourceMap(map.rawMap, map.mapDir, line, column)) ?? { file: found.rel };
   }
 

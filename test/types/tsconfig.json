@@ -7,5 +7,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["./vite-options.ts"]
+  "include": ["./vite-options.ts", "./next-options.ts"]
 }

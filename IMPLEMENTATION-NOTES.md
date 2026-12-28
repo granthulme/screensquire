@@ -212,3 +212,52 @@ Decisions made while implementing `docs/plans/source_resolution_plan.md`, where 
 - `pnpm test` passes (162 tests), and so do both halves of the browser suite, `test:e2e:widget` (31) and `test:e2e:verify`.
 - The badge, the preview and the details were captured in headless Chromium in both themes at 320px and 1000px, and one theme of each was looked at per width. On a narrow panel a long path is cut before its line number; the details and preview have it in full in the tooltip and through **Copy**.
 - **Not tested:** Firefox and Safari. Their stack format is covered by sample lines.
+
+## Dev proxy and Next.js
+
+Decisions made while implementing `docs/plans/dev_proxy_nextjs_plan.md`, where the plan was silent or ambiguous, or where real Next.js behaved differently.
+
+### Different from the plan, because real Next.js needed it
+
+- **The address of a hub on a replacement port is also written to `.screensquire/next-hub.json`.** Next 15 starts its server process with a copy of the environment made before the config was loaded, so `SCREENSQUIRE_NEXT_HUB_URL` never arrives there, and with port 4747 taken it started a second hub. The file is only a hint: the hub there must pass the same HMAC check. It is not removed, because an old one fails that check.
+- **`transpilePackages` gets `screensquire` in development.** The Pages Router loads packages from `node_modules` as they are, so `NEXT_PUBLIC_SCREENSQUIRE_URL` was not filled in and `<ScreenSquire />` rendered nothing. This only showed with the packed tarball, not with the workspace link.
+- **A module replaced by a Turbopack hot update gives the file only.** Its frames end in `?id=<module>` and count lines from the start of the module, not of the chunk, so the chunk's map could give a wrong line. After a reload the line is back.
+- **`localhost` as a target always means both 127.0.0.1 and ::1.** `autoSelectFamily` can only try the addresses the system returns, and many systems return just 127.0.0.1.
+
+### Proxy
+
+- **Connections to the dev server are not reused** (`agent: false`), so none can turn out to be closed already.
+- **`Transfer-Encoding: chunked` is set again on a request that came in chunked.** The plan strips it, but then Node sends the body of a `DELETE` without any framing.
+- **`Expect` is removed** as well, because Node has already answered it.
+- **A request line that is not a path** (`http://other/`, `//`) gets a 400.
+- **Host and policy values are taken from the parsed `Host`**, not the raw header, so nothing else in it can end up in the policy.
+- **Text in `<script>`, `<style>`, `<title>` and `<textarea>` is skipped** when looking for `<head>`.
+- **Upgrades under `/__screensquire/` other than `/ws`** get a 404 and are not forwarded.
+- **The 502 page does not reload itself.**
+- **`Content-Security-Policy-Report-Only` is left alone**, so the browser may still report the widget there.
+
+### Next.js wrapper and source maps
+
+- **A changed `port` or `host` option closes the old hub first**, so that one process never has two.
+- **The repeated `sourceRoot` check only applies to sectioned maps.** For flat maps it would break sources such as `../src/App.tsx` under the root `..`.
+- **Webpack frames never look for a map of the source file**, so a stray `.map` beside it cannot add a line.
+- `hostname` and `isLoopback` are now exported by `src/hub.js`, for the proxy.
+- `--host` works for `start` too, since both commands load the config the same way.
+
+### Tests
+
+- **The two fixtures run side by side**, each with its own tests in order. The plan asks for serial runs per fixture.
+- **`next16/proxy.ts` does nothing.** Turbopack also looks for a `proxy` file in the parent folders of the app and took this repository's `src/proxy.js` for the app's middleware. Installed packages are not affected.
+- **`next16/next.config.mjs` turns off `agentRules` and `experimental.agentUpgrade`**, or `next dev` writes an `AGENTS.md` into the fixture.
+- **Both `_document` and `_app` have `<ScreenSquire />`** in the fixtures, which also tests the guard against duplicates.
+- **`pnpm install` lists `next` under the root's dependencies in the lockfile** (`autoInstallPeers`) and makes `bin/cli.js` executable. `dependencies` in `package.json` is unchanged.
+
+### Verification
+
+- `pnpm test` passes (222 tests), `pnpm run test:types` passes, and so does `pnpm test:e2e` (63 tests), with Next.js 15.5.31 and 16.5.3.
+- The spike of step 0 was done with `next build` and the default `next dev` of both versions before the implementation. The other bundler and `next start` were first run by the end-to-end suite, because running a script for it needed approval that was not available.
+- **Not tested:** Firefox and Safari, macOS and Windows, and a real HTTPS tunnel. The tunnel is simulated with its headers.
+
+### Found, not changed
+
+- **`screensquire shot`, `clip` and `mcp` do not know the proxy.** They call `http://127.0.0.1:<port>/api/trigger` and `/mcp`, but the proxy has its hub under `/__screensquire`. With the proxy on that port, the request goes on to the dev server, with the pairing token in its `Authorization` header. For `mcp`, pass `--url http://127.0.0.1:4747/__screensquire/mcp`; `shot` and `clip` have no such option.

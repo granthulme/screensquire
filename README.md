@@ -36,13 +36,74 @@ It then stays off until someone adds `SCREENSQUIRE=1` to their own `.env.local`,
 
 ## Other web apps
 
-Install it the same way, run `pnpm exec screensquire` in the project, and add this to the development page only:
+Install it the same way, start your dev server as usual, and put the ScreenSquire proxy in front of it:
+
+```sh
+pnpm exec screensquire proxy 3000   # or a URL, such as http://localhost:3000/admin
+```
+
+Open the address it prints, `http://127.0.0.1:4747`, instead of your dev server's. Your app needs no change. This works with any dev server: Next.js, Webpack, Turbopack, Remix, Angular, Rails, Django, Flask, Phoenix, Go or plain HTML.
+
+- The button is added to HTML pages as they pass through. Streamed pages still stream, and hot reload and other WebSockets go through.
+- A `Content-Security-Policy` is loosened just enough for the widget, on proxied pages only.
+- Your dev server sees requests as if they came to it directly, so CSRF checks, redirects and cookies keep working. `__Host-`, `__Secure-` and `SameSite=None` cookies keep `Secure`, which works on loopback HTTP in Chromium and Firefox but not in Safari.
+- The MCP endpoint is `http://127.0.0.1:4747/__screensquire/mcp`.
+- Only servers on this computer can be targets, unless you pass `--allow-remote-target`. For an HTTPS server with its own certificate, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`; certificates are always checked.
+- For a Next.js app with its own `distDir`, add `--next-dist-dir <dir>`, so that errors are traced to your source files.
+
+Without the proxy, run `pnpm exec screensquire` and add this to the development page only:
 
 ```html
 <script type="module" src="http://127.0.0.1:4747/widget.js"></script>
 ```
 
-Next.js has no plugin yet.
+## Next.js (15 and 16)
+
+There are two ways. Both work with the App Router and the Pages Router, and with Turbopack and Webpack.
+
+**The proxy**, with no change to your code. Recommended if your app has a strict Content-Security-Policy:
+
+```sh
+npx screensquire proxy http://localhost:3000
+```
+
+**The plugin**, which starts together with `next dev`. Wrap your config:
+
+```js
+// next.config.mjs
+import { withScreenSquire } from 'screensquire/next';
+export default withScreenSquire({ /* your Next.js config */ });
+```
+
+and add the component in one place, `app/layout.tsx`, `pages/_document.tsx` or `pages/_app.tsx`:
+
+```tsx
+import { ScreenSquire } from 'screensquire/next/script';
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <head><ScreenSquire /></head>
+      <body>{children}</body>
+    </html>
+  );
+}
+```
+
+`next build` and `next start` get your config unchanged, and the component renders nothing there. `withScreenSquire(config, options)` takes the options of the Vite plugin, including `optIn`, as well as `port` and `host`. If the default port 4747 is taken, another one is used, so several apps can run at once. A port you set yourself is never replaced: ScreenSquire then stays off and says so.
+
+### Strict CSP with `<ScreenSquire />`
+
+`<ScreenSquire nonce={nonce} />` covers **only** the `<script>` tag itself, because the widget loads from another origin, `http://127.0.0.1:<port>`. In development, and only there, your policy also has to allow:
+
+| Directive | Add |
+|---|---|
+| `script-src` (or `script-src-elem`) | `http://127.0.0.1:<port>`, or `'nonce-...'` with `'strict-dynamic'` |
+| `style-src` (or `style-src-elem`) | `'unsafe-inline'`, with no nonce or hash in that directive |
+| `connect-src` | `http://127.0.0.1:<port> ws://127.0.0.1:<port>` |
+| `img-src` | `http://127.0.0.1:<port> data: blob:` |
+
+The proxy does all of this for you.
 
 ## Games, desktop apps and emulators
 
@@ -101,8 +162,11 @@ The label at the highlighted element shows a short form of its source file. Once
 |---|---|
 | React 18, Svelte 4 and 5, Astro | file, line and column |
 | React 19 | file, line and column, by the source maps of Vite or `.map` files in the project |
+| Next.js 15 and 16 with Turbopack, or any `/_next/static/` file with its `.map` on disk | file, line and column |
+| Next.js 15 and 16 with Webpack in development | file |
 | Vue 3 | file |
 
+- Next.js: Webpack's development builds only tell the line of the generated code, so it is left out. The same goes for a module that Turbopack has just hot-reloaded, until you reload the page.
 - These locations only exist in development builds. For React 19 the label shows no line, because the browser only knows that of the transformed code.
 - When the original line cannot be established, only the file is given, never a line that could be wrong.
 - Astro's dev toolbar removes the source attributes from the page. ScreenSquire keeps a copy as they are removed. This is tested with a page that does the same, not with Astro itself.
@@ -351,4 +415,4 @@ pnpm exec playwright install chromium   # once
 pnpm test:e2e
 ```
 
-They fail if Chromium is missing. Set `SCREENSQUIRE_E2E_SKIP=1` to skip them.
+They include real Next.js 15 and 16 apps, in `test/e2e/fixtures/`, and need `ps` and `ss` (Linux) to count hubs. They fail if Chromium is missing. Set `SCREENSQUIRE_E2E_SKIP=1` to skip them.

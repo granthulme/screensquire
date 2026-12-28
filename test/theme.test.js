@@ -5,7 +5,7 @@ import { test } from 'node:test';
 
 const widgetDir = path.join(import.meta.dirname, '../widget');
 const source = (name) => readFileSync(path.join(widgetDir, name), 'utf8');
-const widgetSrc = source('widget.js');
+const widgetSrc = source('app.js');
 
 function parseHex(hex) {
   let h = hex.replace('#', '');
@@ -54,10 +54,11 @@ test('Tron/Cyberpunk dark and light themes meet WCAG AA (>= 4.5:1) across --bg, 
   }
 });
 
-test('widget.js has zero leftover legacy amber, old charcoal, or hardcoded diff hex colors', () => {
+test('app.js and widget.js have zero leftover legacy amber, old charcoal, or hardcoded diff hex colors', () => {
   const forbidden = ['#f2b84b', '#ffcc6b', '#e5a732', '#855600', '#1b1505', '#111315', '#e9ecef', '#17191c', '#4ade80', '#f87171', '#15803d', '#b91c1c'];
-  for (const hex of forbidden) {
-    assert.equal(widgetSrc.toLowerCase().includes(hex), false, `Found leftover color ${hex} in widget/widget.js`);
+  for (const name of ['app.js', 'widget.js']) {
+    const src = source(name).toLowerCase();
+    for (const hex of forbidden) assert.equal(src.includes(hex), false, `Found leftover color ${hex} in widget/${name}`);
   }
 });
 
@@ -72,6 +73,6 @@ test('dom.js, picker.js, annotate.js, layout.js, triage.js, verify.js, stack.js 
 
 test('no widget module writes markup', () => {
   const modules = readdirSync(widgetDir).filter((name) => name.endsWith('.js'));
-  for (const name of ['widget.js', 'dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js', 'mcp.js']) assert.ok(modules.includes(name), name);
+  for (const name of ['widget.js', 'app.js', 'dom.js', 'picker.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js', 'mcp.js']) assert.ok(modules.includes(name), name);
   for (const name of modules) assert.doesNotMatch(source(name), /\.innerHTML|insertAdjacentHTML/, `widget/${name}`);
 });
