@@ -10,6 +10,8 @@ export function h(tag, props = {}, ...children) {
   return el;
 }
 
+export const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
 export const ICONS = {
   screen: 'M3 5h18v12H3zM8 21h8M12 17v4',
   region: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4',
@@ -36,6 +38,9 @@ export const ICONS = {
   undo: 'M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4',
   alert: 'M12 4L2.5 20h19zM12 10v4.5M12 17.2h.01',
   chevron: 'M6 9l6 6l6-6',
+  compare: 'M4 5h16v14H4zM12 3v18M7 12h2M15 12h2',
+  recapture: 'M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
   clear: 'M9 19l-5-5L14 4l6 6-9 9zM8.5 9.5l6 6M9 19h11',
 };
 export function icon(name) {

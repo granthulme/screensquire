@@ -41,7 +41,9 @@
   "scripts": {
     "start": "node bin/cli.js",
     "test": "node --test test/*.test.js",
-    "test:e2e": "node --test test/e2e/*.test.js"
+    "test:e2e": "node --test test/e2e/*.test.js",
+    "test:e2e:widget": "node --test --test-skip-pattern=\"checking what a turn did\" test/e2e/*.test.js",
+    "test:e2e:verify": "node --test --test-name-pattern=\"checking what a turn did\" test/e2e/*.test.js"
   },
   "dependencies": {
     "modern-screenshot": "^4.7.0",

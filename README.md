@@ -238,6 +238,16 @@ In a git project, each turn that edits files adds a collapsible changes card to 
 
 Click **Revert** on a file or **Revert all** on the card to restore files to their state before that turn without disturbing your git staging area. Revert applies to git projects only: gitignored files and submodules are excluded, revert is disabled when turns from two chats overlap or (for **Revert all**) when a turn exceeds the file-list cap, and revert is refused if a file changed after that turn, switched between file and directory, or if git has garbage-collected the snapshot.
 
+### Checking the result in the running app
+
+The changes card of a turn you just sent also watches the page and says what the edit did to it:
+
+- **Runtime health.** The card reports runtime errors and failed requests that are new since you sent the message, and keeps updating until your next message. Problems that already existed are only mentioned if they still occur. A problem you attached to the message is flagged if it occurs again after the edit. **Attach errors** adds these problems and a screenshot to the composer; nothing is sent by itself.
+- **Compare.** If the message included a picked element, a page region, a screenshot or attached errors, **Compare** captures the same target again and shows Before and After, side by side or with a slider at one common scale. **Attach after** adds the new capture to the composer. The five most recent cards with a capture keep their Before image.
+- **Recapture.** Attaches a fresh capture of the same element, region or screen, without picking it again. It finds an element that hot reloading has replaced, follows scrolled panes, and puts the scroll position back afterwards.
+
+This lives in the open tab only: after a reload, older cards show just their changes.
+
 ## Branches and commits
 
 In a git project, a row under the header shows the branch being edited. Pick another to switch, or choose **New branch…**. Git refuses a switch that would overwrite uncommitted changes; otherwise they come along. A branch that is open in another worktree cannot be picked: start ScreenSquire in that folder.

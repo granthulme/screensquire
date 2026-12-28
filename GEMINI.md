@@ -26,6 +26,8 @@ widget/
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
   context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + React/Vue fiber inspection + state collection
   triage.js         Runtime problem grouping (`problemSignature`, `createProblemStore`), FAB error badge + diagnostics strip with "Attach & fix" (`createTriage`)
+  layout.js         Floating/docked panel layout, resize handles and size limits (`attachPanelLayout`, `effectiveDimensions`)
+  verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
   prefs.js          Shared preferences schema, theme list, shortcut combo parsing/formatting
   redact.js         Secret redaction and bounded serialization (`toPlain`, `redactText`)

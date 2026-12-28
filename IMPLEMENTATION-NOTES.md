@@ -138,3 +138,40 @@ Decisions made while implementing `docs/plans/proactive_error_triage_plan.md`, w
 - **A secret can be missed in escaped JSON when the secret value before it ends in a backslash.** Example: `{\"password\":\"abc\\\\\",\"token\":\"sec9\"}` keeps `sec9`. The plan says an escaped string ends at a quote with exactly as many backslashes as its opening quote; here the closing quote has more, so the scan runs on into the next key. Ending it when `slashes % (2 * (esc.length + 1)) === esc.length` should cover this case and the plan's own examples. Not applied, because the plan states the rule explicitly.
 - **A multi-line error message is repeated at the top of its details** in Chromium: `errorText()`, taken literally from the plan, looks for the whole message in the first line of the stack.
 - **A screenshot drawn from the page can have a black thumbnail** when the page's body has a background color but is shorter than the window. From reading `frameFromPage()`, which only fills in white when the body has no color; that part was not changed.
+
+## Post-edit visual verification
+
+Decisions made while implementing `docs/plans/post_edit_visual_verification_plan.md`, where the plan was silent, ambiguous or incomplete.
+
+### Capture
+
+- **`widget/capture.js` was changed, although the plan does not list it.** The page renderer drew every scrolled pane from its top, so the plan's captures inside `overflow: auto` panes could not work without screen sharing. `restoreScrollPosition` of `modern-screenshot` is now on, for every capture drawn from the page. The library then also shifts the body by the window's scroll, which is undone. It stays off in quirks mode, where the shift would land on the body's children.
+
+### Finding and scrolling
+
+- **Selectors use `localName`**, not the lower-cased tag name, because names such as `linearGradient` only match as written.
+- **`scrollableAncestors()` includes the element it starts from.** The middle of a region can hit the pane itself. `scrollByOffset()` skips the element, as scrolling its content does not move it.
+
+### Card and Compare
+
+- **While the page is checked, the status has no icon**; the plan names one only for the result.
+- **Stopping a watch also shows problems still waiting in the 100 ms throttle**, not only for a card that was settling. Otherwise the last ones before the next message would be missing.
+- **Compare keeps the Before image it started with**, even if newer cards take its place meanwhile.
+- **The slider's frame is `content-box`**, so its border does not cut 2px off the pictures.
+- `shootElement()` and Recapture share `elementDraft()`; the three card actions share `runCardAction()`.
+
+### Tests
+
+- The new end-to-end tests run four at a time, each with its own git project and hub.
+- **`test:e2e:widget` and `test:e2e:verify`** run the two halves of the suite, for running them side by side. `test:e2e` still runs everything.
+
+### Verification
+
+- `pnpm test` passes (132 tests) and `pnpm test:e2e` passes (29 tests).
+- The bar and Compare in both modes were looked at in headless Chromium screenshots: dark theme floating, light theme docked.
+- **Not tested:** capturing through real screen sharing, the floating window (Document Picture-in-Picture), Firefox and Safari.
+
+### Found, not changed
+
+- **Containers with `overflow: hidden` are not put back.** `scrollIntoView()` can scroll them, for example in a carousel, but the plan only tracks `auto`, `scroll` and `overlay`.
+- **Panes around slotted content are not tracked.** The plan walks up by `parentElement`, which skips a scrolling container inside the shadow root that holds the slot.

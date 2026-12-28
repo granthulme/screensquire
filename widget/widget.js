@@ -1,12 +1,17 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, getProblems, onProblem, startRecording } from './context.js';
+import { collect, componentName, getProblems, latestProblemId, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
-import { h, icon } from './dom.js';
+import { h, icon, plural } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
-import { PICKER_CSS, pickElement } from './picker.js';
+import { PICKER_CSS, deepElementAt, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_PREFS, ENTER_KEYS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from './prefs.js';
-import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createTriage } from './triage.js';
+import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, createTriage, problemSignature } from './triage.js';
+import {
+  VERIFY_CSS, VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, buildVerifyErrorPrompt, createSeenSignatureTracker, createVerifyBar, createVerifyStore, openCompare,
+  pickPrimaryTarget, planElementScroll, resolveElementPath, restoreScrollPositions, scrollByOffset, scrollableAncestors, snapshotScrollPositions,
+  translateAndClampRegion, updateVerifyBar, wasBoxClipped,
+} from './verify.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
 const companion = script?.dataset.companion !== undefined;
@@ -203,7 +208,7 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS].join('\n') }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS, VERIFY_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -226,11 +231,24 @@ function updateFabLabel() {
   fab.setAttribute('aria-label', label);
   fab.title = combo ? `${label} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : label;
 }
+const seenSignatures = createSeenSignatureTracker(); // what is not new in the next turn
 if (!companion) {
-  triage.seed(getProblems()); // recorded before this line
+  const initialProblems = getProblems(); // recorded before this line
+  triage.seed(initialProblems);
+  seenSignatures.seed(initialProblems);
   triage.sync();
-  onProblem((problem, meta) => triage.push(problem, meta));
+  onProblem((problem, meta) => {
+    triage.push(problem, meta);
+    seenSignatures.record(problem);
+  });
 }
+const verifyStore = createVerifyStore({
+  onPruneImage: (entry) => {
+    if (state.chat === entry.chatId) syncVerifyCard(entry.itemId);
+  },
+});
+let pendingTurn = null; // sent, and its card has not arrived yet
+let activeWatch = null; // ends the live watch of the newest card
 const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => clip?.stop() });
 const picks = h('div', { className: 'picks' });
 const repoBar = h('div', { className: 'repo', hidden: true });
@@ -549,6 +567,14 @@ function receive(m) {
     if (switched) {
       cancelDictation();
       clearLastInsertion();
+      clearPendingTurn();
+      stopActiveWatch();
+    } else if (pendingTurn?.chatId === m.id) {
+      // Connected again during a turn, whose card may have come in the meantime.
+      const card = m.busy ? null : state.items.slice(pendingTurn.startIndex).find((x) => x.type === 'changes');
+      if (m.busy) pendingTurn.sawBusy = true;
+      else if (card) claimTurnChanges(card);
+      else clearPendingTurn();
     }
     keep(sessionStorage, 'chat', m.id);
     renderLog();
@@ -574,6 +600,7 @@ function receive(m) {
   } else if (m.t === 'item') {
     const isNew = m.i >= state.items.length;
     state.items[m.i] = m.item;
+    if (isNew && m.item?.type === 'changes' && pendingTurn?.chatId === state.chat) claimTurnChanges(m.item); // first, so the card gets its bar
     if (isNew && state.items.length === 1) log.replaceChildren();
     if (m.item?.type === 'changes' && log.children[m.i]) {
       stick(() => replaceItemPreservingFocus(m.i, m.item));
@@ -671,6 +698,10 @@ function receive(m) {
     state.items[m.i].text += m.text;
     stick(() => log.children[m.i]?.replaceWith(renderItem(state.items[m.i], log.children[m.i])));
   } else if (m.t === 'status') {
+    if (pendingTurn?.chatId === state.chat) {
+      if (m.busy) pendingTurn.sawBusy = true;
+      else if (pendingTurn.sawBusy) clearPendingTurn(); // over, without edits. An idle status from before the turn does not count.
+    }
     if (state.busy && !m.busy) post({ t: 'git' });
     Object.assign(state, { busy: m.busy, ready: m.ready, settings: m.settings });
   } else if (m.t === 'git') {
@@ -690,6 +721,8 @@ function receive(m) {
     if (m.t === 'deleted' && m.id === state.chat) {
       cancelDictation();
       clearLastInsertion();
+      clearPendingTurn();
+      stopActiveWatch({ finalize: false });
       post({ t: 'new' });
     }
     if (historyOpen) renderHistory();
@@ -801,9 +834,11 @@ function replaceItemPreservingFocus(index, item, focusEditPath = null) {
       scrollTop: active.scrollTop,
     };
   }
+  const verifyAction = oldEl?.contains(active) ? active.dataset.verifyAction : null;
   const nextEl = renderItem(item);
   if (oldEl) oldEl.replaceWith(nextEl);
   else log.append(nextEl);
+  if (verifyAction) nextEl.querySelector(`button[data-verify-action="${verifyAction}"]:not(:disabled)`)?.focus({ preventScroll: true });
   const targetPath = focusEditPath ?? savedFocus?.path;
   if (targetPath) {
     const ta = [...nextEl.querySelectorAll('textarea[data-edit-path]')].find((el) => el.dataset.editPath === targetPath);
@@ -848,6 +883,7 @@ function syncChangeCards() {
         btn.disabled = off;
       }
     }
+    syncVerifyCard(itemId);
   }
 }
 
@@ -1078,6 +1114,7 @@ function renderChanges(item) {
     return details;
   });
 
+  const v = verifyStore.get(`${state.chat}:${item.id}`);
   const moreCount = item.filesTruncated ? totalFiles - item.files.length : 0;
   const card = h('div', { className: 'changes' },
     h('div', { className: 'changes-head' },
@@ -1086,6 +1123,11 @@ function renderChanges(item) {
         totalAdd ? h('span', { className: 'c-add', textContent: `+${totalAdd}` }) : null,
         totalDel ? h('span', { className: 'c-del', textContent: `−${totalDel}` }) : null),
       revertAllBtn),
+    v ? createVerifyBar(v, {
+      onAttachErrors: () => attachVerifyErrors(item, v),
+      onCompare: () => compareTarget(item, v),
+      onRecapture: () => recaptureTarget(item, v),
+    }, { off }) : null,
     item.shared ? h('div', { className: 'changes-note', textContent: 'Includes changes from another chat — revert disabled.' }) : null,
     u.cardError ? h('div', { className: 'changes-err', role: 'alert', textContent: u.cardError }) : null,
     ...fileRows,
@@ -1337,9 +1379,6 @@ function refocus(el) {
   if (!page.activeElement || page.activeElement === page.body) el?.focus();
 }
 
-function plural(n, word) {
-  return `${n} ${word}${n === 1 ? '' : 's'}`;
-}
 function formatBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
   let n = bytes;
@@ -1565,7 +1604,8 @@ async function shoot() {
 }
 
 // `groups` are copies of what the list showed, so they do not change while the screenshot is taken.
-async function attachTriage(groups) {
+// `prompt` words the request for the groups that fit; `onError` takes a failure instead of the message above the composer.
+async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null } = {}) {
   if (!groups.length) return;
   if (state.drafts.length >= MAX_DRAFTS) {
     flash(DRAFTS_FULL); // before a screenshot is taken for nothing
@@ -1573,7 +1613,7 @@ async function attachTriage(groups) {
   }
   const total = groups.length;
   const sent = groups.slice(0, MAX_ATTACH_GROUPS);
-  return attempt(async () => {
+  const attach = async () => {
     await prepare();
     const { canvas } = await grab({ hide });
     const context = { ...(await contextFor()), triageProblems: buildTriageContextEntry(sent) };
@@ -1583,13 +1623,15 @@ async function attachTriage(groups) {
       images: [toImage(canvas)],
       thumb: toThumb(canvas),
       context,
-      triageRefs: sent.map(({ signature, lastId, count, totalCount }) => ({ signature, lastId, count, totalCount })),
+      // A card counts from the start of its turn, the list from the start of the session.
+      triageRefs: sent.map(({ signature, lastId, count, totalCount, globalTotalCount }) => ({ signature, lastId, count, totalCount: globalTotalCount ?? totalCount })),
     });
     if (!added) return;
-    if (!input.value.trim()) input.value = buildTriagePrompt(sent); // fixed wording: nothing from the page may pose as the user
+    if (!input.value.trim()) input.value = prompt(sent); // fixed wording: nothing from the page may pose as the user
     if (total > sent.length) flash(`${sent.length} of ${total} problems attached — ${total - sent.length} remaining.`);
     input.focus();
-  });
+  };
+  return attempt(onError ? () => attach().catch((err) => onError(err?.message || String(err))) : attach);
 }
 
 async function shootRegion() {
@@ -1600,7 +1642,8 @@ async function shootRegion() {
   const part = crop(canvas, area);
   const k = innerWidth / canvas.width;
   const region = matchesPage ? Object.fromEntries(Object.entries(area).map(([n, v]) => [n, Math.round(v * k)])) : null;
-  addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region }) });
+  const verifyRegionContainers = region ? regionContainersAt(region) : undefined;
+  addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region }), verifyRegionContainers });
 }
 
 const GONE = 'The selected element is no longer on the page.';
@@ -1648,6 +1691,20 @@ async function captureTarget(el) {
   return got;
 }
 
+async function elementDraft(el, { shot, final }) {
+  const [kx, ky] = [shot.canvas.width / final.vw, shot.canvas.height / final.vh];
+  const { x, y, width, height } = final.rect;
+  const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
+  return {
+    kind: 'picked element',
+    name: (componentName(el) ?? el.tagName.toLowerCase()).slice(0, 18),
+    images: [toImage(part)],
+    thumb: toThumb(part),
+    verifyTarget: makeVerifyTarget(el),
+    context: await contextFor({ element: el, region: final.rect, box: final.rawBox }),
+  };
+}
+
 async function shootElement() {
   if (companion) return;
   if (host.ownerDocument !== document) return flash('Element picker requires the in-page widget. Close the floating window to pick an element.');
@@ -1660,24 +1717,250 @@ async function shootElement() {
     const el = await inOverlay(() => pickElement({ root }));
     if (!el) return;
     if (!el.isConnected) return flash(GONE);
-    const { error, shot, final } = await captureTarget(el);
-    if (error) return flash(error);
-    const [kx, ky] = [shot.canvas.width / final.vw, shot.canvas.height / final.vh];
-    const { x, y, width, height } = final.rect;
-    const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
-    draft = {
-      kind: 'picked element',
-      name: (componentName(el) ?? el.tagName.toLowerCase()).slice(0, 18),
-      images: [toImage(part)],
-      thumb: toThumb(part),
-      context: await contextFor({ element: el, region: final.rect, box: final.rawBox }),
-    };
+    const got = await captureTarget(el);
+    if (got.error) return flash(got.error);
+    draft = await elementDraft(el, got);
   } finally {
     main.hidden = !wasOpen;
     fab.hidden = wasOpen;
     if (wasOpen && !draft) input.focus();
   }
   addDraft(draft);
+}
+
+// ---------- checking a turn's result ----------
+// Never sent or saved: send() picks the fields that leave the page.
+const makeVerifyTarget = (el) => ({ elementRef: new WeakRef(el), ...verifyElementPath(el) });
+function regionContainersAt(rect) {
+  const el = deepElementAt(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  return el ? scrollableAncestors(el).map((node) => ({ ref: new WeakRef(node), left: node.scrollLeft, top: node.scrollTop })) : [];
+}
+
+// Changes the bar in place. The card itself is never rebuilt for it, so clicks, selections and open editors survive.
+function syncVerifyCard(itemId) {
+  const wrap = log.querySelector(`.changes[data-item-id="${CSS.escape(itemId)}"] > .verify-wrap`);
+  const v = verifyStore.get(`${state.chat}:${itemId}`);
+  if (wrap && v) updateVerifyBar(wrap, v, { off: state.busy || ws?.readyState !== 1 });
+}
+const focusVerifyButton = (itemId, action) =>
+  log.querySelector(`.changes[data-item-id="${CSS.escape(itemId)}"] button[data-verify-action="${CSS.escape(action)}"]:not(:disabled)`)?.focus({ preventScroll: true });
+
+function clearPendingTurn() {
+  pendingTurn?.unsub?.();
+  pendingTurn = null;
+}
+function stopActiveWatch({ finalize = true } = {}) {
+  activeWatch?.({ finalize });
+  activeWatch = null;
+}
+
+// Counts from here on what goes wrong in the page. `attached` holds the signatures of the problems in the message.
+function trackTurn(target, attached) {
+  clearPendingTurn();
+  stopActiveWatch(); // a card that was still settling gets its result now
+  const turn = {
+    chatId: state.chat,
+    startIndex: state.items.length,
+    sawBusy: false,
+    claimed: false,
+    target,
+    baselineSignatures: seenSignatures.snapshot(),
+    attachedSignatures: attached,
+    newStore: createProblemStore({ maxGroups: 25 }),
+    knownStore: createProblemStore({ maxGroups: 25 }),
+    globalTotals: new Map(),
+    onIngest: null,
+    unsub: null,
+  };
+  // Runs after the listener that feeds `triage`, so its totals include this problem.
+  turn.unsub = onProblem((problem, meta) => {
+    const sig = problemSignature(problem);
+    if (!(turn.baselineSignatures.has(sig) ? turn.knownStore : turn.newStore).ingest(problem, meta)) return;
+    const total = triage.totalCountFor(sig);
+    if (total != null) turn.globalTotals.set(sig, total);
+    turn.onIngest?.();
+  });
+  pendingTurn = turn;
+}
+
+// Ties the pending turn to its card and watches the page until the next message.
+function claimTurnChanges(item) {
+  const turn = pendingTurn;
+  pendingTurn = null;
+  turn.claimed = true;
+  const cardArrivedProblemId = latestProblemId();
+  const entry = {
+    chatId: turn.chatId, itemId: item.id, status: 'settling', newProblems: [], recurringAttached: [], stillOccurringKnown: [], allBeforeCard: false,
+    target: turn.target, busy: false, error: null, cleanup: null,
+  };
+  const stampGroups = (list, origin) => list.map((g) => ({ ...g, origin, globalTotalCount: turn.globalTotals.get(g.signature) ?? g.totalCount }));
+  const syncEntry = () => {
+    const fresh = stampGroups(turn.newStore.list(), 'new');
+    const known = turn.knownStore.list().filter((g) => g.lastId > cardArrivedProblemId); // those that stopped before are fixed
+    const recurring = stampGroups(known.filter((g) => turn.attachedSignatures.has(g.signature)), 'recurring');
+    Object.assign(entry, {
+      newProblems: fresh,
+      recurringAttached: recurring,
+      stillOccurringKnown: known.filter((g) => !turn.attachedSignatures.has(g.signature)),
+      allBeforeCard: fresh.length > 0 && fresh.every((g) => g.lastId <= cardArrivedProblemId),
+      status: fresh.length || recurring.length ? 'errors' : 'clean',
+    });
+    syncVerifyCard(entry.itemId);
+  };
+  let throttleTimer = null;
+  let settleTimer = setTimeout(() => {
+    settleTimer = null;
+    syncEntry();
+    turn.onIngest = () => {
+      throttleTimer ??= setTimeout(() => {
+        throttleTimer = null;
+        syncEntry();
+      }, VERIFY_THROTTLE_MS);
+    };
+  }, VERIFY_SETTLE_MS);
+  const stopWatch = ({ finalize = false } = {}) => {
+    const late = throttleTimer !== null; // counted, but not shown yet
+    clearTimeout(settleTimer);
+    clearTimeout(throttleTimer);
+    settleTimer = throttleTimer = null;
+    turn.onIngest = null;
+    turn.unsub?.();
+    if (activeWatch === stopWatch) activeWatch = null;
+    if (finalize && (late || entry.status === 'settling')) syncEntry();
+  };
+  entry.cleanup = stopWatch;
+  activeWatch = stopWatch;
+  verifyStore.set(`${turn.chatId}:${item.id}`, entry);
+}
+
+// Captures the target of an earlier message again: { draft, note } or { error }.
+async function shootTarget(target) {
+  const inPage = host.ownerDocument === document;
+  if (target.kind === 'picked element') {
+    if (!inPage) return { error: 'Recapturing a picked element requires the in-page widget. Close the floating window first.' };
+    return shootElementAgain(target);
+  }
+  if (target.kind === 'screenshot of a selected region') {
+    if (!inPage) return { error: 'Recapturing a page region requires the in-page widget. Close the floating window first.' };
+    return shootRegionAgain(target);
+  }
+  await prepare();
+  const { canvas } = await grab({ hide });
+  return { draft: { kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() }, note: null };
+}
+
+async function shootElementAgain(target) {
+  const gone = { error: 'The original element is no longer on this page. Use Pick or Screen to capture a new target.' };
+  const alive = target.elementRef?.deref();
+  let el = alive?.isConnected ? alive : null;
+  if (!el) {
+    const found = resolveElementPath(target.selectorSteps, { doc: document, expectedTag: target.tag });
+    if (found.reason === 'ambiguous') return { error: 'Multiple elements match the original target after the page updated. Use Pick to select it again.' };
+    if (!found.el) return gone;
+    el = found.el;
+    target.elementRef = new WeakRef(el);
+  }
+  await prepare(); // before scrolling, because the browser's sharing bar changes the size of the page
+  if (!el.isConnected) return gone;
+  const rawRect = el.getBoundingClientRect();
+  if (rawRect.width < 2 || rawRect.height < 2) return { error: 'The original element is hidden or too small to capture.' };
+  const plan = planElementScroll(rawRect, { vw: innerWidth, vh: innerHeight, savedBox: target.savedBox });
+  const scrollSnap = plan.mode === 'none' ? null : snapshotScrollPositions(el);
+  try {
+    if (plan.mode === 'center') el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    else if (plan.mode === 'offset') scrollByOffset(el, plan.deltaX, plan.deltaY);
+    if (scrollSnap) await new Promise((r) => requestAnimationFrame(r));
+    const got = await captureTarget(el);
+    if (got.error) return { error: got.error.includes('off-screen') ? 'The original element is off-screen or hidden. Scroll it into view and try again.' : got.error };
+    const note = wasBoxClipped(target.savedBox, target.savedViewport) ? 'The element was only partly visible in the Before capture' : null;
+    return { draft: await elementDraft(el, got), note };
+  } finally {
+    if (scrollSnap) restoreScrollPositions(scrollSnap);
+  }
+}
+
+async function shootRegionAgain(target) {
+  const outside = { error: 'The saved region is outside the current viewport. Scroll back to it or capture a new region.' };
+  const measureRegion = () => {
+    const nodes = (target.containers ?? []).map((c) => ({ ...c, node: c.ref.deref() }));
+    const live = nodes.filter(({ node }) => node?.isConnected);
+    const containerDeltas = live.map(({ node, left, top }) => ({ dx: left - node.scrollLeft, dy: top - node.scrollTop }));
+    const rect = translateAndClampRegion(target, { scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), vw: innerWidth, vh: innerHeight, containerDeltas });
+    return { rect, containerMissing: live.length < nodes.length };
+  };
+  await prepare();
+  if (!measureRegion().rect) return outside;
+  let shot = await grab({ hide });
+  if (!shot.matchesPage) shot = await grab({ hide, pageOnly: true });
+  const { rect, containerMissing } = measureRegion();
+  if (!rect) return outside;
+  const [kx, ky] = [shot.canvas.width / innerWidth, shot.canvas.height / innerHeight];
+  const part = crop(shot.canvas, { x: rect.x * kx, y: rect.y * ky, width: rect.width * kx, height: rect.height * ky });
+  const { viewportWidth: vw, viewportHeight: vh } = target;
+  const notes = [
+    vw != null && vh != null && (vw !== innerWidth || vh !== innerHeight) ? `Viewport changed since capture (${vw}×${vh} → ${innerWidth}×${innerHeight})` : null,
+    containerMissing ? 'Scrollable container changed since capture' : null,
+  ].filter(Boolean);
+  const verifyRegionContainers = regionContainersAt(rect);
+  const draft = {
+    kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region: rect }), verifyRegionContainers,
+  };
+  return { draft, note: notes.join(' · ') || null };
+}
+
+// Runs a card's action. `run` returns whether the focus should go back to the card's button, which loses it while disabled.
+async function runCardAction(item, v, action, run) {
+  let restoreFocus = false;
+  v.busy = true;
+  v.error = null;
+  syncVerifyCard(item.id);
+  try {
+    restoreFocus = await run();
+  } catch (err) {
+    v.error = err?.message || String(err);
+    restoreFocus = true;
+  } finally {
+    v.busy = false;
+    syncVerifyCard(item.id);
+    if (restoreFocus) focusVerifyButton(item.id, action);
+  }
+}
+// Only marks the card as busy inside attempt(): that refuses to run while another capture is going on.
+async function compareTarget(item, v) {
+  if (v.busy || !v.target?.beforeImage) return;
+  const { beforeImage, name } = v.target; // it may be dropped for newer cards in the meantime
+  await attempt(() => runCardAction(item, v, 'compare', async () => {
+    const { error, draft, note } = await shootTarget(v.target);
+    if (error) throw new Error(error);
+    if (host.ownerDocument === document && document.querySelector('dialog:modal')) {
+      v.error = 'A native modal dialog opened over the page. Close the dialog, then compare again.';
+      return false; // the page cannot take the focus now
+    }
+    const choice = await inOverlay(() => openCompare({ root, beforeImage, afterImage: draft.images[0], label: name, note }));
+    return choice !== 'attach' || !addDraft(draft);
+  }));
+}
+async function recaptureTarget(item, v) {
+  if (v.busy || !v.target) return;
+  if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
+  await attempt(() => runCardAction(item, v, 'recapture', async () => {
+    const { error, draft } = await shootTarget(v.target);
+    if (error) throw new Error(error);
+    return !addDraft(draft);
+  }));
+}
+async function attachVerifyErrors(item, v) {
+  const groups = [...v.newProblems, ...v.recurringAttached];
+  if (v.busy || !groups.length) return;
+  if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
+  await runCardAction(item, v, 'attach-errors', async () => {
+    let failed = false;
+    const ran = await attachTriage(groups, { prompt: buildVerifyErrorPrompt, onError: (text) => {
+      v.error = text;
+      failed = true;
+    } });
+    return failed || !ran;
+  });
 }
 
 // Shows the frozen frame and resolves with a rectangle in its pixels, or null.
@@ -1776,6 +2059,7 @@ function send() {
   const captures = state.drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
   const triageRefs = state.drafts.flatMap((d) => d.triageRefs ?? []);
   if (!post({ t: 'prompt', text, captures })) return flash('Not connected to the hub.');
+  if (!companion) trackTurn(pickPrimaryTarget(state.drafts), new Set(triageRefs.map((r) => r.signature)));
   triage.markSent(triageRefs);
   clearLastInsertion();
   input.value = '';
@@ -2404,7 +2688,12 @@ async function float() {
 
 // ---------- start ----------
 addEventListener('keydown', onShortcut, true);
-addEventListener('pagehide', cancelDictation);
+addEventListener('pagehide', () => {
+  cancelDictation();
+  clearPendingTurn();
+  stopActiveWatch({ finalize: false });
+  verifyStore.clearAll();
+});
 applyPrefs(prefs);
 fetch(new URL('prefs', BASE)).then((r) => r.json()).then((p) => unsaved || applyPrefs(p), () => {});
 addEventListener('focus', () => !main.hidden && !sheet && post({ t: 'git' })); // branches can change outside the chat

@@ -254,6 +254,62 @@ export function selector(el) {
   return parts.join(' > ');
 }
 
+const matchesUniquely = (tree, sel, expected) => {
+  try {
+    const list = tree.querySelectorAll(sel);
+    return list.length === 1 && list[0] === expected;
+  } catch {
+    return false;
+  }
+};
+const stableId = (n) => (n.id && !/^[:«]|\d{4,}/.test(n.id) ? `#${CSS.escape(n.id)}` : null);
+// Not the lower-cased tag name: SVG names such as linearGradient only match as written.
+function tagStep(n) {
+  const twins = [...(n.parentNode?.children ?? [])].filter((c) => c.localName === n.localName);
+  const tag = CSS.escape(n.localName);
+  return twins.length > 1 ? `${tag}:nth-of-type(${twins.indexOf(n) + 1})` : tag;
+}
+// A selector that finds `target`, and nothing else, in its own tree. Null when there is none.
+function uniqueSelector(tree, target) {
+  const concise = [];
+  for (let n = target; n && n !== document.body && concise.length < 5; n = n.parentElement) {
+    const test = n.getAttribute('data-testid');
+    const mark = test ? `[data-testid="${CSS.escape(test)}"]` : stableId(n);
+    concise.unshift(mark ?? tagStep(n));
+    if (mark) break;
+  }
+  const short = concise.join(' > ');
+  if (matchesUniquely(tree, short, target)) return short;
+
+  const steps = [];
+  for (let n = target; n; n = n.parentElement) {
+    const id = stableId(n);
+    if (id && matchesUniquely(tree, id, n)) {
+      steps.unshift(id);
+      break;
+    }
+    steps.unshift(tagStep(n));
+  }
+  const anchored = steps.join(' > ');
+  if (matchesUniquely(tree, anchored, target)) return anchored;
+  const scoped = `:scope > ${anchored}`;
+  return tree instanceof ShadowRoot && matchesUniquely(tree, scoped, target) ? scoped : null;
+}
+// For finding an element again after the page has changed: one selector per open tree, outermost first. Unlike selector(),
+// which is for reading, each one was checked to match that element only.
+export function verifyElementPath(el) {
+  const tag = el.tagName.toLowerCase();
+  const selectorSteps = [];
+  for (let target = el; target; ) {
+    const tree = target.getRootNode();
+    const step = uniqueSelector(tree, target);
+    if (!step) return { selectorSteps: null, tag };
+    selectorSteps.unshift(step);
+    target = tree instanceof ShadowRoot ? tree.host : null;
+  }
+  return { selectorSteps, tag };
+}
+
 // React keeps two copies of its tree and a DOM node may point at the outdated one.
 // Walks down from the root's current copy to find the live twin.
 function liveFiber(fiber) {

@@ -52,6 +52,13 @@ async function frameFromPage() {
     backgroundColor: getComputedStyle(document.body).backgroundColor === 'rgba(0, 0, 0, 0)' ? '#fff' : undefined,
     style: { transform: `translate(${-scrollX}px, ${-scrollY}px)`, transformOrigin: '0 0' },
     filter: (n) => n.dataset?.screensquire === undefined,
+    // Without this, every scrolled pane is drawn from its top. The window's own scroll is in `transform` above, so the shift
+    // the library then also gives the body is taken back. In quirks mode it would shift the body's children: left off there.
+    features: { restoreScrollPosition: document.scrollingElement !== document.body },
+    onCloneNode: (clone) => {
+      const body = [...clone.children].find((n) => n.localName === 'body');
+      if (body) body.style.transform = getComputedStyle(document.body).transform;
+    },
     // The library's own requests are not the app's. Its createContext() spreads our options last, so this object replaces
     // its whole `fetch` default: every field is restated here, and only the marker is new.
     fetch: {

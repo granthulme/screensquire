@@ -106,6 +106,11 @@ export function createProblemStore({ maxGroups = MAX_STORED_GROUPS } = {}) {
     markSent(refs) {
       for (const { signature, lastId, totalCount, count } of refs) store.dismissSignature(signature, lastId, totalCount ?? count ?? null);
     },
+    // A copy, or null.
+    get: (signature) => {
+      const g = groups.get(signature);
+      return g ? { ...g, count: g.totalCount - g.ackedCount } : null;
+    },
     // Copies, latest first.
     list: () => [...groups.values()].map((g) => ({ ...g, count: g.totalCount - g.ackedCount })).sort((a, b) => b.lastId - a.lastId),
     size: () => groups.size,
@@ -316,6 +321,7 @@ export function createTriage({ onAttach, onChange, isEnabled, onDismissEmpty }) 
       sync();
     },
     getActiveCount,
+    totalCountFor: (signature) => store.get(signature)?.totalCount ?? null,
     destroy: () => {
       clearTimeout(timer);
       timer = null;
