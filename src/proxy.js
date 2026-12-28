@@ -322,7 +322,7 @@ export function createDevProxy({ target, config = loadConfig(process.cwd()), tok
 
   const knownHost = (name) => isLoopback(name) || config.allowedHosts.includes(name);
   // Only paths: `http://other/` or `//` in the request line is refused.
-  const pathnameOf = (req) => (req.url.startsWith('/') ? parseUrl(req.url, 'http://x')?.pathname : null) ?? null;
+  const pathnameOf = (req) => (req.url.startsWith('/') && !req.url.startsWith('//') ? parseUrl(req.url, 'http://x')?.pathname : null) ?? null;
   const openUpstream = (req, headers) =>
     (targetUrl.protocol === 'https:' ? https : http).request({
       hostname: targetUrl.hostname.replace(/^\[|\]$/g, ''),
@@ -345,8 +345,8 @@ export function createDevProxy({ target, config = loadConfig(process.cwd()), tok
     if (!knownHost(hostname(req.headers.host))) return plain(403, 'This host is not allowed. See "allowedHosts" in screensquire.config.json.');
     if (req.headers[PROXY_HOP_HEADER]) return plain(508, 'Loop detected: the proxy target leads back to a ScreenSquire proxy.');
 
-    const { host: proxyHost, hostname: proxyHostname } = new URL(`http://${req.headers.host}`);
     const clientProtocol = detectClientProtocol(req);
+    const { host: proxyHost, hostname: proxyHostname } = new URL(`${clientProtocol}//${req.headers.host}`);
     const headers = upstreamHeaders(req, { targetUrl, proxyHost });
     if (req.headers['transfer-encoding']) headers['transfer-encoding'] = 'chunked'; // or a DELETE body would go out unframed
     if (isDocumentNavigationRequest(req)) {
@@ -414,7 +414,8 @@ export function createDevProxy({ target, config = loadConfig(process.cwd()), tok
     if (!knownHost(hostname(req.headers.host)) || (origin && !knownHost(parseUrl(origin)?.hostname ?? ''))) return refuse('403 Forbidden');
     if (req.headers[PROXY_HOP_HEADER]) return refuse('508 Loop Detected');
 
-    const { host: proxyHost } = new URL(`http://${req.headers.host}`);
+    const clientProtocol = detectClientProtocol(req);
+    const { host: proxyHost } = new URL(`${clientProtocol}//${req.headers.host}`);
     const headers = { ...upstreamHeaders(req, { targetUrl, proxyHost }), connection: 'Upgrade', upgrade: req.headers.upgrade };
     delete headers['content-length'];
     const track = (s) => {

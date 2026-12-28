@@ -102,12 +102,13 @@ export function withScreenSquire(nextConfig = {}, options = {}) {
       transpilePackages: [...new Set([...(base?.transpilePackages ?? []), 'screensquire'])],
     });
 
-    // Next.js runs several processes. The first one to get here passes its hub on to those it starts.
-    const { SCREENSQUIRE_NEXT_HUB_URL: inherited, SCREENSQUIRE_NEXT_HUB_PROJECT: inheritedProject } = process.env;
-    if (inherited && inheritedProject === fingerprint && isLoopbackUrl(inherited)) return withUrl(inherited);
-
     const key = JSON.stringify([fingerprint, host ?? null, port ?? null]);
     if (globalThis[NEXT_HUB_KEY] && globalThis[NEXT_HUB_KEY].key !== key) await closeNextHub();
+
+    // Next.js runs several processes. The first one to get here passes its hub on to those it starts.
+    const { SCREENSQUIRE_NEXT_HUB_URL: inherited, SCREENSQUIRE_NEXT_HUB_PROJECT: inheritedProject } = process.env;
+    if (!globalThis[NEXT_HUB_KEY] && inherited && inheritedProject === fingerprint && isLoopbackUrl(inherited)) return withUrl(inherited);
+
     let entry = globalThis[NEXT_HUB_KEY];
     if (!entry) {
       entry = { key, project: fingerprint, url: null, hub: null, listeners: {} };

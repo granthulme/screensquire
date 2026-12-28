@@ -508,3 +508,38 @@ test('screensquire proxy on the command line', async (t) => {
   assert.deepEqual(await once(child, 'exit'), [0, null]);
   assert.throws(() => execFileSync(process.execPath, [cli, 'proxy'], { stdio: 'pipe' }), /Usage: screensquire proxy <target>/);
 });
+
+test('scheme-relative // request targets return 400 and HTTPS :443 Host rewrites Origin cleanly', async (t) => {
+  let seen = null;
+  const port = await upstream(t, (req, res) => {
+    seen = { origin: req.headers.origin, referer: req.headers.referer, host: req.headers.host };
+    res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+  });
+  const proxy = await proxyTo(t, port, { config: { allowedHosts: ['dev.example.test'] } });
+
+  // Raw //evil.example/__screensquire/widget.js must return 400
+  const rawStatus = await new Promise((resolve, reject) => {
+    const sock = net.connect(proxy.port, '127.0.0.1', () => {
+      sock.write('GET //evil.example/__screensquire/widget.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+    });
+    let data = '';
+    sock.setEncoding('utf8').on('data', (d) => (data += d));
+    sock.on('end', () => resolve(data.split('\r\n')[0]));
+    sock.on('error', reject);
+  });
+  assert.match(rawStatus, /^HTTP\/1\.1 400 /);
+
+  // Explicit Host: dev.example.test:443 behind X-Forwarded-Proto: https matches https://dev.example.test Origin/Referer
+  const res = await request(proxy, '/action', {
+    method: 'POST',
+    headers: {
+      host: 'dev.example.test:443',
+      'x-forwarded-proto': 'https',
+      origin: 'https://dev.example.test',
+      referer: 'https://dev.example.test/form',
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seen.origin, `http://localhost:${port}`);
+  assert.equal(seen.referer, `http://localhost:${port}/form`);
+});

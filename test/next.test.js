@@ -417,3 +417,20 @@ test('framework chunks at the top of a stack are skipped', () => {
   const { resolveSource } = createSourceResolver(project(made));
   assert.deepEqual(resolveSource({ ...frames[0], rawUrl: true, framework: 'react', candidateFrames: frames }, { pageOrigin: SITE }), { file: PAGE, line: 12, column: 7, framework: 'react' });
 });
+
+test('in-process config reload with a changed port restarts the hub on the new port', async () => {
+  const { cwd } = project();
+  const s1 = net.createServer();
+  const s2 = net.createServer();
+  await new Promise((r) => s1.listen(0, '127.0.0.1', r));
+  await new Promise((r) => s2.listen(0, '127.0.0.1', r));
+  const p1 = s1.address().port;
+  const p2 = s2.address().port;
+  await Promise.all([new Promise((r) => s1.close(r)), new Promise((r) => s2.close(r))]);
+
+  const url1 = urlOf(await withScreenSquire({}, { ...agent, cwd, port: p1 })(DEV, {}));
+  assert.equal(url1, `http://127.0.0.1:${p1}`);
+  const url2 = urlOf(await withScreenSquire({}, { ...agent, cwd, port: p2 })(DEV, {}));
+  assert.equal(url2, `http://127.0.0.1:${p2}`);
+  assert.equal((await identify(url2)).status, 200);
+});
