@@ -251,7 +251,7 @@ shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAY
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
 const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
-const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.jpeg', BASE).href, alt: '' }));
+const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.svg', BASE).href, alt: '' }));
 let activeProblems = 0; // as shown on the badge
 const triage = createTriage({
   isEnabled: () => !companion && prefs.errorBadge !== false,

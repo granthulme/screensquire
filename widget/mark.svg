@@ -1,5 +1,125 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
-  <!-- Placeholder. Replace this file to change the button; the artwork fills a 48 by 48 square. -->
-  <rect width="48" height="48" rx="10" fill="#f2b84b"/>
-  <path d="M12 14h24v17H23l-7 6v-6h-4z" fill="none" stroke="#1b1505" stroke-width="3" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Deep dark radial background matching the ScreenSquire palette -->
+    <radialGradient id="sq-bg" cx="50%" cy="48%" r="54%">
+      <stop offset="0%" stop-color="#121e2b"/>
+      <stop offset="56%" stop-color="#0a1018"/>
+      <stop offset="100%" stop-color="#05080d"/>
+    </radialGradient>
+
+    <!-- Inner circular ring gradient: cyan -> blue -> violet -> magenta -->
+    <linearGradient id="sq-ring" x1="10%" y1="12%" x2="90%" y2="88%">
+      <stop offset="0%" stop-color="#22eeff"/>
+      <stop offset="36%" stop-color="#3da6ff"/>
+      <stop offset="68%" stop-color="#a25aff"/>
+      <stop offset="100%" stop-color="#e34dff"/>
+    </linearGradient>
+
+    <!-- Q letterform gradient: electric cyan to vivid violet/magenta -->
+    <linearGradient id="sq-q" x1="2%" y1="8%" x2="95%" y2="95%">
+      <stop offset="0%" stop-color="#1eeaff"/>
+      <stop offset="38%" stop-color="#4ea2ff"/>
+      <stop offset="72%" stop-color="#a460ff"/>
+      <stop offset="100%" stop-color="#d84ef5"/>
+    </linearGradient>
+
+    <!-- Comet trail gradient -->
+    <linearGradient id="sq-comet" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38d9ff" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#4e8dff" stop-opacity="0.5"/>
+      <stop offset="74%" stop-color="#c64ff5" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#2eeaff" stop-opacity="1"/>
+    </linearGradient>
+
+    <!-- Sparkle core gradient -->
+    <radialGradient id="sq-spark" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="42%" stop-color="#76f5ff"/>
+      <stop offset="100%" stop-color="#18daff"/>
+    </radialGradient>
+
+    <!-- Soft neon blur filters (used on halo layers only so foreground stays crisp) -->
+    <filter id="sq-glow-soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4.5"/>
+    </filter>
+    <filter id="sq-ring-halo" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+
+    <!-- Shared bold geometric S shape (flat horizontal bars, slanted terminals) -->
+    <path id="sq-s-shape" d="
+      M 119 85
+      L 76 85
+      C 57 85 47 96 47 110
+      C 47 124 57 133 74 133
+      L 90 133
+      C 97 133 101 137 101 142
+      C 101 147 97 151 90 151
+      L 59 151
+      L 46 169
+      L 92 169
+      C 111 169 122 158 122 141
+      C 122 126 111 116 93 116
+      L 77 116
+      C 70 116 67 113 67 109
+      C 67 104 70 101 77 101
+      L 107 101
+      Z
+    "/>
+
+    <!-- Mask that carves a uniform dark gap between S and Q -->
+    <mask id="sq-q-mask">
+      <rect width="256" height="256" fill="#ffffff"/>
+      <use href="#sq-s-shape" fill="#000000" stroke="#000000" stroke-width="9" stroke-linejoin="round"/>
+    </mask>
+
+    <!-- Circular clip for the entire badge -->
+    <clipPath id="sq-clip">
+      <circle cx="128" cy="128" r="128"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#sq-clip)">
+    <!-- Background disc -->
+    <circle cx="128" cy="128" r="128" fill="url(#sq-bg)"/>
+
+    <!-- Subtle outer rim + glowing halo + crisp thin cyan/purple inner circle -->
+    <circle cx="128" cy="128" r="121" fill="none" stroke="#182534" stroke-width="4"/>
+    <circle cx="128" cy="128" r="115" fill="none" stroke="url(#sq-ring)" stroke-width="6" opacity="0.55" filter="url(#sq-ring-halo)"/>
+    <circle cx="128" cy="128" r="115" fill="none" stroke="url(#sq-ring)" stroke-width="3.2"/>
+
+    <!-- Q letterform (ring + inner diagonal tail flush with baseline y=169), masked away from S -->
+    <g mask="url(#sq-q-mask)">
+      <path d="
+        M 157 85
+        A 42 42 0 1 0 157 169
+        A 42 42 0 1 0 157 85
+        Z
+        M 157 105
+        A 22 22 0 1 1 157 149
+        A 22 22 0 1 1 157 105
+        Z
+      " fill="url(#sq-q)" fill-rule="evenodd"/>
+      <!-- Diagonal tail starting inside the counter and ending flush at y=169 -->
+      <polygon points="154,136 168,125 203,169 179,169" fill="url(#sq-q)"/>
+    </g>
+
+    <!-- Crisp off-white S letterform -->
+    <use href="#sq-s-shape" fill="#f3f7fc"/>
+
+    <!-- Top-right cyan 4-point sparkle (halo + crisp core) -->
+    <g transform="translate(199, 85)">
+      <path d="M 0 -16 C 1.8 -5.5 5.5 -1.8 16 0 C 5.5 1.8 1.8 5.5 0 16 C -1.8 5.5 -5.5 1.8 -16 0 C -5.5 -1.8 -1.8 -5.5 0 -16 Z" fill="#1eeaff" opacity="0.7" filter="url(#sq-glow-soft)"/>
+      <path d="M 0 -15.5 C 1.7 -5.2 5.2 -1.7 15.5 0 C 5.2 1.7 1.7 5.2 0 15.5 C -1.7 5.2 -5.2 1.7 -15.5 0 C -5.2 -1.7 -1.7 -5.2 0 -15.5 Z" fill="url(#sq-spark)"/>
+    </g>
+
+    <!-- Tapered comet underline ending in a glowing cyan orb (halo + crisp core) -->
+    <g>
+      <path d="M 70 187 L 166 183.4 L 166 190.6 Z" fill="url(#sq-comet)" opacity="0.65" filter="url(#sq-glow-soft)"/>
+      <circle cx="167" cy="187" r="7" fill="#2eeaff" opacity="0.55" filter="url(#sq-glow-soft)"/>
+      <path d="M 70 187 L 166 184 L 166 190 Z" fill="url(#sq-comet)"/>
+      <circle cx="167" cy="187" r="4.8" fill="#2eeaff"/>
+      <circle cx="167" cy="187" r="2.1" fill="#e6fcff"/>
+    </g>
+  </g>
 </svg>
