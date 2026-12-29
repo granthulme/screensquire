@@ -185,6 +185,8 @@ test('other servers are generic and get no link, and anything unsafe is not a re
   const known = parseRemote('https://github.com/me/app');
   for (const sha of ['', 'abc', 'main', `${SHA})`, null, 1234567]) assert.equal(commitWebUrl(known, sha), null);
   assert.equal(commitWebUrl(null, SHA), null);
+  assert.equal(commitWebUrl({ provider: 'azure', host: 'dev.azure.com', segments: ['org', 'only'] }, SHA), null);
+  assert.equal(commitWebUrl({ provider: 'azure', host: 'dev.azure.com' }, SHA), null);
 });
 
 test('credentials are removed from errors, in URLs and on their own', () => {
@@ -256,6 +258,10 @@ test('errors are cleaned relative to the repository, also from a subfolder', asy
   const sibling = path.join(dir, 'other/.git');
   const text = await sanitizeGitError(path.join(cwd, 'packages/web'), new Error(`${cwd}/a.txt ${cwd}/.git/index.lock ${bare} ${sibling}`));
   assert.equal(text, `<project>/a.txt <project>/index.lock <remote> ${sibling}`);
+
+  // A valueless boolean remote key in .git/config has no newline in `git config --null` output and must be ignored.
+  writeFileSync(path.join(cwd, '.git/config'), `${readFileSync(path.join(cwd, '.git/config'), 'utf8')}\n[remote "broken"]\n\turl\n`);
+  assert.equal(await sanitizeGitError(cwd, new Error(`bad config key ${cwd}/remote.broken.url`)), 'bad config key <project>/remote.broken.url');
 });
 
 test('a push to a folder that is gone fails without naming it', async () => {

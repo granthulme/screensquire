@@ -129,13 +129,16 @@ function azureParts(host, s) {
 export function commitWebUrl(remoteInfo, sha) {
   if (!remoteInfo || typeof sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(sha)) return null;
   const { provider, host, segments } = remoteInfo;
+  if (!Array.isArray(segments)) return null;
   const at = (parts) => parts.map((s) => encodeURIComponent(s)).join('/');
   if (provider === 'github') return `https://github.com/${at(segments)}/commit/${sha}`;
   if (provider === 'gitlab') return `https://gitlab.com/${at(segments)}/-/commit/${sha}`;
   if (provider === 'bitbucket') return `https://bitbucket.org/${at(segments)}/commits/${sha}`;
   if (provider === 'codeberg') return `https://codeberg.org/${at(segments)}/commit/${sha}`;
   if (provider === 'azure') {
-    const [org, project, name] = azureParts(host, segments);
+    const parts = azureParts(host, segments);
+    if (!parts) return null;
+    const [org, project, name] = parts;
     return `https://dev.azure.com/${at([org, project])}/_git/${at([name])}/commit/${sha}`;
   }
   return null;
@@ -263,7 +266,10 @@ async function readGitErrorContext(cwd) {
     attempt(root, ['remote']),
   ]);
   const pushUrls = await Promise.all(lines(remotes).map((name) => attempt(root, ['remote', 'get-url', '--push', '--', name])));
-  const urls = configured.split('\0').map((entry) => entry.slice(entry.indexOf('\n') + 1).trim());
+  const urls = configured.split('\0').map((entry) => {
+    const nl = entry.indexOf('\n');
+    return nl < 0 ? '' : entry.slice(nl + 1).trim();
+  });
   return {
     root,
     gitDir: gitDirRel ? path.resolve(root, gitDirRel) : null,
