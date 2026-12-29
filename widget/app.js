@@ -143,6 +143,23 @@ textarea::placeholder{color:var(--dim)}
 .bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad);color:var(--onbad)}
 @keyframes ss-pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--bad) 50%,transparent)}50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--bad) 0%,transparent)}}
 @media(prefers-reduced-motion:reduce){.bar .on{animation:none}}
+.stop-btn{flex:none;width:34px;height:34px;margin-right:2px;display:grid;place-items:center;border:1px solid var(--bad);border-radius:8px;color:var(--bad)}
+.queue-bar{display:flex;flex-direction:column;gap:4px;max-height:150px;overflow:auto;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--deep);font-size:12.5px}
+.queue-head,.queue-item{display:flex;align-items:center;gap:6px;min-width:0}.queue-head{min-height:26px}.queue-head strong{font-weight:600;margin-right:auto}
+.queue-paused{color:var(--bad)}.queue-bar .btn{flex:none;padding:2px 8px;font-size:12px}
+.queue-item .ic{width:24px;height:24px;color:var(--dim)}.queue-item .ic svg{width:14px;height:14px}
+.queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queue-thumb{flex:none;display:flex;align-items:center;gap:3px;color:var(--dim)}.queue-thumb img{width:30px;height:22px;object-fit:cover;border:1px solid var(--line);border-radius:4px;display:block}
+.queue-item input,.queue-item textarea{flex:1;min-width:0;min-height:0;padding:4px 6px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font-size:16px}
+@media(min-width:481px){.queue-item input,.queue-item textarea{font-size:12.5px}}
+.fab.attn{outline:2px solid var(--bad);outline-offset:3px;animation:ss-attn 1.6s ease-in-out infinite}
+@keyframes ss-attn{50%{outline-offset:7px}}
+@media(prefers-reduced-motion:reduce){.fab.attn{animation:none}}
+.fab-toast{position:fixed;z-index:2147483646;display:flex;flex-direction:column;gap:8px;padding:10px;background:var(--bg);border:1px solid var(--link);border-radius:10px;box-shadow:0 10px 30px #000a;font-size:13px;overflow-wrap:anywhere}
+.fab-toast.ask-toast{border-color:var(--bad)}.fab-toast p{margin:0}
+.fab-toast-head{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}.fab-toast-head strong{font-weight:600}
+.fab-toast-head .ic{width:22px;height:22px;color:var(--dim)}.fab-toast-head .ic svg{width:14px;height:14px}
+.fab-toast-detail{max-height:140px;margin:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .send{flex:none;width:34px;height:34px;display:grid;place-items:center;background:var(--act);color:var(--onact);border-radius:8px}.send:hover:not(:disabled){background:var(--act2)}
 .dict-bar{display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);font-size:12.5px}
 .dict-bar .dict-label{flex:1;min-width:0;color:var(--text);display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -252,7 +269,30 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .mcp-step-ok{color:var(--add)}.mcp-step-bad{color:var(--bad)}.mcp-step-dim{color:var(--dim)}
 `;
 
-const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null, mcp: null };
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null, mcp: null, queue: [], queuePaused: false, queuePauseReason: null, queuePauseDetail: null };
+const MAX_QUEUE = 5; // as in the hub
+const RESTORE_MS = 15_000; // how long a follow-up without an answer waits for the hub to come back
+const pendingEnqueues = new Map(); // id -> { id, text, drafts, target, triageRefs, timer, socket }: sent, and the hub has not said that it has them
+const queuedVerifyMeta = new Map(); // id -> { target, triageRefs }: what the card of a queued turn needs
+const hadActiveChatOnBoot = !companion && load(sessionStorage, 'activeChat') === '1'; // something was going on when the page was reloaded
+let hasReceivedChatSnapshot = false;
+let awaitingBootToast = hadActiveChatOnBoot;
+let attention = null; // what the closed chat wants, in the button's label
+let toast = null; // { kind: 'ask' | 'done', id, el, shown, onShow, measure, dispose } beside the button
+let dismissedAsk = null; // the approval whose popover was hidden
+const pendingPermission = () => state.items.findLast((x) => x.type === 'permission' && !x.answer) ?? null;
+// So a page reloaded with the chat closed joins again only when there is something to follow.
+function syncActiveChatFlag() {
+  if (companion || !hasReceivedChatSnapshot || !chatJoined) return;
+  keep(sessionStorage, 'activeChat', state.busy || state.queue.length || pendingPermission() ? '1' : null);
+}
+// crypto.randomUUID() is missing on plain http pages other than localhost.
+function makeUuid() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+}
 const savedPageId = !companion ? load(sessionStorage, 'pageId') : null;
 if (!companion) keep(sessionStorage, 'pageId', null);
 let pageId = !companion ? (savedPageId || crypto.randomUUID()) : null;
@@ -315,7 +355,7 @@ const triage = createTriage({
 });
 fab.append(triage.badge);
 function updateFabLabel() {
-  const label = activeProblems > 0 ? `Open ScreenSquire (${plural(activeProblems, 'runtime problem')})` : 'Open ScreenSquire';
+  const label = `Open ScreenSquire${attention ? ` — ${attention}` : ''}${activeProblems > 0 ? ` (${plural(activeProblems, 'runtime problem')})` : ''}`;
   const combo = prefs.keys.chat;
   fab.setAttribute('aria-label', label);
   fab.title = combo ? `${label} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : label;
@@ -345,15 +385,19 @@ const log = h('div', { className: 'log', role: 'log' });
 const chips = h('div', { className: 'chips' });
 const dictBar = h('div', { className: 'dict-bar', hidden: true });
 const origBar = h('div', { className: 'dict-bar', hidden: true });
+const queueBar = h('div', { className: 'queue-bar', role: 'group', 'aria-label': 'Queued messages', hidden: true });
 const input = h('textarea', {
   placeholder: 'What should change?',
   'aria-label': 'Message',
-  oninput: () => checkLastInsertion(),
+  oninput: () => {
+    checkLastInsertion();
+    updateSendBtn();
+  },
   onkeydown: (e) => {
     if (e.key !== 'Enter' || e.isComposing) return;
     e.preventDefault();
     // Any Enter that does not send adds a line, so nothing is sent by surprise.
-    if (enterCombo(e, MAC) === prefs.send) send();
+    if (enterCombo(e, MAC) === prefs.send) sendOrQueue();
     else if (!input.ownerDocument.execCommand('insertText', false, '\n')) input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
   },
   onpaste: pasteImages,
@@ -379,7 +423,15 @@ const micBtn = h('button', {
     openMicMenu();
   },
 }, icon('mic'));
-const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => (state.busy ? post({ t: 'cancel' }) : send()) });
+const stopBtn = button('stop', 'Stop', () => post({ t: 'cancel' }), 'stop-btn');
+stopBtn.hidden = true;
+const sendBtn = h('button', { type: 'button', className: 'send', onclick: () => sendOrQueue() });
+const sendOrQueue = () => (state.busy ? queueFollowUp() : send());
+function updateSendBtn() {
+  const connected = ws?.readyState === 1;
+  const room = state.queue.length + pendingEnqueues.size < MAX_QUEUE;
+  sendBtn.disabled = !connected || (state.busy && !(room && (input.value.trim() || state.drafts.length)));
+}
 const settingsBtn = button('settings', 'Settings', openSettings);
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
@@ -427,8 +479,8 @@ const chatBox = h(
   repoBar,
   log,
   triage.strip,
-  h('footer', {}, dictBar, origBar, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, sendBtn)),
+  h('footer', {}, dictBar, origBar, queueBar, chips, input, h('div', { className: 'bar' },
+    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, stopBtn, sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -451,9 +503,12 @@ function setOpen(open) {
   main.hidden = !open;
   fab.hidden = open || companion;
   if (open) {
+    dismissedAsk = null;
+    attention = null;
     connect({ join: true });
     input.focus();
   }
+  syncAttention();
 }
 
 // ---------- history ----------
@@ -542,6 +597,7 @@ function place(next) {
   root.dataset.y = upright ? (at < 0.5 ? 'top' : 'bottom') : side;
   layout.sync();
   updateDockBtn();
+  syncFabToast();
 }
 const share01 = (px, total) => Math.min(1, Math.max(0, (px - MARGIN) / Math.max(1, total - SIZE - 2 * MARGIN)));
 
@@ -556,6 +612,7 @@ fab.addEventListener('pointerdown', (e) => {
     dragged = true;
     fab.classList.add('drag');
     fab.style.cssText = `left:${Math.min(innerWidth - SIZE, Math.max(0, m.clientX - dx))}px;top:${Math.min(innerHeight - SIZE, Math.max(0, m.clientY - dy))}px`;
+    syncFabToast();
   };
   const end = () => {
     fab.removeEventListener('pointermove', move);
@@ -592,7 +649,132 @@ const layout = attachPanelLayout({
   },
 });
 place();
-addEventListener('resize', () => layout.sync());
+addEventListener('resize', () => {
+  layout.sync();
+  syncFabToast();
+});
+
+// ---------- what the closed chat wants ----------
+const isMinimized = () => !companion && host.ownerDocument === document && main.hidden;
+const lastTurnItems = () => state.items.slice(state.items.findLastIndex((x) => x.type === 'user') + 1);
+
+function closeToast() {
+  toast?.dispose?.();
+  toast?.el.remove();
+  toast = null;
+}
+function openToast(next) {
+  closeToast();
+  toast = { shown: false, ...next };
+  toast.el.hidden = true;
+  root.append(toast.el);
+  syncFabToast();
+}
+// Beside the button, on the side with room, and inside the window.
+function syncFabToast() {
+  if (!toast) return;
+  const visible = isMinimized() && !modalActive;
+  toast.el.hidden = !visible;
+  if (visible && !toast.shown) toast.onShow?.();
+  toast.shown = visible;
+  if (!visible) return;
+  const box = fab.getBoundingClientRect();
+  const toRight = fab.classList.contains('drag') ? box.x + box.width / 2 < innerWidth / 2 : root.dataset.x === 'left';
+  const room = (toRight ? innerWidth - box.right : box.left) - 20;
+  toast.el.style.cssText = `width:${Math.max(160, Math.min(300, room))}px`;
+  toast.measure?.();
+  const { offsetWidth: w, offsetHeight: hgt } = toast.el;
+  const clamp = (v, max) => Math.max(8, Math.min(v, max));
+  toast.el.style.left = `${clamp(toRight ? box.right + 12 : box.left - 12 - w, innerWidth - w - 8)}px`;
+  toast.el.style.top = `${clamp(box.y + (box.height - hgt) / 2, innerHeight - hgt - 8)}px`;
+}
+
+function syncAttention() {
+  const ask = isMinimized() ? pendingPermission() : null;
+  fab.classList.toggle('attn', Boolean(ask));
+  if (ask) attention = 'Approval needed';
+  else if (attention === 'Approval needed' || state.busy) attention = null;
+  if (!isMinimized() || (toast?.kind === 'ask' && toast.id !== ask?.id)) closeToast();
+  if (ask && toast?.id !== ask.id && dismissedAsk !== ask.id) showApprovalToast(ask);
+  updateFabLabel();
+}
+
+const toastHead = (text, label, close) => h('div', { className: 'fab-toast-head' }, h('strong', { textContent: text }), button('close', label, close, 'ic'));
+const toastBtn = (text, onclick, className = 'btn') => h('button', { type: 'button', className, textContent: text, onclick });
+
+// Allows only what can be read in full right here. Nothing gets the focus, so no key press meant for the app answers it.
+function showApprovalToast(item) {
+  const detail = item.detail ?? '';
+  const isReject = (o) => /^reject/.test(o.kind ?? '');
+  let shownAt = Infinity;
+  let complex = null;
+  const open = () => {
+    setOpen(true);
+    log.children[state.items.findIndex((x) => x.type === 'permission' && x.id === item.id)]?.scrollIntoView({ block: 'center' });
+  };
+  const pre = detail ? h('pre', { className: 'fab-toast-detail', tabIndex: 0, 'aria-label': 'Full request', textContent: detail }) : null;
+  const note = h('p', { textContent: 'Open chat to review full command before allowing' });
+  const row = h('div', { className: 'row' });
+  const answerBtn = (o) => toastBtn(o.name, () => {
+    if (!isReject(o) && performance.now() - shownAt < 350) return; // a click that was meant for the app
+    post({ t: 'answer', id: item.id, option: o.id });
+  }, o.kind === 'allow_once' ? 'btn main' : 'btn');
+  const measure = () => {
+    const now = complex || /[\r\n\u2028\u2029]/.test(detail) || detail.length > 160 || Boolean(pre && pre.scrollHeight > pre.clientHeight);
+    if (now === complex) return;
+    complex = now;
+    note.hidden = !complex;
+    row.replaceChildren(...item.options.filter((o) => !complex || isReject(o)).map(answerBtn), toastBtn('Open', open, complex ? 'btn main' : 'btn'));
+  };
+  const hideIt = () => {
+    dismissedAsk = item.id;
+    closeToast();
+  };
+  openToast({
+    kind: 'ask', id: item.id, measure,
+    onShow: () => (shownAt = performance.now()),
+    el: h('div', { className: 'fab-toast ask-toast', role: 'alertdialog', 'aria-label': 'Approval needed', onkeydown: (e) => e.key === 'Escape' && hideIt() },
+      toastHead('Approval needed', 'Hide', hideIt), h('p', { textContent: item.title }), pre, note, row),
+  });
+}
+
+// Says first how the turn ended: a crash or a stop is never hidden behind the files it changed.
+function showTurnCompletionToast(turnItems) {
+  const card = turnItems.find((x) => x.type === 'changes');
+  const failed = turnItems.some((x) => x.type === 'error');
+  const stopped = turnItems.some((x) => x.type === 'notice' && x.text.startsWith('Stopped:'));
+  const nextStarting = state.queue.length > 0 && !state.queuePaused;
+  const headline = [
+    failed ? 'Turn failed' : stopped ? 'Turn stopped' : card ? 'Done' : 'Reply ready',
+    card && `${plural(card.files.length, 'file')} changed`,
+    nextStarting && 'next message starting',
+  ].filter(Boolean).join(' · ');
+  const before = () => (card ? verifyStore.get(`${state.chat}:${card.id}`) : null);
+  let timer = 0;
+  const wait = () => {
+    clearTimeout(timer);
+    timer = setTimeout(closeToast, 8000);
+  };
+  const el = h('div', {
+    className: 'fab-toast', role: 'status',
+    onpointerenter: () => clearTimeout(timer),
+    onfocusin: () => clearTimeout(timer),
+    onpointerleave: () => el.contains(shadow.activeElement) || wait(),
+    onfocusout: (e) => el.contains(e.relatedTarget) || el.matches(':hover') || wait(),
+    onkeydown: (e) => e.key === 'Escape' && closeToast(),
+  },
+  toastHead(headline, 'Dismiss', closeToast),
+  h('div', { className: 'row' },
+    toastBtn('Open', () => setOpen(true), 'btn main'),
+    !nextStarting && before()?.target?.beforeImage ? toastBtn('Compare', () => {
+      const v = before();
+      setOpen(true);
+      if (v) compareTarget(card, v);
+    }) : null));
+  attention = 'Turn finished';
+  updateFabLabel();
+  openToast({ kind: 'done', id: null, el, onShow: wait, dispose: () => clearTimeout(timer) });
+}
 
 // ---------- connection ----------
 async function getToken() {
@@ -614,6 +796,8 @@ const sendTabMeta = () => {
   if (!companion && ws?.readyState === 1) post({ t: 'tabMeta', ...currentPageMeta() });
 };
 const wantsMcpPresence = () => !companion && Boolean(state.mcp?.enabled);
+// Joining a chat starts its agent, so a tab with the chat closed joins only while something is going on in it.
+const needsChat = () => companion || !main.hidden || state.busy || state.queue.length > 0 || Boolean(pendingPermission()) || (!hasReceivedChatSnapshot && hadActiveChatOnBoot);
 
 async function initPresence({ force = false } = {}) {
   if (companion || ws || !main.hidden || presenceProbing) return;
@@ -628,7 +812,7 @@ async function initPresence({ force = false } = {}) {
     if (!res?.ok) return;
     const data = await res.json().catch(() => null);
     if (data?.mcp) state.mcp = data.mcp;
-    if (state.mcp?.enabled && !ws && main.hidden) connect({ join: false });
+    if (state.mcp?.enabled && !ws && main.hidden) connect({ join: needsChat() });
   } finally {
     presenceProbing = false;
   }
@@ -701,8 +885,11 @@ async function connect({ join = true } = {}) {
     dictationSheet?.lost();
     mcpSheet?.lost();
     settings?.lost();
+    // The hub may have taken these just before: that is known once this page is back in the chat.
+    for (const p of pendingEnqueues.values()) p.timer ??= setTimeout(() => restoreFollowUps([p], 'The hub cannot be reached. Your follow-up is back in the message box.'), RESTORE_MS);
     renderBar();
     if (e.code === 4401) {
+      restoreFollowUps([...pendingEnqueues.values()], 'Your follow-up was not sent and is back in the message box.');
       keep(localStorage, 'token', null);
       if (companion || !main.hidden) askToken('That token was not accepted.');
     } else reconnect();
@@ -712,7 +899,7 @@ async function connect({ join = true } = {}) {
 function reconnect() {
   if (retry === 1 && (companion || !main.hidden)) showEmpty('Cannot reach the ScreenSquire hub. Start it in your project with: screensquire');
   setTimeout(
-    () => (companion || !main.hidden || state.busy || wantsMcpPresence()) && connect({ join: companion || !main.hidden }),
+    () => (needsChat() || wantsMcpPresence()) && connect({ join: needsChat() }),
     Math.min(10000, 500 * 2 ** retry++),
   );
 }
@@ -814,6 +1001,7 @@ function receive(m) {
       },
     );
   } else if (m.t === 'chat') {
+    hasReceivedChatSnapshot = true;
     chatJoined = true;
     joinRequested = false;
     if (typeof m.pageId === 'string' && m.pageId) pageId = m.pageId;
@@ -827,6 +1015,7 @@ function receive(m) {
       ready: m.ready,
       busy: m.busy,
       items: m.items,
+      ...queueOf(m),
       ...(m.dictation !== undefined && { dictation: m.dictation }),
       ...(m.mcp !== undefined && { mcp: m.mcp }),
     });
@@ -836,14 +1025,21 @@ function receive(m) {
       clearPendingTurn();
       stopActiveWatch();
     } else if (pendingTurn?.chatId === m.id) {
-      // Connected again during a turn, whose card may have come in the meantime.
-      const card = m.busy ? null : state.items.slice(pendingTurn.startIndex).find((x) => x.type === 'changes');
-      if (m.busy) pendingTurn.sawBusy = true;
+      // Connected again during a turn, whose card may have come in the meantime. A queued turn may have begun as well.
+      const since = state.items.slice(pendingTurn.startIndex);
+      const next = since.findIndex((x, i) => i > 0 && x.type === 'user');
+      const card = since.slice(0, next < 0 ? undefined : next).find((x) => x.type === 'changes');
+      if (m.busy && next < 0) pendingTurn.sawBusy = true;
       else if (card) claimTurnChanges(card);
       else clearPendingTurn();
     }
+    reconcileFollowUps(m, switched);
     keep(sessionStorage, 'chat', m.id);
     renderLog();
+    if (awaitingBootToast) {
+      awaitingBootToast = false;
+      if (isMinimized() && !m.busy && !pendingPermission() && lastTurnItems().length) showTurnCompletionToast(lastTurnItems()); // it ended during the reload
+    }
     post({ t: 'git' });
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
     if (settings && !state.diagnostics) post({ t: 'diagnostics' }); // opened while there was no connection
@@ -971,8 +1167,25 @@ function receive(m) {
       if (m.busy) pendingTurn.sawBusy = true;
       else if (pendingTurn.sawBusy) clearPendingTurn(); // over, without edits. An idle status from before the turn does not count.
     }
-    if (state.busy && !m.busy) post({ t: 'git' });
+    const ended = state.busy && !m.busy;
+    if (ended) post({ t: 'git' });
     Object.assign(state, { busy: m.busy, ready: m.ready, settings: m.settings });
+    // The hub told before this whether the queue goes on.
+    if (ended && isMinimized() && !pendingPermission() && lastTurnItems().length) showTurnCompletionToast(lastTurnItems());
+  } else if (m.t === 'queue') {
+    Object.assign(state, queueOf(m));
+    for (const { id } of m.queue) acceptFollowUp(id);
+  } else if (m.t === 'queueStarted') {
+    Object.assign(state, queueOf(m));
+    acceptFollowUp(m.id);
+    const meta = queuedVerifyMeta.get(m.id);
+    queuedVerifyMeta.delete(m.id);
+    if (editingQueued?.id === m.id) flash('That message was sent before the edit was saved.');
+    if (!companion) trackTurn(meta?.target ?? null, new Set((meta?.triageRefs ?? []).map((r) => r.signature)), { interrupted: true });
+  } else if (m.t === 'queueError') {
+    const p = pendingEnqueues.get(m.id);
+    if (p) restoreFollowUps([p], m.text);
+    else flash(m.text);
   } else if (m.t === 'git') {
     state.repo = m.repo;
     renderRepo();
@@ -992,6 +1205,10 @@ function receive(m) {
       clearLastInsertion();
       clearPendingTurn();
       stopActiveWatch({ finalize: false });
+      if (pendingEnqueues.size) restoreFollowUps([...pendingEnqueues.values()], 'That chat was deleted. Your follow-up is back in the message box.');
+      queuedVerifyMeta.clear();
+      Object.assign(state, queueOf({}));
+      keep(sessionStorage, 'activeChat', null);
       post({ t: 'new' });
     }
     if (historyOpen) renderHistory();
@@ -1009,7 +1226,11 @@ function receive(m) {
     if (main.hidden) setOpen(true);
     addDraft({ ...m.capture, thumb: m.capture.images[0], name: 'From app' });
   } else if (m.t === 'trigger') attempt(m.kind === 'clip' ? toggleClip : shoot);
-  if (m.t === 'chat' || m.t === 'status') renderBar();
+  if (['chat', 'status', 'queue', 'queueStarted', 'queueError'].includes(m.t)) renderBar();
+  if (['chat', 'status', 'queue', 'queueStarted', 'item'].includes(m.t)) {
+    syncActiveChatFlag();
+    syncAttention();
+  }
 }
 
 // ---------- rendering ----------
@@ -1423,10 +1644,14 @@ function renderBar() {
     if (s) lists.push(pick(s.name, s.options, s.value, (value) => post({ t: 'set', id, value }), state.busy || !connected));
   }
   picks.replaceChildren(...lists);
-  sendBtn.replaceChildren(icon(state.busy ? 'stop' : 'send'));
-  sendBtn.title = state.busy ? 'Stop' : 'Send';
+  sendBtn.replaceChildren(icon(state.busy ? 'queue' : 'send'));
+  sendBtn.title = state.busy ? 'Queue follow-up' : 'Send';
   sendBtn.setAttribute('aria-label', sendBtn.title);
-  sendBtn.disabled = !connected;
+  updateSendBtn();
+  if (!state.busy && shadow.activeElement === stopBtn) input.focus({ preventScroll: true }); // it is about to go
+  stopBtn.hidden = !state.busy;
+  stopBtn.disabled = !connected;
+  renderQueue();
   fab.classList.toggle('busy', state.busy);
   renderRepo();
   syncChangeCards();
@@ -1548,6 +1773,7 @@ function openCommit() {
 const isRedaction = (stroke) => stroke.tool === 'redact';
 const markedAs = (strokes) => [strokes.every(isRedaction) ? null : 'Annotated', strokes.some(isRedaction) ? 'Redacted' : null].filter(Boolean).join(' · ');
 function renderChips() {
+  updateSendBtn();
   chips.hidden = !state.drafts.length;
   chips.replaceChildren(...state.drafts.map((d) => {
     const remove = button('close', 'Remove attachment', () => {
@@ -1713,10 +1939,12 @@ const RUN = {
 let modalActive = false; // an overlay is open: shortcuts are swallowed, not run
 async function inOverlay(run) {
   modalActive = true;
+  syncFabToast();
   try {
     return await run();
   } finally {
     modalActive = false;
+    syncFabToast();
   }
 }
 // On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
@@ -2211,6 +2439,7 @@ async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null
     });
     if (!added) return;
     if (!input.value.trim()) input.value = prompt(sent); // fixed wording: nothing from the page may pose as the user
+    updateSendBtn();
     if (total > sent.length) flash(`${sent.length} of ${total} problems attached — ${total - sent.length} remaining.`);
     input.focus();
   };
@@ -2399,15 +2628,16 @@ function clearPendingTurn() {
   pendingTurn?.unsub?.();
   pendingTurn = null;
 }
-function stopActiveWatch({ finalize = true } = {}) {
-  activeWatch?.({ finalize });
+function stopActiveWatch({ finalize = true, interrupted = false } = {}) {
+  activeWatch?.({ finalize, interrupted });
   activeWatch = null;
 }
 
 // Counts from here on what goes wrong in the page. `attached` holds the signatures of the problems in the message.
-function trackTurn(target, attached) {
+// `interrupted`: the hub started this turn by itself, perhaps before the page had settled after the last one.
+function trackTurn(target, attached, { interrupted = false } = {}) {
   clearPendingTurn();
-  stopActiveWatch(); // a card that was still settling gets its result now
+  stopActiveWatch({ interrupted }); // a card that was still settling gets its result now
   const turn = {
     chatId: state.chat,
     startIndex: state.items.length,
@@ -2444,7 +2674,7 @@ function claimTurnChanges(item) {
     target: turn.target, busy: false, error: null, cleanup: null,
   };
   const stampGroups = (list, origin) => list.map((g) => ({ ...g, origin, globalTotalCount: turn.globalTotals.get(g.signature) ?? g.totalCount }));
-  const syncEntry = () => {
+  const syncEntry = (withoutErrors = 'clean') => {
     const fresh = stampGroups(turn.newStore.list(), 'new');
     const known = turn.knownStore.list().filter((g) => g.lastId > cardArrivedProblemId); // those that stopped before are fixed
     const recurring = stampGroups(known.filter((g) => turn.attachedSignatures.has(g.signature)), 'recurring');
@@ -2453,7 +2683,7 @@ function claimTurnChanges(item) {
       recurringAttached: recurring,
       stillOccurringKnown: known.filter((g) => !turn.attachedSignatures.has(g.signature)),
       allBeforeCard: fresh.length > 0 && fresh.every((g) => g.lastId <= cardArrivedProblemId),
-      status: fresh.length || recurring.length ? 'errors' : 'clean',
+      status: fresh.length || recurring.length ? 'errors' : withoutErrors,
     });
     syncVerifyCard(entry.itemId);
   };
@@ -2468,7 +2698,7 @@ function claimTurnChanges(item) {
       }, VERIFY_THROTTLE_MS);
     };
   }, VERIFY_SETTLE_MS);
-  const stopWatch = ({ finalize = false } = {}) => {
+  const stopWatch = ({ finalize = false, interrupted = false } = {}) => {
     const late = throttleTimer !== null; // counted, but not shown yet
     clearTimeout(settleTimer);
     clearTimeout(throttleTimer);
@@ -2476,7 +2706,7 @@ function claimTurnChanges(item) {
     turn.onIngest = null;
     turn.unsub?.();
     if (activeWatch === stopWatch) activeWatch = null;
-    if (finalize && (late || entry.status === 'settling')) syncEntry();
+    if (finalize && (late || entry.status === 'settling')) syncEntry(interrupted && entry.status === 'settling' ? 'unchecked' : 'clean');
   };
   entry.cleanup = stopWatch;
   activeWatch = stopWatch;
@@ -2699,10 +2929,131 @@ async function pasteImages(e) {
   }
 }
 
+// Only what the hub needs: never the image or the data from before a redaction.
+const capturesOf = (drafts) => drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
+
+// ---------- follow-ups ----------
+// What was written during a turn waits in the hub. Until the hub says it has a message, a copy is kept here.
+const queueOf = ({ queue = [], queuePaused = false, queuePauseReason = null, queuePauseDetail = null }) => ({ queue, queuePaused, queuePauseReason, queuePauseDetail });
+function queueFollowUp() {
+  const text = input.value.trim();
+  if (!text && !state.drafts.length) return;
+  if (state.queue.length + pendingEnqueues.size >= MAX_QUEUE) return flash(`Queue is full (up to ${MAX_QUEUE} follow-up messages).`);
+  const id = makeUuid();
+  const drafts = [...state.drafts];
+  const target = companion ? null : pickPrimaryTarget(drafts);
+  const triageRefs = drafts.flatMap((d) => d.triageRefs ?? []);
+  pendingEnqueues.set(id, { id, text, drafts, target, triageRefs, timer: null, socket: ws });
+  queuedVerifyMeta.set(id, { target, triageRefs });
+  if (!post({ t: 'queue', id, text, captures: capturesOf(drafts) })) {
+    pendingEnqueues.delete(id);
+    queuedVerifyMeta.delete(id);
+    return flash('Not connected to the hub.');
+  }
+  clearLastInsertion();
+  input.value = '';
+  state.drafts = [];
+  renderChips();
+}
+function acceptFollowUp(id) {
+  const p = pendingEnqueues.get(id);
+  if (!p) return;
+  clearTimeout(p.timer);
+  pendingEnqueues.delete(id);
+  triage.markSent(p.triageRefs);
+}
+// Back into the message box, before what has been written since.
+function restoreFollowUps(list, why) {
+  const lost = list.filter((p) => pendingEnqueues.delete(p.id));
+  if (!lost.length) return;
+  for (const p of lost) {
+    clearTimeout(p.timer);
+    queuedVerifyMeta.delete(p.id);
+  }
+  input.value = [...lost.map((p) => p.text), input.value].filter((t) => t.trim()).join('\n\n');
+  const drafts = [...lost.flatMap((p) => p.drafts), ...state.drafts];
+  state.drafts = drafts.slice(0, MAX_DRAFTS);
+  renderChips();
+  flash(why);
+  if (drafts.length > MAX_DRAFTS) flash(DRAFTS_FULL);
+}
+// Back in a chat: what was sent over the lost connection has either arrived or not. What went over this one gets an answer of its own.
+function reconcileFollowUps({ queue = [], items }, switched) {
+  if (switched) queuedVerifyMeta.clear();
+  const waiting = new Set(queue.map((q) => q.id));
+  const missing = [];
+  for (const p of [...pendingEnqueues.values()].filter((x) => x.socket !== ws)) {
+    if (!switched && (waiting.has(p.id) || items.some((x) => x.type === 'user' && x.queueId === p.id))) acceptFollowUp(p.id);
+    else missing.push(p);
+  }
+  restoreFollowUps(missing, 'Your follow-up had not reached the hub. It is back in the message box.');
+  for (const id of queuedVerifyMeta.keys()) if (!waiting.has(id) && !pendingEnqueues.has(id)) queuedVerifyMeta.delete(id);
+}
+
+let editingQueued = null; // { id, text }
+const PAUSED = { stopped: 'stopped', error: 'error', git: 'git action' };
+function renderQueue() {
+  const { queue } = state;
+  queueBar.hidden = !queue.length;
+  if (editingQueued && !queue.some((q) => q.id === editingQueued.id)) editingQueued = null;
+  const off = ws?.readyState !== 1;
+  const active = queueBar.contains(shadow.activeElement) ? shadow.activeElement : null;
+  const at = active && { key: active.dataset.key, selection: active.dataset.key?.startsWith('field') ? [active.selectionStart, active.selectionEnd] : null };
+  const btn = (key, text, label, onclick, className = 'btn') => h('button', { type: 'button', className, textContent: text, title: label, 'aria-label': label, disabled: off, 'data-key': key, onclick });
+
+  const row = (q) => {
+    if (editingQueued?.id === q.id) {
+      const stop = () => {
+        editingQueued = null;
+        renderQueue();
+      };
+      const save = () => {
+        if (post({ t: 'queueEdit', id: q.id, text: editingQueued.text.trim() })) stop();
+        else flash('Not connected to the hub.');
+      };
+      const multiline = q.text.includes('\n'); // an input would drop the line breaks
+      return h('div', { className: 'queue-item' },
+        h(multiline ? 'textarea' : 'input', {
+          ...(!multiline && { type: 'text' }), value: editingQueued.text, 'aria-label': 'Edit queued message', 'data-key': `field:${q.id}`,
+          oninput: (e) => (editingQueued.text = e.target.value),
+          onkeydown: (e) => {
+            if (e.isComposing) return;
+            if (e.key === 'Escape') stop();
+            else if (e.key === 'Enter' && !multiline) save();
+          },
+        }),
+        btn(`save:${q.id}`, 'Save', 'Save', save, 'btn main'), btn(`cancel:${q.id}`, 'Cancel', 'Cancel edit', stop));
+    }
+    const text = q.text.trim() || '(Attachment only)';
+    const more = q.captureCount - 1;
+    return h('div', { className: 'queue-item' },
+      q.thumbs[0] ? h('span', { className: 'queue-thumb' }, h('img', { src: q.thumbs[0], alt: '' }), more > 0 ? h('small', { textContent: `+${more}` }) : null) : null,
+      h('span', { className: 'queue-text', textContent: text, title: text }),
+      btn(`edit:${q.id}`, 'Edit', 'Edit queued message', () => {
+        editingQueued = { id: q.id, text: q.text };
+        renderQueue();
+        queueBar.querySelector('[data-key^="field"]')?.focus();
+      }),
+      state.busy ? null : btn(`now:${q.id}`, 'Send now', 'Send now', () => post({ t: 'queueSendNow', id: q.id })),
+      h('button', { type: 'button', className: 'ic', title: 'Remove queued message', 'aria-label': 'Remove queued message', disabled: off, 'data-key': `remove:${q.id}`, onclick: () => post({ t: 'queueRemove', id: q.id }) }, icon('close')));
+  };
+  queueBar.replaceChildren(
+    h('div', { className: 'queue-head' },
+      h('strong', { textContent: `Queued (${queue.length})` }),
+      !state.busy && state.queuePaused ? h('span', { className: 'queue-paused', textContent: `Paused (${PAUSED[state.queuePauseReason] ?? state.queuePauseDetail ?? 'waiting'})` }) : null,
+      ...(state.busy ? [] : [btn('resume', 'Resume', 'Resume', () => post({ t: 'queueResume' }), 'btn main'), btn('clear', 'Clear', 'Clear queue', () => post({ t: 'queueClear' }))])),
+    ...queue.map(row));
+  if (!at) return;
+  const same = at.key && queueBar.querySelector(`[data-key="${CSS.escape(at.key)}"]:not(:disabled)`);
+  if (!same) return input.focus({ preventScroll: true });
+  same.focus({ preventScroll: true });
+  if (at.selection) same.setSelectionRange(...at.selection);
+}
+
 function send() {
   const text = input.value.trim();
   if (state.busy || (!text && !state.drafts.length)) return;
-  const captures = state.drafts.map(({ kind, images, video, context, thumb }) => ({ kind, images, video, context, thumb }));
+  const captures = capturesOf(state.drafts);
   const triageRefs = state.drafts.flatMap((d) => d.triageRefs ?? []);
   if (!post({ t: 'prompt', text, captures })) return flash('Not connected to the hub.');
   if (!companion) trackTurn(pickPrimaryTarget(state.drafts), new Set(triageRefs.map((r) => r.signature)));
@@ -3397,6 +3748,7 @@ function insertTextAtRange(text, start, end) {
   if (!input.ownerDocument.execCommand('insertText', false, text)) {
     input.setRangeText(text, start, end, 'end');
   }
+  updateSendBtn();
 }
 
 function showUseOriginalPill(info) {
@@ -3828,7 +4180,9 @@ const mount = () => {
   document.body.append(host);
   const open = companion || load(sessionStorage, 'open') === '1';
   setOpen(open);
-  if (!open && !companion) initPresence({ force: true });
+  if (open || companion) return;
+  if (hadActiveChatOnBoot) connect({ join: true });
+  else initPresence({ force: true });
 };
 if (document.body) mount();
 else addEventListener('DOMContentLoaded', mount);

@@ -6,6 +6,7 @@ const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m })
 const say = (text) => out({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
 const slowInitMs = Number(process.env.FAKE_AGENT_SLOW_INIT_MS || 0);
 let waiting = null;
+let editsIfAllowed = null; // of ask-edit:
 let model = 'small';
 let mode = 'ask';
 const applyEdits = (json) => {
@@ -122,9 +123,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     } else if (text === 'env-stt-key') {
       say(`STT_KEY=${process.env.SCREENSQUIRE_STT_API_KEY ?? 'NONE'}`);
       ok({ stopReason: 'end_turn' });
-    } else if (text === 'ask') {
+    } else if (text.startsWith('stop:')) {
+      ok({ stopReason: text.slice(5) });
+    } else if (text === 'ask' || text.startsWith('ask-edit:')) {
+      // ask-edit:{"path":…,"content":…,"command":…} makes the edit once the command is allowed
+      editsIfAllowed = text === 'ask' ? null : text.slice(9);
+      const command = (editsIfAllowed && JSON.parse(editsIfAllowed).command) || 'rm x';
       waiting = m.id;
-      out({ id: 900, method: 'session/request_permission', params: { sessionId: 's1', toolCall: { toolCallId: 't1', title: 'Run a command', rawInput: { command: 'rm x' } }, options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] } });
+      out({ id: 900, method: 'session/request_permission', params: { sessionId: 's1', toolCall: { toolCallId: 't1', title: 'Run a command', rawInput: { command } }, options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] } });
     } else {
       say(`${model}|`);
       say(JSON.stringify(m.params.prompt));
@@ -134,6 +140,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (waiting) out({ id: waiting, result: { stopReason: 'cancelled' } });
     waiting = null;
   } else if (m.id === 900) {
+    if (editsIfAllowed && m.result.outcome.optionId === 'yes') applyEdits(editsIfAllowed);
+    editsIfAllowed = null;
     say(`answer:${JSON.stringify(m.result.outcome)}`);
     if (waiting) out({ id: waiting, result: { stopReason: 'end_turn' } });
     waiting = null;

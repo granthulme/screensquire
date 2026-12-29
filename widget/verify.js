@@ -215,7 +215,9 @@ export function computeVerifyBarState(entry, { off = false } = {}) {
   const k = entry.stillOccurringKnown.length;
   const settling = entry.status === 'settling';
   let text;
+  const unchecked = entry.status === 'unchecked'; // the next turn began before the page had settled
   if (settling) text = 'Checking page…';
+  else if (unchecked) text = `Not checked (next turn started${k ? ` · ${plural(k, 'earlier problem')} still occurring` : ''})`;
   else if (n) {
     text = `${plural(n, 'new runtime problem')} during this turn`;
     if (r) text += ` · ${plural(r, 'attached problem')} still occurring`;
@@ -226,9 +228,9 @@ export function computeVerifyBarState(entry, { off = false } = {}) {
     if (k) text += ` · ${plural(k, 'other earlier problem')} still occurring`;
   } else text = k ? `No new runtime errors (${plural(k, 'earlier problem')} still occurring)` : 'No new runtime errors';
   return {
-    tone: settling ? 'settling' : n || r ? 'bad' : 'ok',
+    tone: settling ? 'settling' : unchecked ? 'dim' : n || r ? 'bad' : 'ok',
     text,
-    showAttach: !settling && Boolean(n || r),
+    showAttach: !settling && !unchecked && Boolean(n || r),
     showCompare: Boolean(entry.target?.beforeImage),
     showRecapture: Boolean(entry.target),
     attachDisabled: Boolean(entry.busy),
@@ -239,7 +241,7 @@ export function computeVerifyBarState(entry, { off = false } = {}) {
 
 // ---------- store ----------
 // `${chatId}:${itemId}` -> what is known about that card:
-// { chatId, itemId, status: 'settling' | 'clean' | 'errors', newProblems, recurringAttached, stillOccurringKnown, allBeforeCard,
+// { chatId, itemId, status: 'settling' | 'clean' | 'errors' | 'unchecked', newProblems, recurringAttached, stillOccurringKnown, allBeforeCard,
 //   target, busy, error, cleanup }
 export function createVerifyStore({ maxEntries = MAX_VERIFY_ENTRIES, maxImages = MAX_VERIFY_IMAGES, onPruneImage = null } = {}) {
   const entries = new Map(); // oldest first

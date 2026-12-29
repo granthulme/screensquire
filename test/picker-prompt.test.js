@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { startHub } from '../src/hub.js';
-import { summarise } from '../src/prompt.js';
+import { buildPrompt, summarise } from '../src/prompt.js';
 import { blurImageData, computeBlurCellSize } from '../widget/annotate.js';
 import { DEFAULT_PREFS, cleanPrefs } from '../widget/prefs.js';
 import { REDACTED, scrubRedactedContext } from '../widget/redact.js';
@@ -32,6 +32,15 @@ test('the note on a picked element is part of the summary, on one line and cut t
   assert.match(picked({ note: 'x', source: { file: 'src/App.tsx' } }), /- Source: src\/App\.tsx\n- User note: "x"\n/);
   assert.match(picked({ note: 'a'.repeat(400) }), /- User note: "a{300}…"\n/);
   for (const note of ['', '  ', undefined, 5, {}]) assert.doesNotMatch(picked({ note }), /User note/);
+});
+
+test('an attachment that waited for the last turn is marked as such by the hub, outside the data of the app', () => {
+  const capture = (more) => ({ kind: 'screenshot', images: [], contextFile: 'context.json', context: { url: 'http://localhost/' }, ...more });
+  const [{ text }] = buildPrompt({ text: 'x', captures: [capture({ queuedDuringTurn: true })], first: false });
+  const note = 'Note: This attachment was captured before the previous turn finished; source lines and visuals may be out of date.';
+  assert.equal(text.split(note).length, 2);
+  assert.ok(text.indexOf(note) < text.indexOf('<app-data-'));
+  assert.doesNotMatch(buildPrompt({ text: 'x', captures: [capture()], first: false })[0].text, /previous turn/);
 });
 
 test('sources and mapped stacks are part of the summary', () => {

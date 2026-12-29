@@ -7,6 +7,7 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import WebSocket from 'ws';
 import { readSettings } from '../src/acp.js';
+import { Chat, MAX_QUEUE, QUEUE_DRAIN_DELAY_MS } from '../src/chat.js';
 import { DEFAULT_CAPTURES, loadConfig } from '../src/config.js';
 import { MAX_TURN_FILES } from '../src/git.js';
 import { startHub } from '../src/hub.js';
@@ -983,4 +984,322 @@ test('a hub closed in the middle of a turn closes once and starts no timer after
   }
   assert.equal(delays.includes(60_000), false);
   assert.equal(s.captures().length, 3);
+});
+
+// ---------- follow-up queue ----------
+const queueId = (n) => `11111111-1111-4111-8111-${String(n).padStart(12, '0')}`;
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (check) => {
+  for (let i = 0; i < 800; i++) {
+    const hit = check();
+    if (hit) return hit;
+    await pause(10);
+  }
+  throw new Error(`Timed out: ${check}`);
+};
+// A chat without a hub, with a short drain delay. `sent` is everything a browser would have received.
+function soloChat(t, more = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-queue-'));
+  const sent = [];
+  const chat = new Chat(loadConfig(dir, { agent: 'fake', agents: { fake } }), { queueDrainDelayMs: 30, ...more });
+  chat.clients.add({ readyState: 1, send: (data) => sent.push(JSON.parse(data)) });
+  t.after(() => {
+    chat.stop();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const said = () => chat.items.filter((x) => x.type === 'user').map((x) => x.text);
+  const idle = () => waitFor(() => !chat.busy && !chat.drainTimer && (!chat.queue.length || chat.queuePaused));
+  // Starts a turn that ends when answer() is called.
+  const ask = async () => {
+    const turn = chat.prompt('ask', []);
+    const { id } = await waitFor(() => chat.items.find((x) => x.type === 'permission' && !x.answer));
+    return { turn, answer: () => chat.answer(id, 'yes') };
+  };
+  const paused = () => [chat.queuePaused, chat.queuePauseReason, chat.queuePauseDetail];
+  return { dir, chat, sent, said, idle, ask, paused };
+}
+
+test('queue: follow-ups run in order after the turn, and can be edited and removed until then', async (t) => {
+  const { dir, chat, sent, said, idle, ask } = soloChat(t);
+  const { answer } = await ask();
+  for (let n = 1; n <= MAX_QUEUE; n++) assert.equal(chat.enqueue(`m${n}`, [], { id: queueId(n) }), queueId(n));
+  assert.throws(() => chat.enqueue('one more'), /Queue is full \(up to 5 follow-up messages\)/);
+  chat.editQueued(queueId(2), 'm2, edited');
+  assert.throws(() => chat.editQueued(queueId(2), '  '), /cannot be empty/);
+  assert.throws(() => chat.editQueued(queueId(9), 'x'), /no longer in the queue/);
+  chat.removeQueued(queueId(3));
+  chat.removeQueued(queueId(4));
+  const { queue, queuePaused, queuePauseReason, queuePauseDetail } = chat.snapshot();
+  assert.deepEqual(queue[1], { id: queueId(2), text: 'm2, edited', thumbs: [], captureCount: 0 });
+  assert.deepEqual([queue.length, queuePaused, queuePauseReason, queuePauseDetail], [3, false, null, null]);
+  assert.equal(readFileSync(chat.file, 'utf8').includes('m2'), false, 'the queue is not saved');
+  assert.throws(() => chat.resumeQueue(), /still working/);
+  assert.throws(() => chat.sendQueuedNow(queueId(1)), /still working/);
+
+  answer();
+  await waitFor(() => said().length === 4);
+  await idle();
+  assert.deepEqual(said(), ['ask', 'm1', 'm2, edited', 'm5']);
+  assert.deepEqual(sent.filter((m) => m.t === 'queueStarted').map((m) => [m.id, m.queue.length]), [[queueId(1), 2], [queueId(2), 1], [queueId(5), 0]]);
+  const saved = JSON.parse(readFileSync(path.join(dir, '.screensquire/chats', `${chat.id}.json`), 'utf8'));
+  assert.deepEqual(saved.items.filter((x) => x.type === 'user').map((x) => x.queueId), [undefined, queueId(1), queueId(2), queueId(5)]);
+});
+
+test('queue: a message to an idle chat runs at once', async (t) => {
+  const { chat, sent, said, idle } = soloChat(t, { queueDrainDelayMs: 60_000 });
+  chat.enqueue('now', [], { id: queueId(1) });
+  assert.equal(chat.busy, true);
+  assert.deepEqual(sent.filter((m) => m.t.startsWith('queue')).map((m) => [m.t, m.queue.length]), [['queue', 1], ['queueStarted', 0]]);
+  await idle();
+  assert.deepEqual(said(), ['now']);
+});
+
+test('queue: a stop, a crash and an unusual end pause it, and say so before the turn is over', async (t) => {
+  const { chat, sent, said, idle, ask, paused } = soloChat(t);
+  const assertPausedFirst = () => {
+    const at = sent.findIndex((m) => m.t === 'queue' && m.queuePaused);
+    const ended = sent.findIndex((m) => m.t === 'status' && !m.busy);
+    assert.ok(at >= 0 && at < ended, `paused at ${at}, ended at ${ended}`);
+  };
+  const first = await ask();
+  chat.enqueue('a', [], { id: queueId(1) });
+  sent.length = 0;
+  chat.cancel();
+  await first.turn;
+  assertPausedFirst();
+  assert.deepEqual(paused(), [true, 'stopped', null]);
+
+  // What the user stopped stays stopped when something new arrives.
+  chat.enqueue('c', [], { id: queueId(3) });
+  await pause(100);
+  assert.deepEqual([said(), paused()], [['ask'], [true, 'stopped', null]]);
+  chat.resumeQueue();
+  await waitFor(() => said().length === 3);
+  await idle();
+  assert.deepEqual(said(), ['ask', 'a', 'c']);
+
+  // The queued messages themselves end badly. The rest waits.
+  const { answer } = await ask();
+  chat.enqueue('die', [], { id: queueId(4) });
+  chat.enqueue('stop:max_tokens', [], { id: queueId(5) });
+  chat.enqueue('last', [], { id: queueId(6) });
+  answer();
+  await waitFor(() => chat.busy === false);
+  sent.length = 0;
+  await waitFor(() => chat.queuePaused);
+  assertPausedFirst();
+  assert.deepEqual([paused(), chat.queue.length], [[true, 'error', null], 2]);
+  sent.length = 0;
+  chat.sendQueuedNow(queueId(5));
+  assert.equal(chat.queuePaused, true, 'only that one was sent');
+  await waitFor(() => chat.queuePauseReason === 'stop_reason');
+  assertPausedFirst();
+  assert.deepEqual(paused(), [true, 'stop_reason', 'max tokens']);
+  chat.resumeQueue();
+  assert.deepEqual(paused(), [false, null, null]);
+  await waitFor(() => said().at(-1) === 'last');
+  await idle();
+  assert.throws(() => chat.resumeQueue(), /queue is empty/);
+});
+
+test('queue: Stop between two turns keeps the next one from starting, and a new message during a turn lifts a pause', async (t) => {
+  const { chat, said, idle, ask, paused } = soloChat(t, { queueDrainDelayMs: 60_000 });
+  const first = await ask();
+  chat.enqueue('next', [], { id: queueId(1) });
+  first.answer();
+  await first.turn;
+  assert.ok(chat.drainTimer);
+  chat.cancel();
+  assert.deepEqual([chat.drainTimer, paused()], [null, [true, 'stopped', null]]);
+  const second = await ask();
+  chat.enqueue('and this', [], { id: queueId(2) });
+  assert.deepEqual(paused(), [false, null, null]);
+  chat.queueDrainDelayMs = 10;
+  second.answer();
+  await waitFor(() => said().length === 4);
+  await idle();
+  assert.deepEqual(said(), ['ask', 'ask', 'next', 'and this']);
+});
+
+test('queue: a message that cannot be saved goes back to the front, and nothing is rejected', async (t) => {
+  const rejected = [];
+  const onRejection = (err) => rejected.push(err);
+  process.on('unhandledRejection', onRejection);
+  t.after(() => process.off('unhandledRejection', onRejection));
+  const counts = [];
+  const { dir, chat, sent, said, idle, ask, paused } = soloChat(t, { onCapturesSaved: (n) => counts.push(n) });
+  const { answer } = await ask();
+  chat.enqueue('with a picture', [{ images: [PNG], thumb: PNG, context: {} }], { id: queueId(1) });
+  chat.enqueue('after it', [], { id: queueId(2) });
+  const captures = path.join(dir, '.screensquire/captures');
+  writeFileSync(captures, 'in the way'); // a folder is needed here
+  answer();
+  await waitFor(() => chat.queuePauseReason === 'error');
+  await idle();
+  assert.deepEqual(chat.queue.map((q) => q.id), [queueId(1), queueId(2)]);
+  assert.deepEqual([paused(), said()], [[true, 'error', null], ['ask']]);
+  assert.equal(chat.items.at(-1).type, 'error');
+  assert.equal(sent.at(-1).t, 'status');
+  assert.deepEqual([sent.at(-2).t, sent.at(-2).queue.length], ['queue', 2]);
+  rmSync(captures);
+  chat.resumeQueue();
+  await waitFor(() => said().length === 3);
+  await idle();
+  const item = chat.items.find((x) => x.queueId === queueId(1));
+  assert.deepEqual([item.captureIds.length, item.thumbs], [1, [PNG]]);
+  assert.deepEqual(counts, [0, 1, 0]);
+  assert.ok(chat.items.some((x) => x.type === 'agent' && x.text.includes('captured before the previous turn finished')));
+
+  // The disk is full at the end of a turn: that is told, and the queue waits.
+  const last = await ask();
+  chat.enqueue('later', [], { id: queueId(3) });
+  chat.save = () => {
+    throw new Error('disk full');
+  };
+  last.answer();
+  await last.turn;
+  assert.deepEqual([chat.items.at(-1), paused(), chat.busy], [{ type: 'error', text: 'disk full' }, [true, 'error', null], false]);
+  delete chat.save;
+  chat.resumeQueue();
+  await waitFor(() => said().at(-1) === 'later');
+  await idle();
+  await pause(20);
+  assert.deepEqual(rejected, []);
+});
+
+test('queue: a paused queue lets go of an idle agent, and one about to go on does not', async (t) => {
+  const { chat, said, idle, ask } = soloChat(t, { queueDrainDelayMs: 60_000 });
+  chat.clients.clear();
+  const longAgo = () => (chat.lastUsed = Date.now() - HOUR);
+  const first = await ask();
+  chat.enqueue('next', [], { id: queueId(1) });
+  first.answer();
+  await first.turn;
+  longAgo();
+  chat.releaseIfIdle();
+  await pause(100);
+  assert.equal(chat.ready, true);
+
+  chat.cancel();
+  longAgo();
+  chat.releaseIfIdle();
+  await waitFor(() => !chat.ready);
+  chat.resumeQueue();
+  await waitFor(() => said().at(-1) === 'next');
+  await idle();
+  assert.equal(chat.items.some((x) => x.type === 'error' || x.type === 'notice'), false);
+
+  const second = await ask();
+  chat.enqueue('never', [], { id: queueId(2) });
+  second.answer();
+  await second.turn;
+  assert.ok(chat.drainTimer);
+  chat.delete();
+  assert.deepEqual([chat.queue, chat.drainTimer, chat.queuePaused], [[], null, false]);
+  assert.throws(() => chat.enqueue('x'), /deleted/);
+});
+
+test('queue: the hub takes messages with their id and gives bad ones back', async () => {
+  const c = client();
+  await c.until(isReady);
+  const refused = async (m) => {
+    c.send({ t: 'queue', text: 'x', ...m });
+    return c.until((x) => x.t === 'queueError');
+  };
+  c.send({ t: 'prompt', text: 'ask' });
+  const { item } = await c.until((m) => m.item?.type === 'permission');
+  assert.match((await refused({ id: 'nope' })).text, /no valid id/);
+  const bad = await refused({ id: queueId(1), captures: [{ images: ['data:text/html,x'] }] });
+  assert.equal(bad.id, queueId(1));
+  assert.match(bad.text, /base64 data URL/);
+  assert.match((await refused({ id: queueId(1), text: '  ' })).text, /Write a message/);
+
+  const redacted = { images: [PNG], thumb: PNG, context: { annotations: { count: 1, tools: { redact: 1 } } } };
+  c.send({ t: 'queue', id: queueId(1), text: 'first', captures: [redacted] });
+  assert.deepEqual((await c.until((m) => m.t === 'queue')).queue, [{ id: queueId(1), text: 'first', thumbs: [PNG], captureCount: 1 }]);
+  assert.match((await refused({ id: queueId(1) })).text, /already in the queue/);
+  c.send({ t: 'queue', id: queueId(2), text: 'second' });
+  c.send({ t: 'queueEdit', id: queueId(2), text: 'second, edited' });
+  await c.until((m) => m.t === 'queue' && m.queue[1]?.text === 'second, edited');
+  c.send({ t: 'queue', id: queueId(3), text: 'third' });
+  await c.until((m) => m.t === 'queue' && m.queue.length === 3);
+  c.send({ t: 'queueRemove', id: queueId(3) });
+  await c.until((m) => m.t === 'queue' && m.queue.length === 2);
+  const before = new Set(readdirSync(path.join(cwd, '.screensquire/captures')));
+  c.send({ t: 'answer', id: item.id, option: 'yes' });
+  assert.equal((await c.until((m) => m.t === 'queueStarted')).id, queueId(1));
+  assert.equal((await c.until((m) => m.item?.type === 'user')).item.queueId, queueId(1));
+  assert.equal((await c.until((m) => m.t === 'queueStarted')).id, queueId(2));
+  await c.until(isReady);
+  const [saved] = readdirSync(path.join(cwd, '.screensquire/captures')).filter((d) => !before.has(d));
+  const context = JSON.parse(readFileSync(path.join(cwd, '.screensquire/captures', saved, 'context.json'), 'utf8'));
+  assert.equal('pushedState' in context, false, 'an app has pushed state to this hub, but the capture is redacted');
+
+  c.send({ t: 'prompt', text: 'ask' });
+  await c.until((m) => m.item?.type === 'permission');
+  for (const n of [4, 5]) c.send({ t: 'queue', id: queueId(n), text: `m${n}` });
+  c.send({ t: 'cancel' });
+  assert.equal((await c.until((m) => m.t === 'queue' && m.queuePaused)).queuePauseReason, 'stopped');
+  await c.until((m) => m.t === 'status' && !m.busy);
+  c.send({ t: 'queueSendNow', id: queueId(5) });
+  assert.equal((await c.until((m) => m.t === 'queueStarted')).id, queueId(5));
+  await c.until(isReady);
+  c.send({ t: 'queueClear' });
+  assert.deepEqual((await c.until((m) => m.t === 'queue')).queue, []);
+  c.ws.close();
+});
+
+test('queue: a git action holds it back', async (t) => {
+  const { dir, c } = await gitHubFor(t);
+  const go = path.join(dir, '.git/go');
+  const hook = path.join(dir, '.git/hooks/pre-commit');
+  mkdirSync(path.dirname(hook), { recursive: true });
+  writeFileSync(hook, `#!/bin/sh\ni=0\nwhile [ ! -e "${go}" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n`);
+  chmodSync(hook, 0o755);
+  writeFileSync(path.join(dir, 'app.css'), 'b{}\n');
+  c.send({ t: 'commit', paths: ['app.css'], message: 'Change it', push: false });
+  await c.until((m) => m.t === 'gitStep');
+  c.send({ t: 'queue', id: queueId(1), text: 'after git' });
+  const held = await c.until((m) => m.t === 'queue');
+  assert.deepEqual([held.queuePaused, held.queuePauseReason], [true, 'git']);
+  c.send({ t: 'queueResume' });
+  assert.match((await c.until((m) => m.t === 'error')).text, /git action is still running/);
+  writeFileSync(go, '');
+  assert.equal((await c.until((m) => m.t === 'gitDone')).error, undefined);
+  c.send({ t: 'queueResume' });
+  assert.equal((await c.until((m) => m.t === 'queueStarted')).id, queueId(1));
+  await c.until(isReady);
+  c.ws.close();
+});
+
+test('queue: a hub closed while a turn is ending starts no other', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-queue-close-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+  const one = await startHub({ config: loadConfig(dir, { port: 0, agent: 'fake', agents: { fake } }), token: 'secret', prefsFile: path.join(dir, 'prefs.json') });
+  t.after(() => one.close());
+  const c = client({ at: one });
+  const { id } = await c.until((m) => m.t === 'chat');
+  await c.until(isReady);
+  c.send({ t: 'prompt', text: `edit:${JSON.stringify({ path: 'a.txt', content: 'x\n' })}` });
+  c.send({ t: 'queue', id: queueId(1), text: 'must not run' });
+  await c.until((m) => m.t === 'queue');
+  await c.until(agentText); // the turn's last word: next come the snapshots
+  const real = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return real(fn, ms, ...rest);
+  };
+  const types = () => JSON.parse(readFileSync(path.join(dir, '.screensquire/chats', `${id}.json`), 'utf8')).items.map((x) => x.type);
+  try {
+    assert.deepEqual(types(), ['user'], 'the turn has not ended yet');
+    await one.close();
+    for (let i = 0; i < 400 && types().length < 3; i++) await new Promise((r) => real(r, 10));
+    await new Promise((r) => real(r, 50));
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  assert.deepEqual(types(), ['user', 'agent', 'changes']);
+  assert.equal(delays.includes(QUEUE_DRAIN_DELAY_MS), false);
 });

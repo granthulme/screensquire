@@ -19,7 +19,7 @@ src/
   next.d.ts         Type declarations for `screensquire/next`
   next-script.js    `<ScreenSquire />` for server and client bundles; no Node imports, literal `process.env.*` expressions
   next-script.d.ts  Type declarations for `screensquire/next/script`
-  chat.js           Conversation state, ACP session lifecycle, per-turn git snapshots/diffs
+  chat.js           Conversation state, ACP session lifecycle, per-turn git snapshots/diffs, follow-up queue (`enqueue`, `drainQueue`, `MAX_QUEUE`)
   acp.js            Minimal ACP v1 JSON-RPC client over stdio (`AcpAgent`, `askOnce`)
   agents.js         Built-in ACP harness registry + PATH/executable detection (`getInstalledAgents`)
   config.js         Config loading (`screensquire.config.json`), user prefs & dictation config merging
@@ -31,7 +31,7 @@ src/
   sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history), local `.map` files and Next.js's build folder (`createSourceResolver`)
 widget/
   widget.js         Loader: starts recording, then loads `app.js`, at most once per page and never in a frame of a proxied page (`data-proxy`)
-  app.js            Shadow DOM UI (FAB, chat panel, history, diff/hunk editor, git sheets, settings, dictation)
+  app.js            Shadow DOM UI (FAB and its popovers, chat panel, follow-up strip, history, diff/hunk editor, git sheets, settings, dictation)
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
   context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + React/Vue fiber inspection + state collection
   triage.js         Runtime problem grouping (`problemSignature`, `createProblemStore`), FAB error badge + diagnostics strip with "Attach & fix" (`createTriage`)
@@ -73,6 +73,8 @@ test/
   - `GET <base>/api/identify` proves with an HMAC over nonce and project fingerprint that a hub has the user's token and serves that project. `src/next.js` uses it to probe a taken port and never sends the Bearer token there.
   - `withScreenSquire` acts in `phase-development-server` only. `SCREENSQUIRE_NEXT_HUB_URL` counts only with a matching `SCREENSQUIRE_NEXT_HUB_PROJECT` and a loopback URL. Both, and `NEXT_PUBLIC_SCREENSQUIRE_URL`, are removed from the environment of agents in `src/acp.js`.
   - Files in Next.js's `distDir` are read for their source maps only and never reported as source files. `turbopack:///[project]/` is also looked up from the folders above `cwd`, but only files inside `cwd` count.
+- **Follow-up queue** (`src/chat.js`): the hub owns it, in memory only. At the end of a turn the order is `save()`, pause decision, `queue` broadcast, `status` broadcast, because the page decides on `status` whether the next message is about to start. It goes on by itself only after `end_turn` and while `canDrain()` (hub open, no git action). A new message never lifts the pause of an idle chat. A message that did not reach the transcript goes back to the front. The page keeps a copy (`pendingEnqueues`) until the hub has confirmed the id.
+- **Closed panel** (`widget/app.js`): the approval popover never takes the focus, offers **Allow** only for one short line that is fully visible, and ignores clicks on it for 350 ms. A tab with the panel closed joins its chat (which starts an agent) only if `needsChat()`.
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
 - **Any git remote**: `parseRemote` (`src/git.js`) recognizes providers by exact host, never by substring; other hosts are `generic`, and local paths give `null`. All of them can be pushed to. `commitWebUrl` is only used after a push that succeeded, and gives no link for unknown hosts.
 - **Git errors and paths**: `publicRepo` (`src/hub.js`) drops `root` before the repository is sent to the page. Git errors reach the page only through `sanitizeGitError` / `publicGitError`, which work on the uncut output (`error.rawMessage`). They remove URL userinfo before cutting, token-like HTTP(S) credentials of the configured remotes, and the paths and `file://` URLs of the project, worktree, local remotes and home folder, at safe boundaries only. The context for this is read after an error, so successful actions start no extra git processes.

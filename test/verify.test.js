@@ -213,6 +213,8 @@ const entry = (n = 0, r = 0, k = 0, more = {}) => ({
 test('the bar words every combination of problems', () => {
   const cases = [
     [entry(0, 0, 0, { status: 'settling' }), 'settling', 'Checking page…'],
+    [entry(0, 0, 0, { status: 'unchecked' }), 'dim', 'Not checked (next turn started)'],
+    [entry(0, 0, 2, { status: 'unchecked' }), 'dim', 'Not checked (next turn started · 2 earlier problems still occurring)'],
     [entry(), 'ok', 'No new runtime errors'],
     [entry(0, 0, 1), 'ok', 'No new runtime errors (1 earlier problem still occurring)'],
     [entry(0, 0, 2), 'ok', 'No new runtime errors (2 earlier problems still occurring)'],

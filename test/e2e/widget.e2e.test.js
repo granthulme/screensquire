@@ -324,7 +324,7 @@ test('the widget mounts in a shadow root, connects, switches theme and lists the
   await page.locator('.settings .set', { hasText: 'Pick element' }).waitFor();
   await page.locator('.settings').getByRole('button', { name: 'Pick element' }).waitFor();
   await page.locator('.sheet').getByRole('button', { name: 'Close', exact: true }).click();
-  const bar = await page.locator('.bar').evaluate((el) => ({ extra: el.scrollWidth - el.clientWidth, rows: new Set([...el.children].map((b) => b.offsetTop + b.offsetHeight / 2)).size }));
+  const bar = await page.locator('.bar').evaluate((el) => ({ extra: el.scrollWidth - el.clientWidth, rows: new Set([...el.children].filter((b) => !b.hidden).map((b) => b.offsetTop + b.offsetHeight / 2)).size }));
   assert.deepEqual(bar, { extra: 0, rows: 1 }, 'the toolbar fits the panel in one row');
 });
 
@@ -1570,7 +1570,7 @@ test('settings sits in the title bar, mic is icon-only next to send, right-click
   const mic = page.locator('.bar button.mic-btn');
   assert.equal(await mic.count(), 1);
   assert.equal((await mic.textContent()).trim(), '');
-  const order = await page.locator('.bar > button').evaluateAll((els) => els.map((e) => e.className));
+  const order = await page.locator('.bar > button:not([hidden])').evaluateAll((els) => els.map((e) => e.className));
   assert.deepEqual(order.slice(-2), ['mic-btn', 'send']);
 
   // Right-click opens microphone menu and selects USB Studio Mic.
@@ -2047,9 +2047,9 @@ check('a card keeps its bar through a lost connection, waits while the agent wor
   const first = page.locator('.changes').first();
   await message(page).fill('wait');
   await page.locator('button.send').click();
-  await page.locator('button.send[aria-label=Stop]').waitFor();
+  await page.locator('.stop-btn').waitFor();
   assert.deepEqual(await enabled(), [false, false]);
-  await page.locator('button.send').click();
+  await page.locator('.stop-btn').click();
   await page.locator('button.send[aria-label=Send]').waitFor();
   assert.deepEqual(await enabled(), [true, true]);
 
@@ -2068,6 +2068,304 @@ check('a card keeps its bar through a lost connection, waits while the agent wor
   await page.locator('.changes').waitFor();
   assert.equal(await page.locator('.verify-wrap').count(), 0);
 });
+
+// ---------- follow-ups, and the closed panel ----------
+const queued = (page) => page.locator('.queue-item');
+const queueHead = (page) => page.locator('.queue-head');
+const toast = (page) => page.locator('.fab-toast');
+const toastButton = (page, name) => toast(page).getByRole('button', { name, exact: true });
+const minimize = (page) => page.locator('.brandbar button[aria-label=Close]').click();
+// In one go, or a short turn has ended before the panel is closed.
+const clickAndMinimize = (page, selector) => page.evaluate((first) => {
+  const { shadowRoot } = document.querySelector('[data-screensquire]');
+  for (const s of [first, '.brandbar button[aria-label=Close]']) shadowRoot.querySelector(s).click();
+}, selector);
+const askEdit = (command) => `ask-edit:${JSON.stringify({ path: 'app.txt', content: `v${++version}\n`, command })}`;
+const ready = (page) => page.locator('button.send[aria-label=Send]:not(:disabled)').waitFor();
+const userTexts = (page) => page.locator('.log .user').allTextContents();
+async function say(page, text) {
+  await message(page).fill(text);
+  await message(page).press('Enter');
+}
+async function sayQueued(page, text) {
+  const count = await queued(page).count();
+  await say(page, text);
+  await eventually(async () => (await queued(page).count()) === count + 1, `"${text}" is queued`);
+}
+const allow = (page) => page.locator('.log .ask:not(.done)').getByRole('button', { name: 'Allow' }).click();
+
+check('follow-ups wait in a strip, can be edited and removed, and go on after the turn, or after Resume', async (t) => {
+  let damage = false;
+  const page = await open(t, {
+    site: await gitSite(t),
+    setup: (p) => p.routeWebSocket(/\/__screensquire\/ws$/, (ws) => {
+      const hubSide = ws.connectToServer();
+      hubSide.onMessage((data) => ws.send(data));
+      ws.onMessage((data) => {
+        const m = JSON.parse(data);
+        if (damage && m.t === 'queue') m.captures[0].images = ['data:text/html,x'];
+        hubSide.send(JSON.stringify(m));
+      });
+    }),
+  });
+  await say(page, 'ask');
+  const later = page.locator('button.send[aria-label="Queue follow-up"]');
+  await later.waitFor();
+  assert.equal(await later.isDisabled(), true, 'nothing to queue');
+  await page.locator('.log .ask').waitFor();
+  const bar = await page.locator('.bar').evaluate((el) => ({ extra: el.scrollWidth - el.clientWidth, rows: new Set([...el.children].filter((b) => !b.hidden).map((b) => b.offsetTop + b.offsetHeight / 2)).size }));
+  assert.deepEqual(bar, { extra: 0, rows: 1 }, 'the toolbar fits in one row, also with Stop');
+
+  await sayQueued(page, 'first');
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  await message(page).fill('second');
+  await later.click();
+  await eventually(async () => (await queued(page).count()) === 2, 'the second one is queued');
+  assert.equal(await page.locator('.chip').count(), 0);
+  assert.equal(await queued(page).nth(1).locator('.queue-thumb img').count(), 1);
+  assert.equal(await page.getByRole('button', { name: 'Resume' }).count(), 0, 'not during a turn');
+  await queued(page).nth(1).getByRole('button', { name: 'Edit queued message' }).click();
+  const field = page.locator('input[aria-label="Edit queued message"]');
+  assert.equal(await field.evaluate((el) => el.getRootNode().activeElement === el), true);
+  await field.fill('second, edited');
+  await field.press('Enter');
+  await queued(page).nth(1).locator('.queue-text', { hasText: 'second, edited' }).waitFor();
+  await queued(page).nth(0).getByRole('button', { name: 'Remove queued message' }).click();
+  await eventually(async () => (await queued(page).count()) === 1, 'one is removed');
+
+  // The hub refuses one. Nothing of it is lost.
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  damage = true;
+  await say(page, 'refused');
+  await page.locator('.error', { hasText: 'Expected a base64 data URL' }).waitFor();
+  damage = false;
+  assert.equal(await message(page).inputValue(), 'refused');
+  assert.equal(await page.locator('.chip').count(), 1);
+  assert.equal(await queued(page).count(), 1);
+  await page.getByRole('button', { name: 'Remove attachment' }).click();
+  await message(page).fill('');
+
+  await allow(page);
+  await page.locator('.log .user', { hasText: 'second, edited' }).waitFor();
+  await ready(page);
+  assert.equal(await queued(page).count(), 0);
+  assert.equal(await page.locator('.log .user').nth(1).locator('img').count(), 1);
+
+  await say(page, 'ask');
+  await page.locator('.log .ask:not(.done)').waitFor();
+  await sayQueued(page, 'after the stop');
+  await page.locator('.stop-btn').click();
+  await queueHead(page).getByText('Paused (stopped)').waitFor();
+  assert.equal(await page.locator('.stop-btn').isVisible(), false);
+  assert.equal(await queued(page).getByRole('button', { name: 'Send now' }).count(), 1);
+  await pause(page, 1300);
+  assert.equal((await userTexts(page)).length, 3, 'it waits for Resume');
+  await queueHead(page).getByRole('button', { name: 'Resume' }).click();
+  await page.locator('.log .user', { hasText: 'after the stop' }).waitFor();
+  await ready(page);
+});
+
+check('a follow-up sent while the connection breaks is neither lost nor doubled', async (t) => {
+  let cut = null; // 'before' or 'after' the hub has the message
+  const page = await open(t, {
+    site: await gitSite(t),
+    setup: (p) => p.routeWebSocket(/\/__screensquire\/ws$/, (ws) => {
+      const hubSide = ws.connectToServer();
+      let dead = false;
+      hubSide.onMessage((data) => !dead && ws.send(data));
+      ws.onMessage((data) => {
+        if (!cut || JSON.parse(data).t !== 'queue') return hubSide.send(data);
+        dead = true;
+        if (cut === 'after') hubSide.send(data);
+        cut = null;
+        setTimeout(() => Promise.all([ws.close(), hubSide.close()]), 100);
+      });
+    }),
+  });
+  await say(page, 'ask');
+  await page.locator('.log .ask').waitFor();
+  cut = 'after';
+  await say(page, 'arrived');
+  await queued(page).waitFor();
+  assert.equal(await message(page).inputValue(), '');
+
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  cut = 'before';
+  await say(page, 'lost');
+  await message(page).fill('typed since');
+  await page.locator('.error', { hasText: 'had not reached the hub' }).waitFor();
+  assert.equal(await message(page).inputValue(), 'lost\n\ntyped since');
+  assert.equal(await page.locator('.chip').count(), 1);
+  assert.equal(await queued(page).count(), 1);
+  await message(page).fill('');
+  await allow(page);
+  await page.locator('.log .user', { hasText: 'arrived' }).waitFor();
+  await ready(page);
+  assert.deepEqual(await userTexts(page), ['ask', 'arrived']);
+});
+
+check('the card of a turn settles before the queued one starts, and tells what went wrong', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await say(page, askEdit('make it so'));
+  await page.locator('.log .ask').waitFor();
+  await sayQueued(page, 'next one');
+  // An error in the same moment as the card, so in the time it takes to settle.
+  await page.evaluate(() => {
+    const { shadowRoot } = document.querySelector('[data-screensquire]');
+    new MutationObserver((_, observer) => {
+      if (!shadowRoot.querySelector('.changes')) return;
+      observer.disconnect();
+      console.error('Broken by the edit');
+    }).observe(shadowRoot, { childList: true, subtree: true });
+  });
+  await allow(page);
+  await page.locator('.log .user', { hasText: 'next one' }).waitFor();
+  assert.equal(await statusOf(page.locator('.changes').first()).textContent(), '1 new runtime problem during this turn');
+  await ready(page);
+});
+
+check('a turn that ends with the panel closed says first how it ended', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  const edits = () => JSON.stringify({ path: 'app.txt', content: `v${++version}\n` });
+  await message(page).fill(`edit-die:${edits()}`);
+  await clickAndMinimize(page, 'button.send');
+  await toast(page).getByText('Turn failed · 1 file changed', { exact: true }).waitFor();
+  assert.equal(await toast(page).getAttribute('role'), 'status');
+  assert.match(await page.locator('.fab').getAttribute('aria-label'), /Turn finished/);
+  await toastButton(page, 'Open').click();
+  assert.equal(await toast(page).count(), 0);
+  await ready(page);
+
+  await say(page, `edit-wait:${edits()}`);
+  await sayQueued(page, 'follow-up');
+  await pause(page, 500); // the agent has made its edit
+  await clickAndMinimize(page, '.stop-btn');
+  await toast(page).getByText('Turn stopped · 1 file changed', { exact: true }).waitFor();
+  await toastButton(page, 'Dismiss').click();
+  assert.equal(await toast(page).count(), 0);
+  assert.equal(await page.locator('.panel').isVisible(), false);
+
+  await page.locator('.fab').click();
+  await queueHead(page).getByRole('button', { name: 'Clear' }).click();
+  await say(page, 'ask');
+  await page.locator('.log .ask:not(.done)').waitFor();
+  await sayQueued(page, 'goes on');
+  await clickAndMinimize(page, '.log .ask:not(.done) .btn.main');
+  await toast(page).getByText('Reply ready · next message starting', { exact: true }).waitFor();
+  assert.equal(await toastButton(page, 'Compare').count(), 0);
+});
+
+check('with the panel closed, a short command can be allowed on the spot, and a long one only be read or refused', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  const long = `rm -rf build\n${'echo a rather long line of output; '.repeat(20)}\necho the end`;
+  await say(page, askEdit(long));
+  await minimize(page);
+  await toast(page).waitFor();
+  assert.equal(await toast(page).getAttribute('role'), 'alertdialog');
+  const pre = toast(page).locator('pre');
+  assert.equal(await pre.textContent(), long);
+  assert.equal(await pre.evaluate((el) => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), true, 'all of it can be scrolled to');
+  assert.equal(await toastButton(page, 'Allow').count(), 0);
+  await toast(page).getByText('Open chat to review full command before allowing').waitFor();
+  await toastButton(page, 'Open').click();
+  await page.locator('.log .ask:not(.done)').getByRole('button', { name: 'Allow' }).waitFor();
+  await minimize(page);
+  await toastButton(page, 'Reject').click();
+  await toast(page).getByText('Reply ready', { exact: true }).waitFor();
+  await page.locator('.fab').click();
+  await ready(page);
+
+  await pick(page, page.locator('#target'));
+  await message(page).fill(askEdit('touch app.txt'));
+  // The first click comes in the moment the button appears, as one meant for the app would.
+  await page.evaluate(() => {
+    const { shadowRoot } = document.querySelector('[data-screensquire]');
+    window.__early = 0;
+    new MutationObserver((_, observer) => {
+      const btn = [...shadowRoot.querySelectorAll('.fab-toast .btn')].find((b) => b.textContent === 'Allow');
+      if (!btn) return;
+      observer.disconnect();
+      window.__focus = shadowRoot.activeElement?.className ?? null;
+      btn.click();
+      window.__early++;
+    }).observe(shadowRoot, { childList: true, subtree: true });
+    shadowRoot.querySelector('button.send').click();
+    shadowRoot.querySelector('.brandbar button[aria-label=Close]').click();
+  });
+  await page.waitForFunction(() => window.__early === 1);
+  assert.equal(await page.locator('.fab.attn').count(), 1);
+  assert.match(await page.locator('.fab').getAttribute('aria-label'), /Approval needed/);
+  assert.equal(await toast(page).evaluate((el) => el.contains(el.getRootNode().activeElement)), false, 'nothing in it has the focus');
+  await pause(page, 500);
+  assert.equal(await toast(page).getAttribute('role'), 'alertdialog', 'the early click did nothing');
+  await toastButton(page, 'Allow').click();
+  await toast(page).getByText('Done · 1 file changed', { exact: true }).waitFor();
+  assert.equal(await page.locator('.panel').isVisible(), false);
+  assert.equal(await page.locator('.fab.attn').count(), 0);
+  await toastButton(page, 'Compare').click();
+  await page.locator('.compare').waitFor();
+  assertColor((await compared(page))[0].center, GREEN, 'before');
+  await closeCompare(page);
+});
+
+check('a page reloaded with the panel closed still asks, and tells of a turn that ended meanwhile', async (t) => {
+  const site = await gitSite(t);
+  const page = await open(t, { site });
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('screensquire:activeChat')), null);
+  await say(page, askEdit('touch app.txt'));
+  await page.locator('.log .ask').waitFor();
+  await minimize(page);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('screensquire:activeChat')), '1');
+  await page.reload();
+  await page.locator('.fab.attn').waitFor();
+  await toast(page).locator('pre', { hasText: 'touch app.txt' }).waitFor();
+  assert.equal(await page.locator('.panel').isVisible(), false);
+
+  // Another window answers while this page is away.
+  const chat = await page.evaluate(() => sessionStorage.getItem('screensquire:chat'));
+  await page.goto('about:blank');
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${site.replace('http', 'ws')}/__screensquire/ws`, { headers: { origin: site } });
+    ws.on('error', reject);
+    ws.on('open', () => ws.send(JSON.stringify({ t: 'hello', token: TOKEN, chat })));
+    ws.on('message', (data) => {
+      const m = JSON.parse(data);
+      if (m.t === 'chat') ws.send(JSON.stringify({ t: 'answer', id: m.items.find((x) => x.type === 'permission').id, option: 'yes' }));
+      if (m.t !== 'status' || m.busy || !m.ready) return;
+      ws.close();
+      resolve();
+    });
+  });
+  await page.goto(site);
+  await toast(page).getByText('Done · 1 file changed', { exact: true }).waitFor();
+  assert.equal(await toastButton(page, 'Compare').count(), 0, 'the picture from before went with the page');
+  await eventually(() => page.evaluate(() => sessionStorage.getItem('screensquire:activeChat') === null), 'nothing is going on any more');
+});
+
+for (const colorScheme of ['dark', 'light']) {
+  check(`the strip and the popover fit a narrow window, in the ${colorScheme} theme`, async (t) => {
+    const page = await open(t, { site: await gitSite(t), colorScheme, viewport: { width: 390, height: 740 } });
+    await say(page, askEdit('touch app.txt'));
+    await page.locator('.log .ask').waitFor();
+    for (const n of [1, 2, 3]) await sayQueued(page, `${n}: ${'a long follow-up '.repeat(8)}`);
+    const strip = await page.locator('.queue-bar').evaluate((el) => el.scrollWidth - el.clientWidth);
+    assert.equal(strip, 0, 'nothing sticks out');
+    await minimize(page);
+    await toast(page).waitFor();
+    const inside = async (what) => {
+      const [box, fab] = [await toast(page).boundingBox(), await page.locator('.fab').boundingBox()];
+      assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= 390 && box.y + box.height <= 740, `${what}: ${JSON.stringify(box)}`);
+      assert.ok(box.x + box.width <= fab.x || box.x >= fab.x + fab.width, `${what}: beside the button`);
+    };
+    await inside('right');
+    await page.locator('.fab').focus();
+    await page.keyboard.press('ArrowLeft');
+    await inside('left');
+  });
+}
 
 describe('checking what a turn did', { skip, concurrency: 4 }, () => {
   for (const [name, run] of checks) test(name, run);

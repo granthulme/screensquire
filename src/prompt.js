@@ -109,6 +109,7 @@ export function buildPrompt({ text, captures, first, images = true, notes = [] }
       images ? null : `Images (open these files): ${c.images.map((x) => x.file).join(', ')}`,
       c.videoFile && `Video file: ${c.videoFile}`,
       `Full context file: ${c.contextFile}`,
+      c.queuedDuringTurn && 'Note: This attachment was captured before the previous turn finished; source lines and visuals may be out of date.',
     ].filter(Boolean);
     const what = c.images.length > 1 ? `${c.images.length} frames in time order` : c.images.length ? '1 image' : 'no image';
     blocks.push({

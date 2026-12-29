@@ -216,6 +216,19 @@ Only what matches word for word is found. Data can also appear in another form i
 
 **Compare** and **Recapture** never attach a new picture of something you redacted by themselves. They open it here with the redactions in their old places, because what they hid can have moved. Adjust them and press **Done**.
 
+## Follow-ups while the agent works
+
+You can keep writing, capturing and picking during a turn. **Send** then becomes **Queue follow-up**, with **Stop** next to it. Up to 5 messages wait above the message box, where you can edit or remove them, and go to the agent one by one, about a second after the turn before.
+
+The queue pauses when you press **Stop**, when a turn fails or ends early, and during a git action. **Resume** continues with all of them, **Send now** sends only that one, and **Clear** drops them. The agent is told when an attachment is from before the last turn ended. Waiting messages are not saved to disk: they are gone when the hub stops.
+
+With the chat closed, the ScreenSquire button tells you what goes on:
+
+- **Approval needed**: the full request appears beside the button. A short command on one line can be allowed right there. For anything longer you can only reject it there, or open the chat to read and allow it.
+- **The turn has ended**: whether it is done, was stopped or has failed, and how many files changed. **Compare** shows an element or region you had attached before and after the edit.
+
+Both also work when the page reloads in the meantime.
+
 ## Choosing the agent
 
 `screensquire.config.json` in the project (`screensquire init` writes one). The Vite plugin takes the same options.
@@ -248,7 +261,7 @@ You can also switch agent, model and permission mode in the chat box. The agent 
 | Alt+Shift+C | Start or stop a clip |
 | Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
-| Enter / Shift+Enter | Send / new line |
+| Enter / Shift+Enter | Send, or queue during a turn / new line |
 
 All of them can be changed under **Settings** in the chat box, along with a light, dark or system theme. They are saved in `~/.config/screensquire/preferences.json` and apply to every project.
 

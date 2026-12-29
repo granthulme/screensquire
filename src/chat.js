@@ -4,17 +4,30 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import path from 'node:path';
 import { AcpAgent } from './acp.js';
 import { getInstalledAgents } from './agents.js';
-import { dataDir, saveCapture } from './captures.js';
+import { dataDir, parseDataUrl, saveCapture } from './captures.js';
 import { diffTrees, snapshotTree } from './git.js';
 import { buildPrompt } from './prompt.js';
 import { stripEnrichedSources } from './sourcemap.js';
 
 const IDLE_MS = 5 * 60_000;
 const ID = /^[0-9a-f-]{36}$/;
+const QUEUE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const MAX_QUEUE = 5;
+export const QUEUE_DRAIN_DELAY_MS = 1000; // longer than the widget's VERIFY_SETTLE_MS, so the last turn's card settles first
+
+const thumbsOf = (captures) => captures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? ''));
 
 export class Chat {
-  constructor(config, { id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {}, resolveContext = null, getMcpServers = null } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext, getMcpServers }); // at: when the user last wrote
+  constructor(config, {
+    id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {}, resolveContext = null, getMcpServers = null,
+    canDrain = () => true, onCapturesSaved = null, queueDrainDelayMs = QUEUE_DRAIN_DELAY_MS,
+  } = {}) {
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext, getMcpServers, canDrain, onCapturesSaved, queueDrainDelayMs }); // at: when the user last wrote
+    this.queue = []; // follow-ups written during a turn; in memory only
+    this.queuePaused = false;
+    this.queuePauseReason = null; // null, 'stopped', 'error', 'git' or 'stop_reason'
+    this.queuePauseDetail = null;
+    this.drainTimer = null;
     this.clients = new Set();
     this.permissions = new Map();
     this.notes = []; // what happened outside the chat, told to the agent with the next message
@@ -23,7 +36,7 @@ export class Chat {
     this.lastUsed = Date.now();
   }
 
-  static restore(config, id, turns = null, installedCache = {}, resolveContext = null, getMcpServers = null) {
+  static restore(config, id, turns = null, installedCache = {}, resolveContext = null, getMcpServers = null, queueOptions = {}) {
     if (!ID.test(id ?? '')) return null;
     const file = path.join(config.cwd, '.screensquire', 'chats', `${id}.json`);
     if (!existsSync(file)) return null;
@@ -35,7 +48,7 @@ export class Chat {
         Object.assign(saved, { agent: config.agent, sessionId: null, chosen: {} });
       }
       for (const it of saved.items) if (it.type === 'permission') it.answer ??= 'cancelled';
-      return new Chat(config, { ...saved, turns, installedCache, resolveContext, getMcpServers });
+      return new Chat(config, { ...saved, turns, installedCache, resolveContext, getMcpServers, ...queueOptions });
     } catch {
       return null;
     }
@@ -53,6 +66,7 @@ export class Chat {
 
   delete() {
     this.deleted = true;
+    this.clearQueue();
     rmSync(this.file, { force: true });
     this.starting?.then(() => this.rest(), () => {});
   }
@@ -83,6 +97,7 @@ export class Chat {
       ready: Boolean(this.ready),
       busy: this.busy,
       items: this.items,
+      ...this.queueSummary(),
     };
   }
 
@@ -246,41 +261,50 @@ export class Chat {
     return { ...capture, context: stripEnrichedSources(context) };
   }
 
-  async prompt(text, rawCaptures) {
+  // `queueId`, `queuedDuringTurn` and `preResolved` are for messages from the queue. `onRecorded` runs once the message is in the transcript.
+  async prompt(text, rawCaptures, { preResolved = false, queuedDuringTurn = false, queueId = null, onRecorded = null } = {}) {
     if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
+    this.clearDrainTimer();
     this.busy = true;
     this.cancelled = false;
     this.lastUsed = this.at = Date.now();
     let turn = null;
     let before = null;
     let reachedReady = false;
+    let turnFailed = false;
+    let stopReason = 'end_turn';
+    let userItemAdded = false;
     try {
-      const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, this.withSources(c)));
+      const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, preResolved ? c : this.withSources(c)));
+      if (queuedDuringTurn) for (const c of captures) c.queuedDuringTurn = true;
       const captureIds = captures.map((c) => c.id);
-      const thumbs = rawCaptures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? ''));
-      this.add({ type: 'user', text, thumbs, ...(captureIds.length && { captureIds }) });
+      this.add({ type: 'user', text, thumbs: thumbsOf(rawCaptures), ...(captureIds.length && { captureIds }), ...(queueId && { queueId }) });
+      userItemAdded = true;
+      onRecorded?.();
       this.save(); // now, so after a crash, or from another hub, it is still known which captures this chat owns
+      this.onCapturesSaved?.(captures.length);
       this.status();
       turn = this.turns?.start(this.id) ?? null;
       before = await snapshotTree(this.config.cwd).catch(() => null);
-      if (this.cancelled) {
-        this.add({ type: 'notice', text: 'Stopped: cancelled' });
-        return;
+      if (!this.cancelled) {
+        await this.start();
+        reachedReady = true;
       }
-      await this.start();
-      reachedReady = true;
-      if (this.cancelled) {
-        this.add({ type: 'notice', text: 'Stopped: cancelled' });
-        return;
+      if (this.cancelled) this.add({ type: 'notice', text: 'Stopped: cancelled' });
+      else {
+        const images = this.acp.capabilities.promptCapabilities?.image === true;
+        const notes = this.notes.splice(0).map((n) => (typeof n === 'string' ? n : n.text));
+        const res = await this.acp.prompt(buildPrompt({ text, captures, first: this.fresh, images, notes }));
+        this.fresh = false;
+        stopReason = res?.stopReason || 'end_turn';
+        if (stopReason !== 'end_turn') this.add({ type: 'notice', text: `Stopped: ${stopReason.replaceAll('_', ' ')}` });
       }
-      const images = this.acp.capabilities.promptCapabilities?.image === true;
-      const notes = this.notes.splice(0).map((n) => (typeof n === 'string' ? n : n.text));
-      const res = await this.acp.prompt(buildPrompt({ text, captures, first: this.fresh, images, notes }));
-      this.fresh = false;
-      if (res?.stopReason && res.stopReason !== 'end_turn') this.add({ type: 'notice', text: `Stopped: ${res.stopReason.replaceAll('_', ' ')}` });
     } catch (err) {
       if (this.cancelled && !reachedReady) this.add({ type: 'notice', text: 'Stopped: cancelled' });
-      else this.add({ type: 'error', text: err.message });
+      else {
+        turnFailed = true;
+        this.add({ type: 'error', text: err.message });
+      }
     } finally {
       try {
         if (before) {
@@ -306,9 +330,182 @@ export class Chat {
         this.busy = false;
         this.cancelPermissions();
         this.lastUsed = Date.now();
-        this.status();
-        this.save();
+        try {
+          this.save();
+        } catch (err) {
+          turnFailed = true;
+          this.add({ type: 'error', text: err?.message || String(err) });
+        }
+        this.#settleQueue(turnFailed, stopReason);
+        this.status(); // last: whoever hears that the turn ended already knows whether the queue goes on
       }
+    }
+    return { userItemAdded, failed: turnFailed };
+  }
+
+  // ---------- follow-up queue ----------
+  queueSummary() {
+    return {
+      queue: this.queue.map(({ id, text, thumbs, captureCount }) => ({ id, text, thumbs, captureCount })),
+      queuePaused: this.queuePaused,
+      queuePauseReason: this.queuePauseReason,
+      queuePauseDetail: this.queuePauseDetail,
+    };
+  }
+
+  broadcastQueue() {
+    this.broadcast({ t: 'queue', ...this.queueSummary() });
+  }
+
+  clearDrainTimer() {
+    clearTimeout(this.drainTimer);
+    this.drainTimer = null;
+  }
+
+  #setPause(reason = null, detail = null) {
+    this.queuePaused = reason !== null;
+    this.queuePauseReason = reason;
+    this.queuePauseDetail = detail;
+  }
+
+  #pauseQueue(reason, detail = null) {
+    this.#setPause(reason, detail);
+    this.broadcastQueue();
+  }
+
+  // After a turn: the queue goes on by itself only when the turn ended well.
+  #settleQueue(turnFailed, stopReason) {
+    if (this.deleted) return this.clearQueue();
+    if (!this.queue.length) return;
+    if (this.cancelled) this.#pauseQueue('stopped');
+    else if (turnFailed) this.#pauseQueue('error');
+    else if (stopReason !== 'end_turn') this.#pauseQueue('stop_reason', stopReason.replaceAll('_', ' '));
+    else if (!this.canDrain()) this.#pauseQueue('git');
+    else if (!this.queuePaused) {
+      this.clearDrainTimer();
+      this.drainTimer = setTimeout(() => {
+        this.drainTimer = null;
+        void this.drainQueue();
+      }, this.queueDrainDelayMs);
+      this.drainTimer.unref?.();
+    }
+  }
+
+  // Everything that can be wrong with a message is found here, while its writer still has it.
+  enqueue(text, rawCaptures = [], { id } = {}) {
+    if (this.deleted) throw new Error('This chat was deleted.');
+    if (!text.trim() && !rawCaptures.length) throw new Error('Write a message or attach something first.');
+    if (this.queue.length >= MAX_QUEUE) throw new Error(`Queue is full (up to ${MAX_QUEUE} follow-up messages).`);
+    if (id !== undefined && !QUEUE_ID.test(id)) throw new Error('That message has no valid id.');
+    if (id !== undefined && this.queue.some((q) => q.id === id)) throw new Error('That message is already in the queue.');
+    for (const c of rawCaptures) {
+      const { images = [], video } = c ?? {};
+      if (!c || !Array.isArray(images)) throw new Error('That attachment is not valid.');
+      images.slice(0, 12).forEach(parseDataUrl);
+      if (video) parseDataUrl(video);
+    }
+    const captures = rawCaptures.map((c) => this.withSources(c));
+    const item = { id: id ?? randomUUID(), text, rawCaptures: captures, thumbs: thumbsOf(captures), captureCount: captures.length, queuedDuringTurn: Boolean(this.busy), createdAt: Date.now() };
+    const hadPausedItems = this.queuePaused && this.queue.length > 0;
+    this.queue.push(item);
+    if (this.busy) this.#setPause();
+    else if (hadPausedItems) {
+      // What waited for the user still does.
+    } else if (!this.canDrain()) this.#setPause('git');
+    else {
+      this.#setPause();
+      this.clearDrainTimer();
+      this.broadcastQueue();
+      void this.drainQueue();
+      return item.id;
+    }
+    this.broadcastQueue();
+    return item.id;
+  }
+
+  #queued(id) {
+    const item = this.queue.find((q) => q.id === id);
+    if (!item) throw new Error('That message is no longer in the queue.');
+    return item;
+  }
+
+  editQueued(id, text) {
+    const item = this.#queued(id);
+    if (!text.trim() && !item.captureCount) throw new Error('A queued message cannot be empty. Remove it instead.');
+    item.text = text;
+    this.broadcastQueue();
+  }
+
+  removeQueued(id) {
+    this.queue = this.queue.filter((q) => q.id !== id);
+    if (!this.queue.length) return this.clearQueue();
+    this.broadcastQueue();
+  }
+
+  clearQueue() {
+    this.clearDrainTimer();
+    this.queue = [];
+    this.#setPause();
+    this.broadcastQueue();
+  }
+
+  #requireRunnable() {
+    if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
+    if (this.deleted) throw new Error('This chat was deleted.');
+    if (!this.canDrain()) throw new Error('A git action is still running.');
+  }
+
+  resumeQueue() {
+    this.#requireRunnable();
+    if (!this.queue.length) throw new Error('The queue is empty.');
+    this.clearDrainTimer();
+    this.#setPause();
+    this.broadcastQueue();
+    void this.drainQueue();
+  }
+
+  sendQueuedNow(id) {
+    this.#requireRunnable();
+    const item = this.#queued(id);
+    this.clearDrainTimer();
+    this.queue = this.queue.filter((q) => q !== item);
+    if (!this.queue.length) this.#setPause();
+    this.broadcast({ t: 'queueStarted', id: item.id, ...this.queueSummary() });
+    void this.#runQueuedItem(item);
+  }
+
+  async drainQueue() {
+    if (this.busy || this.deleted || this.queuePaused || !this.queue.length) return;
+    if (!this.canDrain()) return this.#pauseQueue('git');
+    const next = this.queue.shift();
+    this.broadcast({ t: 'queueStarted', id: next.id, ...this.queueSummary() });
+    await this.#runQueuedItem(next);
+  }
+
+  // Never rejects. A message that did not make it into the transcript goes back to the front of the queue.
+  async #runQueuedItem(item) {
+    let recorded = false;
+    let failure = null;
+    try {
+      const { userItemAdded, failed } = await this.prompt(item.text, item.rawCaptures, {
+        preResolved: true, queuedDuringTurn: item.queuedDuringTurn, queueId: item.id, onRecorded: () => (recorded = true),
+      });
+      if (userItemAdded || !failed) return;
+    } catch (err) {
+      failure = err;
+    }
+    if (failure) {
+      this.busy = false;
+      this.add({ type: 'error', text: failure?.message || String(failure) });
+    }
+    if (!recorded && !this.deleted && !this.queue.some((q) => q.id === item.id)) this.queue.unshift(item);
+    if (this.queue.length) this.#setPause('error');
+    this.broadcastQueue();
+    this.status();
+    try {
+      this.save();
+    } catch {
+      // Already told; the disk is still full.
     }
   }
 
@@ -329,7 +526,12 @@ export class Chat {
   }
 
   cancel() {
-    if (!this.busy) return;
+    const drainPending = Boolean(this.drainTimer);
+    this.clearDrainTimer();
+    if (!this.busy) {
+      if (drainPending) this.#pauseQueue('stopped');
+      return;
+    }
     this.cancelled = true;
     this.cancelPermissions();
     if (this.ready) this.acp.cancel();
@@ -338,6 +540,7 @@ export class Chat {
 
   // Frees the agent process; the next message resumes the session.
   releaseIfIdle() {
+    if (this.drainTimer || (this.queue.length && !this.queuePaused)) return; // about to go on; a paused queue can wait without the process
     if (this.acp && !this.busy && !this.clients.size && (!this.items.length || Date.now() - this.lastUsed > IDLE_MS)) this.stop();
   }
 
@@ -351,6 +554,7 @@ export class Chat {
   }
 
   stop() {
+    this.clearDrainTimer();
     this.acp?.kill();
   }
 }

@@ -1315,8 +1315,12 @@ export function createHub(options = {}) {
     });
   }
 
+  const queueOptions = {
+    canDrain: () => !closed && !gitBusy, // so a turn that is still ending when the hub closes starts no other
+    onCapturesSaved: (n) => n > 0 && scheduleCapturePrune(),
+  };
   function openChat(id, agent) {
-    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers);
+    let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers, queueOptions);
     if (!chat || (agent && chat.agent !== agent)) {
       chat = new Chat(config, {
         agent: config.agents[agent] ? agent : config.agent,
@@ -1324,6 +1328,7 @@ export function createHub(options = {}) {
         installedCache,
         resolveContext,
         getMcpServers: buildAcpMcpServers,
+        ...queueOptions,
       });
     }
     chats.set(chat.id, chat);
@@ -1331,7 +1336,7 @@ export function createHub(options = {}) {
   }
 
   function deleteChat(id) {
-    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers);
+    const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, buildAcpMcpServers, queueOptions);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
     chat.deletedAt = Date.now();
@@ -1796,7 +1801,7 @@ export function createHub(options = {}) {
         } else if (m.t === 'new') join(openChat(null, m.agent ?? requireChat().agent));
         else if (m.t === 'history') ws.send(JSON.stringify({ t: 'history', query: m.query, chats: listChats(config, chats, String(m.query ?? '')) }));
         else if (m.t === 'open') {
-          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache, resolveContext, buildAcpMcpServers)) {
+          if (!chats.has(m.id) && !Chat.restore(config, m.id, turns, installedCache, resolveContext, buildAcpMcpServers, queueOptions)) {
             throw new Error('That chat is no longer there.');
           }
           join(openChat(m.id));
@@ -1809,7 +1814,22 @@ export function createHub(options = {}) {
           attachAppStates(captures);
           await activeChat.prompt(String(m.text ?? ''), captures);
           if (captures.length) scheduleCapturePrune();
-        } else if (m.t === 'cancel') requireChat().cancel();
+        } else if (m.t === 'queue') {
+          // An answer of its own, with the id: the page then gives the message back to its writer.
+          try {
+            const activeChat = requireChat();
+            const captures = (m.captures ?? []).slice(0, 10);
+            attachAppStates(captures);
+            activeChat.enqueue(String(m.text ?? ''), captures, { id: typeof m.id === 'string' ? m.id : undefined });
+          } catch (err) {
+            ws.send(JSON.stringify({ t: 'queueError', id: m.id, text: err.message }));
+          }
+        } else if (m.t === 'queueEdit') requireChat().editQueued(m.id, String(m.text ?? ''));
+        else if (m.t === 'queueRemove') requireChat().removeQueued(m.id);
+        else if (m.t === 'queueClear') requireChat().clearQueue();
+        else if (m.t === 'queueResume') requireChat().resumeQueue();
+        else if (m.t === 'queueSendNow') requireChat().sendQueuedNow(m.id);
+        else if (m.t === 'cancel') requireChat().cancel();
         else if (m.t === 'answer') requireChat().answer(m.id, m.option);
         else if (m.t === 'set') await requireChat().set(m.id, m.value);
         else if (m.t === 'prefs') broadcastAll({ t: 'prefs', prefs: writePrefs(prefsAt, m.prefs) });

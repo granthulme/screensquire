@@ -318,3 +318,27 @@ The work is on the existing branch `feat/ux-workflow-upgrades`. The plan's branc
 - **The hit area of a callout is at least 12 display pixels**, because on a large capture the pin itself can be smaller than that.
 - **With ten attachments already there**, a redacted capture is refused before the review, so that no work on it is lost.
 - **Done with every redaction removed attaches the plain picture.** The user has seen it and confirmed.
+
+### Follow-up queue
+
+- **A queued message with line breaks is edited in a text area**, where Enter adds a line and **Save** saves. The plan's `<input>` would have dropped the line breaks.
+- **If a message starts while it is being edited**, the page says that it was sent before the edit was saved.
+- **Only follow-ups sent over an older connection are compared with the chat after joining again.** One sent over the present connection gets an answer of its own.
+- **Deleting the chat in the page puts unconfirmed follow-ups back in the message box**, but not those already in the queue.
+- **A message that goes back to the front of the queue loses its target for Compare**, because the page has used that when the message started. The message and its attachments are complete.
+- **A queue without a pause reason still shows Resume and Clear** in the second between two turns, as the plan says. **Stop** is hidden then, because no turn is running.
+
+### Closed panel
+
+- **Hide applies to that one approval.** The ring stays, and opening the chat brings the popover back the next time it is closed.
+- **Any kind of line break counts as a long request**, also the Unicode ones, and once a request counts as long it stays that way when the window grows.
+- **An option that is not a `reject_*` one is treated like an `allow_*` one**, so an unknown kind is withheld or delayed as well.
+- **There is no message for a turn that left nothing in the chat.**
+- **After a reload there is no Compare**, because the picture from before lives in the page's memory only.
+
+### Verification
+
+- `pnpm test` passes (259 tests), `pnpm run test:types` passes, and so does `pnpm test:e2e` (82 tests).
+- The strip and the approval popover were looked at in screenshots, at 390×740 in both themes.
+- **Not done:** the manual smoke test in a real Vite app and through `screensquire proxy`, and the Gemini audit. The plan asks for both before merging, and they are left to the owner.
+- **Not tested:** Firefox and Safari, real touch screens, and real input methods for Japanese, Chinese or Korean.

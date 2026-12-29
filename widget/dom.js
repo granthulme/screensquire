@@ -19,6 +19,7 @@ export const ICONS = {
   mic: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8',
   send: 'M12 20V5M5 12l7-7 7 7',
   stop: 'M7 7h10v10H7z',
+  queue: 'M4 6h16M4 12h9M4 18h9M18 11v8M14 15h8',
   plus: 'M12 5v14M5 12h14',
   float: 'M4 5h16v14H4zM12 12h8v7h-8z',
   dockLeft: 'M4 5h16v14H4zM10 5v14M17 12h-4M14.5 9.5L12.5 12l2 2.5',
