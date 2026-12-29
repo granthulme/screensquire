@@ -28,6 +28,7 @@ function pickedLines(p) {
     `- Selector: ${line(p.selector, 240)}`,
     p.components?.length && `- Components: ${line(p.components.join(' < '), 200)}`,
     p.source?.file && `- Source: ${line(formatSourceLocation(p.source), 240)}${p.source.framework ? ` (${line(p.source.framework, 20)})` : ''}`,
+    typeof p.note === 'string' && p.note.trim() && `- User note: "${line(p.note.trim(), 300)}"`,
     p.text && `- Text: "${line(p.text, 120)}"`,
     p.box && `- Box [x, y, width, height]: ${line(p.box, 80)}`,
     styles.length && `- Styles: ${line(styles.join('; '), 400)}`,

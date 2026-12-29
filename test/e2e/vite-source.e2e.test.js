@@ -162,6 +162,7 @@ async function pick(page, selector) {
   await page.mouse.move(...at);
   const badge = await page.locator('.el-picker-badge').evaluate((el) => ({ name: el.querySelector('b')?.textContent, source: el.querySelector('.el-picker-src')?.textContent }));
   await page.mouse.click(...at);
+  await page.keyboard.press('Enter');
   await page.locator('.chip').waitFor();
   return badge;
 }

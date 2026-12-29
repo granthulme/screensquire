@@ -288,3 +288,20 @@ Decisions made while implementing `docs/plans/provider_agnostic_git_plan.md`, wh
 ### Rollout
 
 - Nothing was committed. The countersign audit (stage 3), which sends the changes to a second AI provider, was not started and is left to the owner.
+
+## UX workflow upgrades
+
+Decisions made while implementing `docs/plans/ux_workflow_upgrades_plan.md`, where the plan was silent or ambiguous.
+
+The work is on the existing branch `feat/ux-workflow-upgrades`. The plan's branch name was only an example, and `main` does not have the features this builds on.
+
+### Picking several elements
+
+- **An element hidden by the pane around it counts as off-screen**, even if its place is inside the window. The plan's test only looks at the window, so such a pin would have shown whatever covers it.
+- **The note is above or below the element**, next to its pin, not on top of it.
+- **A held Enter is ignored** once the pin is there. Otherwise pressing it a little too long would pin and confirm at once.
+- **Shift+Enter outside a note** pins without opening one, so the keyboard can go on.
+- **An open note stays open when its element is scrolled out of view**, so nothing typed is lost.
+- **Enter on a focused button presses that button**, also on **Remove** in the note.
+- **An attachment that no longer fits counts as not captured.** Others can arrive while picking. The note is kept like that of any lost pin, and the chat opens to show it if it was closed.
+- **For a single lost element the message gives the reason** ("no longer on the page"), as before. The count is only used for several.

@@ -210,6 +210,7 @@ async function pick(page, locator) {
   const at = await middle(locator);
   await page.mouse.move(...at);
   await page.mouse.click(...at);
+  await page.keyboard.press('Enter');
   await page.locator('.chip').waitFor();
 }
 const captureDirs = () => {
@@ -354,6 +355,7 @@ test('picking shields the app, works from the keyboard and reaches disabled, fra
   await page.keyboard.press('ArrowDown');
   await badge.filter({ hasText: '#target' }).waitFor();
   await page.mouse.click(...at);
+  await page.locator('.el-picker-bar').getByRole('button', { name: 'Add (1)' }).click();
   await page.locator('.chip').waitFor();
   await assertUntouched(page);
   const targets = await page.evaluate(() => window.__captureTargets.map((el) => el instanceof Element && el.matches('[data-screensquire]')));
@@ -378,6 +380,7 @@ test('picking shields the app, works from the keyboard and reaches disabled, fra
   await page.keyboard.press('ArrowDown');
   await badge.filter({ hasText: '#card > button' }).waitFor();
   await page.mouse.click(...inner);
+  await page.keyboard.press('Enter');
   await page.locator('.chip').waitFor();
   assert.equal((await send(page)).context.pickedElement.selector, '#card > button');
 
@@ -396,9 +399,158 @@ test('a touch pick attaches the element without touching the app', { skip }, asy
   const page = await open(t, { hasTouch: true });
   await startPick(page);
   await page.touchscreen.tap(...(await middle(page.locator('#target'))));
+  await page.locator('.el-picker-bar').getByRole('button', { name: 'Add (1)' }).tap();
   await page.locator('.chip').waitFor();
   await assertUntouched(page);
   assert.equal((await send(page)).context.pickedElement.selector, '#target');
+});
+
+const pins = (page) => page.locator('.el-picker-pin');
+const noteBox = (page) => page.locator('.el-picker-note');
+const noteField = (page) => noteBox(page).locator('input');
+const chipNames = (page) => page.locator('.chip > button > span:not([class])').allTextContents();
+// Everything about to be sent, as each preview shows it.
+async function previews(page) {
+  const all = [];
+  for (const chip of await page.locator('.chip > button:first-child').all()) {
+    await chip.click();
+    all.push(JSON.parse(await page.locator('.sheet pre').textContent()));
+    await closeSettings(page);
+  }
+  return all;
+}
+
+test('several elements are picked in one go, with notes that can be edited, dropped and removed', { skip }, async (t) => {
+  const page = await open(t);
+  await page.evaluate(() => {
+    window.__clicks = 0;
+    for (const el of document.querySelectorAll('#target, #off, #login button')) el.addEventListener('click', () => window.__clicks++);
+  });
+  const clickOn = async (selector) => page.mouse.click(...(await middle(page.locator(selector))));
+  const bar = page.locator('.el-picker-bar');
+  await startPick(page);
+  await clickOn('#target');
+  await eventually(() => noteField(page).evaluate((el) => el.getRootNode().activeElement === el), 'the note has the focus');
+  await page.keyboard.type('Make it blue');
+  await page.keyboard.press('Shift+Enter');
+  assert.equal(await noteBox(page).isVisible(), false);
+  await clickOn('#off');
+  await page.keyboard.type('never saved');
+  await page.keyboard.press('Escape');
+  assert.equal(await shield(page).count(), 1, 'Escape only closes the note');
+  await clickOn('#login button');
+  await page.keyboard.type('Third'); // saved by the next click
+  await clickOn('#target'); // already pinned
+  assert.equal(await pins(page).count(), 3);
+  assert.equal(await noteField(page).inputValue(), 'Make it blue');
+  await page.keyboard.press('Backspace');
+  assert.equal(await pins(page).count(), 3, 'Backspace edits the note');
+  await page.keyboard.type('e now');
+
+  await pins(page).nth(1).click();
+  assert.equal(await noteField(page).inputValue(), '', 'what Escape dropped is gone');
+  await noteBox(page).getByRole('button', { name: 'Remove' }).click();
+  assert.deepEqual(await pins(page).allTextContents(), ['1', '2']);
+  await clickOn('#off');
+  assert.equal(await pins(page).count(), 3);
+  await bar.getByRole('button', { name: 'Undo' }).click();
+  await bar.locator('span', { hasText: '2 selected' }).waitFor();
+  await bar.getByRole('button', { name: 'Add (2)' }).click();
+  await eventually(async () => (await page.locator('.chip').count()) === 2, 'two attachments');
+  assert.equal(await page.evaluate(() => window.__clicks), 0);
+  await assertUntouched(page);
+  assert.deepEqual(await page.locator('.chip .noted').allTextContents(), ['Note', 'Note']);
+  assert.deepEqual((await previews(page)).map((c) => c.pickedElement.note), ['Make it blue now', 'Third']);
+  await page.locator('.chip > button:first-child').first().click();
+  assert.equal(await page.locator('.preview-note').textContent(), 'Make it blue now');
+  await closeSettings(page);
+
+  // From the keyboard, and with Escape twice.
+  await startPick(page);
+  await page.mouse.move(...(await middle(page.locator('#off'))));
+  await page.keyboard.press('Shift+Enter');
+  assert.equal(await pins(page).count(), 1);
+  assert.equal(await noteBox(page).isVisible(), false);
+  await page.keyboard.press('Backspace');
+  assert.equal(await pins(page).count(), 0);
+  await page.keyboard.press('Enter');
+  await noteBox(page).waitFor();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await shield(page).waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.chip').count(), 2);
+});
+
+test('elements far apart on the page are captured in order, and the note of a lost one is kept', { skip }, async (t) => {
+  const page = await open(t);
+  await page.evaluate(() => {
+    const el = document.createElement('button');
+    el.id = 'low';
+    el.style.cssText = 'position:absolute;left:60px;top:2400px;width:120px;height:48px;border:0;background:rgb(30,100,220)';
+    document.body.append(el);
+  });
+  await startPick(page);
+  await page.mouse.click(...(await middle(page.locator('#target'))));
+  await page.keyboard.type('Top one');
+  await page.keyboard.press('Shift+Enter');
+  await page.mouse.wheel(0, 2100);
+  await eventually(() => page.evaluate(() => scrollY > 1600), 'the page scrolls');
+  assert.equal(await pins(page).isVisible(), false, 'its pin is out of view');
+  await page.mouse.click(...(await middle(page.locator('#low'))));
+  await page.keyboard.type('Bottom one');
+  const scrolled = await page.evaluate(() => scrollY);
+  await page.keyboard.press('Enter');
+  await eventually(async () => (await page.locator('.chip').count()) === 2, 'two attachments');
+  assert.equal(await page.evaluate(() => scrollY), scrolled, 'the page is where it was');
+  assert.deepEqual(await chipNames(page), ['#1 button', '#2 button']);
+  assert.deepEqual((await previews(page)).map((c) => [c.pickedElement.selector, c.pickedElement.note]), [['#target', 'Top one'], ['#low', 'Bottom one']]);
+  const colors = [];
+  for (const img of await page.locator('.chip img').all()) colors.push((await decodeUrl(page, await img.getAttribute('src'))).center);
+  assertColor(colors[0], GREEN, 'the first');
+  assertColor(colors[1], BLUE, 'the second');
+
+  await message(page).fill('Already typed');
+  await startPick(page);
+  await page.mouse.click(...(await middle(page.locator('#low'))));
+  await page.keyboard.type('Gone soon');
+  await page.evaluate(() => document.querySelector('#low').remove());
+  await page.keyboard.press('Enter');
+  await page.locator('.error', { hasText: 'no longer on the page' }).waitFor();
+  assert.equal(await message(page).inputValue(), 'Already typed\nNote for uncaptured element #1: Gone soon');
+  assert.equal(await page.locator('.chip').count(), 2);
+});
+
+test('the wheel scrolls the pane under the pointer, and a click then pins what has come under it', { skip }, async (t) => {
+  const page = await open(t);
+  await page.evaluate(() => {
+    const pane = document.createElement('div');
+    pane.id = 'pane';
+    pane.style.cssText = 'position:absolute;left:600px;top:100px;width:200px;height:200px;overflow:auto';
+    for (let i = 0; i < 10; i++) {
+      const row = document.createElement('div');
+      row.id = `row${i}`;
+      row.style.height = '100px';
+      pane.append(row);
+    }
+    document.body.append(pane);
+  });
+  await startPick(page);
+  await page.mouse.move(700, 150);
+  await page.locator('.el-picker-badge', { hasText: '#row0' }).waitFor();
+  await page.mouse.wheel(0, 300);
+  await eventually(() => page.locator('#pane').evaluate((el) => el.scrollTop === 300), 'the pane scrolls');
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.locator('.el-picker-what', { hasText: '#row3' }).waitFor();
+  // Hidden by the pane, although its place is inside the window.
+  await page.keyboard.press('Shift+Enter');
+  await page.mouse.wheel(0, 300);
+  await eventually(() => page.locator('#pane').evaluate((el) => el.scrollTop === 600), 'the pane scrolls on');
+  assert.equal(await pins(page).isVisible(), false);
+  await page.keyboard.press('Enter');
+  await page.locator('.chip').waitFor();
+  assert.equal(await page.locator('#pane').evaluate((el) => el.scrollTop), 600);
+  assert.equal((await send(page)).context.pickedElement.selector, '#row3');
 });
 
 for (const scale of [1, 2]) {
@@ -1070,6 +1222,7 @@ test('a React 18 source shows in the badge and the preview, and says so when it 
   await page.mouse.move(...(await middle(page.locator('#target'))));
   assert.equal(await page.locator('.el-picker-badge .el-picker-src').textContent(), 'src/Buy.tsx:12');
   await page.mouse.click(...(await middle(page.locator('#target'))));
+  await page.keyboard.press('Enter');
   await page.locator('.chip > button').first().click();
   await page.locator('.preview-src-path', { hasText: /^src\/Buy\.tsx:12:5$/ }).waitFor();
   await page.getByRole('button', { name: 'Copy source location' }).click();
@@ -1293,6 +1446,7 @@ async function pickAt(page, x, y) {
   await startPick(page);
   await page.mouse.move(x, y);
   await page.mouse.click(x, y);
+  await page.keyboard.press('Enter');
   await page.locator('.chip').waitFor();
 }
 async function dragRegion(page, x, y, width, height) {

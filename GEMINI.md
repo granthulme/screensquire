@@ -40,6 +40,7 @@ widget/
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
   stack.js          Pure stack trace parser for Chromium, Firefox and Safari, shared with `src/sourcemap.js` (`parseStackLine`, `parseStackFrames`)
   mcp.js            Browser-side live-page MCP tool executor (8 read/interactive tools, same-origin + hub-base guards, open shadow DOM walker)
+  picker.js         Element picker: numbered pins with notes, one or many per pick, wheel scrolling through its shield (`pickElement`, `deepElementAt`, `isOnScreen`)
   prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
   redact.js         Secret redaction and bounded serialization (`toPlain`, `redactText`)
   mark.jpeg         256×256 circular-cropped button artwork

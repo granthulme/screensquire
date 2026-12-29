@@ -5,7 +5,7 @@ import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { copyControl, copyText, h, icon, plural, wordmark } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { executeMcpTool, pageInfo } from './mcp.js';
-import { PICKER_CSS, deepElementAt, pickElement } from './picker.js';
+import { PICKER_CSS, deepElementAt, isOnScreen, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_MCP, DEFAULT_PREFS, ENTER_KEYS, MCP_MODES, MCP_TOOLS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels, resolveEffectiveMcp } from './prefs.js';
 import { redactText } from './redact.js';
 import { formatSourceLocation } from './stack.js';
@@ -132,6 +132,7 @@ footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:
 .chip .x{position:absolute;right:0;bottom:0;width:20px;height:20px;display:grid;place-items:center}.chip .x svg{width:12px;height:12px}
 .chip .x.mark{right:20px}.chip.can-mark span{padding-right:42px}.chip.can-mark img{min-width:100%}
 .chip.can-mark .marked{position:absolute;left:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
+.chip.can-mark .noted{position:absolute;right:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
 textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
 @media(min-width:481px){textarea{font-size:14px}}
 textarea::placeholder{color:var(--dim)}
@@ -180,6 +181,7 @@ textarea::placeholder{color:var(--dim)}
 .sheet{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;padding:12px;gap:8px;z-index:2}
 .sheet pre{flex:1;max-height:none;margin:0}.sheet header{min-height:0;padding:0;border:0;justify-content:space-between}
 .preview-src{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,monospace;color:var(--link)}
+.preview-note{padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font-size:13px;overflow-wrap:anywhere;max-height:90px;overflow:auto;flex:none}
 .preview-src-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .preview-src-actions{display:flex;align-items:center;gap:6px;flex:none}.preview-src .ic{width:24px;height:24px}.preview-src .ic svg{width:15px;height:15px}
 .preview-src .ic:hover{background:var(--line)}.preview-copy-msg{color:var(--dim);font:11.5px system-ui,sans-serif}
@@ -1551,11 +1553,13 @@ function renderChips() {
       renderChips();
     }, 'x');
     const mark = canAnnotate(d) ? button('annotate', 'Annotate screenshot', () => attempt(() => annotate(d)), 'x mark') : null;
+    const note = d.context?.pickedElement?.note;
     return h('div', { className: mark ? 'chip can-mark' : 'chip' },
-      h('button', { type: 'button', title: 'See the data sent with this', onclick: () => preview(d) },
+      h('button', { type: 'button', title: note ? `Note: ${note}` : 'See the data sent with this', onclick: () => preview(d) },
         h('img', { src: d.thumb ?? '', alt: '' }),
         h('span', { textContent: d.name }),
-        d.annotations?.length ? h('span', { className: 'marked', textContent: 'Annotated' }) : null),
+        d.annotations?.length ? h('span', { className: 'marked', textContent: 'Annotated' }) : null,
+        note ? h('span', { className: 'noted', textContent: 'Note' }) : null),
       mark, remove);
   }));
 }
@@ -1611,10 +1615,11 @@ function preview(d) {
   const path = h('span', { className: 'preview-src-path' });
   const copy = copyControl(path, 'preview-copy-msg');
   const bar = h('div', { className: 'preview-src' }, path, h('div', { className: 'preview-src-actions' }, copy.message, copy.button));
+  const note = h('div', { className: 'preview-note' });
   const data = h('pre', { tabIndex: 0 });
   const sheet = h('div', { className: 'sheet' },
     h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, button('close', 'Close', close))),
-    bar, data);
+    note, bar, data);
   function close() {
     sheet.remove();
     if (activePreview?.sheet === sheet) activePreview = null;
@@ -1624,6 +1629,8 @@ function preview(d) {
     // Until the hub has answered, the line can be that of the transformed code, so it is left out.
     path.textContent = path.title = source?.rawUrl ? formatSourceHint(source) : formatSourceLocation(source);
     bar.hidden = !path.textContent;
+    note.textContent = d.context?.pickedElement?.note ?? '';
+    note.hidden = !note.textContent;
     data.textContent = JSON.stringify(d.context, null, 2);
   }
   refresh();
@@ -2205,71 +2212,138 @@ function measureTarget(el) {
 const targetProblem = (m) =>
   !m ? GONE : m.rect.width < 2 || m.rect.height < 2 ? 'The selected element is off-screen or too small to capture.' : null;
 
-// Captures the page and says where the element was in that very picture.
-async function captureTarget(el) {
+// Captures the page once and says where each element was in that very picture: { shot, final } or { error } for each.
+async function captureVisibleTargets(els) {
   let pageOnly = false; // once true it stays true: a shared monitor never lines up with the page
   const tryGrab = async () => {
-    let before = measureTarget(el);
-    let error = targetProblem(before);
-    if (error) return { error };
+    let before = els.map(measureTarget);
+    const nothing = () => before.every((m) => targetProblem(m));
+    const problems = () => before.map((m) => ({ error: targetProblem(m) }));
+    if (nothing()) return problems();
     let shot = await withUserCaptureSlot(() => grab({ hide, pageOnly }));
     if (!shot.matchesPage) {
       pageOnly = true;
-      before = measureTarget(el);
-      error = targetProblem(before);
-      if (error) return { error };
+      before = els.map(measureTarget);
+      if (nothing()) return problems();
       shot = await withUserCaptureSlot(() => grab({ hide, pageOnly }));
     }
-    const final = measureTarget(el);
-    if (!final) return { error: GONE };
-    const stable = final.vw === before.vw && final.vh === before.vh && Object.keys(final.rect).every((k) => Math.abs(final.rect[k] - before.rect[k]) <= 2);
-    return { shot, final, stable };
+    return els.map((el, i) => {
+      const was = before[i];
+      const error = targetProblem(was);
+      if (error) return { error };
+      const final = measureTarget(el);
+      if (!final) return { error: GONE };
+      const stable = final.vw === was.vw && final.vh === was.vh && Object.keys(final.rect).every((k) => Math.abs(final.rect[k] - was.rect[k]) <= 2);
+      return { shot, final, stable };
+    });
   };
+  const shifted = (list) => list.some((g) => !g.error && !g.stable);
   let got = await tryGrab();
-  if (!got.error && !got.stable) got = await tryGrab();
-  if (!got.error && !got.stable && !pageOnly) {
+  if (shifted(got)) got = await tryGrab();
+  if (shifted(got) && !pageOnly) {
     pageOnly = true;
     got = await tryGrab();
   }
-  if (got.error || !got.stable) return { error: got.error ?? 'The page layout shifted while capturing that element. Try picking it again.' };
-  return got;
+  return got.map((g) => (g.error || !g.stable ? { error: g.error ?? 'The page layout shifted while capturing that element. Try picking it again.' } : g));
 }
+const captureTarget = async (el) => (await captureVisibleTargets([el]))[0];
 
-async function elementDraft(el, { shot, final }) {
+async function elementDraft(el, { shot, final }, { note = '', pinIndex = 0, pinTotal = 1 } = {}) {
   const [kx, ky] = [shot.canvas.width / final.vw, shot.canvas.height / final.vh];
   const { x, y, width, height } = final.rect;
   const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
+  const name = componentName(el) ?? el.tagName.toLowerCase();
+  const context = await contextFor({ element: el, region: final.rect, box: final.rawBox });
+  if (note.trim()) context.pickedElement.note = note.trim().slice(0, 500);
   return {
     kind: 'picked element',
-    name: (componentName(el) ?? el.tagName.toLowerCase()).slice(0, 18),
+    name: pinTotal > 1 ? `#${pinIndex + 1} ${name}`.slice(0, 20) : name.slice(0, 18),
     images: [toImage(part)],
     thumb: toThumb(part),
     verifyTarget: makeVerifyTarget(el),
-    context: await contextFor({ element: el, region: final.rect, box: final.rawBox }),
+    context,
   };
+}
+
+// Scrolls to an element, captures it and puts everything back: { draft } or { error }. `force` is for one that a pane hides
+// although its place is inside the window.
+async function captureScrolledTo(el, { savedBox = null, force = false, pin } = {}) {
+  const plan = planElementScroll(el.getBoundingClientRect(), { vw: innerWidth, vh: innerHeight, savedBox });
+  if (force && plan.mode === 'none') plan.mode = 'center';
+  const scrollSnap = plan.mode === 'none' ? null : snapshotScrollPositions(el);
+  try {
+    if (plan.mode === 'center') el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    else if (plan.mode === 'offset') scrollByOffset(el, plan.deltaX, plan.deltaY);
+    if (scrollSnap) await new Promise((r) => requestAnimationFrame(r));
+    const got = await captureTarget(el);
+    return got.error ? got : { draft: await elementDraft(el, got, pin) };
+  } finally {
+    if (scrollSnap) restoreScrollPositions(scrollSnap);
+  }
+}
+
+// Returns { draft } or { error } for each pin, in the same order.
+async function capturePins(pins) {
+  const results = [];
+  const failed = (err) => ({ error: err?.message || String(err) });
+  const metaOf = (i) => ({ note: pins[i].note, pinIndex: i, pinTotal: pins.length });
+  const visible = [];
+  const offscreen = [];
+  pins.forEach(({ element: el }, i) => {
+    if (!el.isConnected) {
+      results[i] = { error: GONE };
+      return;
+    }
+    const { width, height } = el.getBoundingClientRect();
+    if (targetProblem(measureTarget(el)) === null && isOnScreen(el)) visible.push(i);
+    else if (width >= 2 && height >= 2) offscreen.push(i);
+    else results[i] = { error: 'The selected element is off-screen or too small to capture.' };
+  });
+  if (visible.length) {
+    const shots = await captureVisibleTargets(visible.map((i) => pins[i].element)).catch((err) => visible.map(() => failed(err)));
+    for (const [k, i] of visible.entries()) {
+      results[i] = shots[k].error ? shots[k] : await elementDraft(pins[i].element, shots[k], metaOf(i)).then((draft) => ({ draft }), failed);
+    }
+  }
+  for (const i of offscreen) results[i] = await captureScrolledTo(pins[i].element, { force: true, pin: metaOf(i) }).catch(failed);
+  return results;
 }
 
 async function shootElement() {
   if (companion) return;
   if (host.ownerDocument !== document) return flash('Element picker requires the in-page widget. Close the floating window to pick an element.');
   if (document.querySelector('dialog:modal')) return flash('A native modal dialog is open and sits above the element picker. Close the dialog to pick page elements, or use Region instead.');
+  const remaining = MAX_DRAFTS - state.drafts.length;
+  if (remaining <= 0) return flash(DRAFTS_FULL);
   await prepare(); // first, because the browser's sharing bar changes the size of the page
   const wasOpen = !main.hidden;
   main.hidden = fab.hidden = true;
-  let draft = null;
+  let pins = null;
+  let results = [];
   try {
-    const el = await inOverlay(() => pickElement({ root }));
-    if (!el) return;
-    if (!el.isConnected) return flash(GONE);
-    const got = await captureTarget(el);
-    if (got.error) return flash(got.error);
-    draft = await elementDraft(el, got);
+    pins = await inOverlay(() => pickElement({ root, maxPicks: remaining }));
+    if (pins) results = await capturePins(pins);
   } finally {
     main.hidden = !wasOpen;
     fab.hidden = wasOpen;
-    if (wasOpen && !draft) input.focus();
+    if (wasOpen && !results.some((r) => r.draft)) input.focus();
   }
-  addDraft(draft);
+  if (!pins) return;
+  const lost = []; // { note, number, error }
+  pins.forEach(({ note }, i) => {
+    const { draft, error } = results[i];
+    // An attachment from elsewhere may have taken the place in the meantime.
+    if (!draft || !addDraft(draft)) lost.push({ note: note.trim(), number: i + 1, error: error ?? DRAFTS_FULL });
+  });
+  if (!lost.length) return;
+  const notes = lost.filter((p) => p.note).map((p) => `Note for uncaptured element #${p.number}: ${p.note}`);
+  if (notes.length) {
+    input.value = [input.value, ...notes].filter(Boolean).join('\n');
+    if (main.hidden) setOpen(true);
+  }
+  if (pins.length === 1) return flash(`${lost[0].error}${notes.length ? ' Its note was kept in the message box.' : ''}`);
+  const kept = !notes.length ? '.' : notes.length > 1 ? '; their notes were kept in the message box.' : '; its note was kept in the message box.';
+  flash(`${lost.length} of ${pins.length} picked elements could not be captured${kept}`);
 }
 
 // ---------- checking a turn's result ----------
@@ -2408,19 +2482,10 @@ async function shootElementAgain(target) {
   if (!el.isConnected) return gone;
   const rawRect = el.getBoundingClientRect();
   if (rawRect.width < 2 || rawRect.height < 2) return { error: 'The original element is hidden or too small to capture.' };
-  const plan = planElementScroll(rawRect, { vw: innerWidth, vh: innerHeight, savedBox: target.savedBox });
-  const scrollSnap = plan.mode === 'none' ? null : snapshotScrollPositions(el);
-  try {
-    if (plan.mode === 'center') el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    else if (plan.mode === 'offset') scrollByOffset(el, plan.deltaX, plan.deltaY);
-    if (scrollSnap) await new Promise((r) => requestAnimationFrame(r));
-    const got = await captureTarget(el);
-    if (got.error) return { error: got.error.includes('off-screen') ? 'The original element is off-screen or hidden. Scroll it into view and try again.' : got.error };
-    const note = wasBoxClipped(target.savedBox, target.savedViewport) ? 'The element was only partly visible in the Before capture' : null;
-    return { draft: await elementDraft(el, got), note };
-  } finally {
-    if (scrollSnap) restoreScrollPositions(scrollSnap);
-  }
+  const { draft, error } = await captureScrolledTo(el, { savedBox: target.savedBox });
+  if (error) return { error: error.includes('off-screen') ? 'The original element is off-screen or hidden. Scroll it into view and try again.' : error };
+  const note = wasBoxClipped(target.savedBox, target.savedViewport) ? 'The element was only partly visible in the Before capture' : null;
+  return { draft, note };
 }
 
 async function shootRegionAgain(target) {

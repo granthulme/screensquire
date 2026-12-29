@@ -24,6 +24,14 @@ test('a picked element is described ahead of the other elements', () => {
   assert.doesNotMatch(summarise({ elements: [] }), /Picked element/);
 });
 
+test('the note on a picked element is part of the summary, on one line and cut to size', () => {
+  const picked = (more) => summarise({ pickedElement: { selector: '#pay', text: 'Pay', ...more } });
+  assert.equal(picked({ note: '  Make it\n\nblue ' }), 'Picked element:\n- Selector: #pay\n- User note: "Make it blue"\n- Text: "Pay"');
+  assert.match(picked({ note: 'x', source: { file: 'src/App.tsx' } }), /- Source: src\/App\.tsx\n- User note: "x"\n/);
+  assert.match(picked({ note: 'a'.repeat(400) }), /- User note: "a{300}…"\n/);
+  for (const note of ['', '  ', undefined, 5, {}]) assert.doesNotMatch(picked({ note }), /User note/);
+});
+
 test('sources and mapped stacks are part of the summary', () => {
   const source = { file: 'src/components/PayButton.tsx', line: 48, column: 9, framework: 'react' };
   const picked = (more) => summarise({ pickedElement: { selector: '#pay', text: 'Pay', ...more } });

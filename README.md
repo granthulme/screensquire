@@ -145,9 +145,14 @@ if (import.meta.env.DEV) (window.__SCREENSQUIRE_STATE__ ??= {}).cart = () => use
 
 ## Picking an element
 
-Press **Pick** (or Alt+Shift+E), point at something on the page and click it. The app does not notice the click. ScreenSquire attaches a tight screenshot of that element with its selector, component names, React or Vue props, main attributes, styles and the place in your source code it comes from.
+Press **Pick** (or Alt+Shift+E), point at something on the page and click it. The app does not notice the click. Press **Enter** or **Add** and ScreenSquire attaches a tight screenshot of that element with its selector, component names, React or Vue props, main attributes, styles and the place in your source code it comes from.
 
-- **↑** goes to the parent and **↓** back to the child, also in and out of open shadow roots. **Enter** picks the highlighted element, **Esc** cancels.
+To pick more, keep clicking before you confirm: each element gets a numbered pin and an attachment of its own, up to the 10 a message can hold. The box beside a pin takes an optional note, such as "too much padding", which the agent gets with that element. Click a pin or its element again to change the note or remove it.
+
+- The mouse wheel scrolls the page, or the pane under the pointer, so the elements can be far apart. Those out of view are scrolled to for their screenshot, and the page is put back afterwards.
+- If an element cannot be captured, for example because it has left the page, its note is put in the message box.
+- **↑** goes to the parent and **↓** back to the child, also in and out of open shadow roots. **Enter** pins the highlighted element if there is no pin yet, and otherwise confirms. **Shift+Enter** pins it and goes on picking, **Backspace** removes the last pin.
+- In a note, **Enter** saves it and confirms, **Shift+Enter** saves it and goes on, and **Esc** drops the change. Otherwise **Esc** cancels.
 - Elements with `pointer-events: none` are skipped, so what lies under them is highlighted instead. Closed shadow roots cannot be entered.
 - The picker cannot reach above an open native modal `<dialog>`: close it first, or use **Region**.
 - It works in the page only, not in the floating window or the chat for games and desktop apps.
