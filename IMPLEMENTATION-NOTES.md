@@ -305,3 +305,16 @@ The work is on the existing branch `feat/ux-workflow-upgrades`. The plan's branc
 - **Enter on a focused button presses that button**, also on **Remove** in the note.
 - **An attachment that no longer fits counts as not captured.** Others can arrive while picking. The note is kept like that of any lost pin, and the chat opens to show it if it was closed.
 - **For a single lost element the message gives the reason** ("no longer on the page"), as before. The count is only used for several.
+
+### Callouts and redaction
+
+- **The label of a focused element is searched for redacted texts too** when the element itself is not covered. The plan does not list `focused` among the fields to search, which would have left a repeated name in it.
+- **The address of a `navigate` action is treated like `url`.** It has no selector or label, which is what the plan's rule for actions is about.
+- **A space in a redacted text also matches `%20` and `+`**, so a name with a space is found in addresses. Other encodings are not looked for; the README tells the user to check the preview.
+- **`props` and `attributes` that are covered become the string `[redacted]`**, as the plan says, and so are no longer objects.
+- **The chat for games and desktop apps counts as unmatched**, even when a browser tab is shared, because it knows nothing of that page.
+- **A label too long for the image is cut off in the picture.** The agent gets the whole label as text.
+- **On a touch screen, placing a callout does not open the keyboard**, like the picker's notes.
+- **The hit area of a callout is at least 12 display pixels**, because on a large capture the pin itself can be smaller than that.
+- **With ten attachments already there**, a redacted capture is refused before the review, so that no work on it is lost.
+- **Done with every redaction removed attaches the plain picture.** The user has seen it and confirmed.

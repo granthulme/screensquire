@@ -6,7 +6,9 @@ import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { startHub } from '../src/hub.js';
 import { summarise } from '../src/prompt.js';
+import { blurImageData, computeBlurCellSize } from '../widget/annotate.js';
 import { DEFAULT_PREFS, cleanPrefs } from '../widget/prefs.js';
+import { REDACTED, scrubRedactedContext } from '../widget/redact.js';
 
 test('a picked element is described ahead of the other elements', () => {
   const text = summarise({
@@ -66,6 +68,115 @@ test('annotations are announced as marks of the user, and only while there are a
   assert.match(said({ pen: 3, arrow: 2, box: 1 }), /drew 1 box, 2 arrows and 3 freehand strokes on/);
   assert.equal(summarise({}), '');
   assert.equal(summarise({ annotations: { count: 0, tools: {} } }), '');
+});
+
+test('callouts are listed with their labels, and redactions are told apart from marks', () => {
+  const said = (tools, callouts) => summarise({ annotations: { count: Object.values(tools).reduce((a, b) => a + b, 0), tools, ...(callouts && { callouts }) } });
+  const redacted = (what) => `The user redacted ${what} on this image for privacy; ignore redacted areas and do not treat them as UI bugs.`;
+  assert.equal(said({ redact: 1 }), `Annotations: ${redacted('1 region')}`);
+  assert.equal(said({ redact: 2 }), `Annotations: ${redacted('2 regions')}`);
+  assert.equal(said({ box: 1, redact: 1 }), `Annotations: The user drew 1 box on this image to point things out; this mark is not part of the app. ${redacted('1 region')}`);
+  assert.match(said({ box: 1, callout: 1, redact: 0 }), /drew 1 box and 1 numbered callout on .*; these marks are not part of the app\.$/);
+  const labelled = said({ callout: 3 }, [{ number: 1, label: ' Too\nwide ' }, { number: 2, label: '' }, { number: 3, label: 'b'.repeat(200) }]);
+  assert.equal(labelled, `Annotations: The user drew 3 numbered callouts on this image to point things out; these marks are not part of the app.\n- Callout #1: "Too wide"\n- Callout #3: "${'b'.repeat(120)}…"`);
+  assert.match(summarise({ annotations: { count: 2, tools: {} } }), /drew 2 marks on/);
+});
+
+const viewport = { width: 1000, height: 700, scale: 2, scrollX: 0, scrollY: 0 };
+const shotContext = () => ({
+  url: 'http://localhost/users/Jane%20Roe?name=Jane Roe', title: 'Jane Roe · My App Dashboard', viewport, capturedAt: 't0', browser: 'Jane Roe browser',
+  focused: '#name "Jane Roe"',
+  elements: [
+    { selector: 'a[title="Jane Roe"]', text: 'Jane Roe', box: [100, 100, 80, 20], components: ['Jane Roe'], source: { file: 'src/Jane Roe.tsx', line: 3 }, props: { user: 'Jane Roe' } },
+    { selector: 'p', text: 'Mail jane   roe today', box: [100, 400, 80, 20], props: { a: { b: ['Jane Roe', 5] } } },
+  ],
+  console: [{ at: 't1', level: 'error', text: 'No Jane Roe here' }],
+  network: [{ at: 't2', method: 'GET', url: '/api/Jane Roe', error: 'Jane Roe failed', response: '{"n":"Jane Roe"}', status: 500 }],
+  actions: [{ at: 't3', type: 'click', by: 'agent', target: '#row > td "Jane Roe Edit Delete"' }, { at: 't4', type: 'navigate', target: 'http://localhost/Jane Roe' }],
+  triageProblems: [{ kind: 'console', summary: 'Jane Roe broke', detail: 'at Jane Roe', mappedDetail: 'Jane Roe (src/x.ts:1:1)' }],
+  appState: { a: 1 }, localStorage: { b: 1 }, sessionStorage: { c: 1 }, pushedState: { d: 1 },
+});
+// In a 2000x1400 image of the whole window, over the first element only.
+const OVER_FIRST = [[190, 190, 200, 60]];
+const whole = { imageWidth: 2000, imageHeight: 1400, matchesPage: true };
+
+test('what a redaction covers is taken out of the data too, wherever it is repeated', () => {
+  const base = shotContext();
+  const out = scrubRedactedContext(base, OVER_FIRST, { ...whole, focusedBox: [110, 105, 10, 10] });
+  assert.deepEqual(base, shotContext(), 'the original is left alone');
+  assert.deepEqual(out.elements[0], { selector: 'a[title="[redacted]"]', text: REDACTED, box: [100, 100, 80, 20], components: ['Jane Roe'], source: { file: 'src/Jane Roe.tsx', line: 3 }, props: REDACTED });
+  assert.deepEqual(out.elements[1], { selector: 'p', text: 'Mail [redacted] today', box: [100, 400, 80, 20], props: { a: { b: [REDACTED, 5] } } });
+  assert.equal(out.focused, REDACTED);
+  assert.equal(out.title, '[redacted] · My App Dashboard');
+  assert.equal(out.url, 'http://localhost/users/[redacted]?name=[redacted]');
+  assert.equal(out.console[0].text, 'No [redacted] here');
+  assert.deepEqual(out.network[0], { at: 't2', method: 'GET', url: '/api/[redacted]', error: '[redacted] failed', response: '{"n":"[redacted]"}', status: 500 });
+  assert.deepEqual(out.actions, [{ at: 't3', type: 'click', by: 'agent', target: '#row > td' }, { at: 't4', type: 'navigate', target: 'http://localhost/[redacted]' }]);
+  assert.deepEqual(out.triageProblems, [{ kind: 'console', summary: '[redacted] broke', detail: 'at [redacted]', mappedDetail: '[redacted] (src/x.ts:1:1)' }]);
+  assert.equal(out.browser, 'Jane Roe browser');
+  for (const key of ['appState', 'localStorage', 'sessionStorage', 'pushedState']) assert.equal(key in out, false, key);
+  assert.deepEqual(out.redaction, { regions: 1, contextScrubbed: true, omitted: ['appState', 'localStorage', 'sessionStorage', 'pushedState'] });
+
+  assert.equal(scrubRedactedContext(base, OVER_FIRST, { ...whole, focusedBox: [500, 500, 10, 10] }).focused, '#name "[redacted]"');
+  assert.equal('focused' in scrubRedactedContext(base, OVER_FIRST, whole), false, 'dropped when its place is unknown');
+});
+
+test('a redaction on a cropped capture is mapped by its region', () => {
+  const context = {
+    title: 'Pay ACME Corp', viewport, region: { x: 84, y: 124, width: 152, height: 80 },
+    pickedElement: { selector: '#pay', text: 'Pay now', note: 'ACME Corp is cut off', box: [100, 140, 120, 48], components: ['Pay'], attributes: { alt: 'ACME Corp', id: 'pay' }, styles: { color: 'red' } },
+    elements: [{ selector: 'b', text: 'Away', box: [100, 140, 10, 10] }],
+  };
+  const at = (rect) => scrubRedactedContext(context, [rect], { imageWidth: 304, imageHeight: 160, matchesPage: true });
+  const hit = at([232, 100, 40, 20]); // window [200, 174, 20, 10]: on the element, off its small child
+  assert.deepEqual(hit.pickedElement, { selector: '#pay', text: REDACTED, note: '[redacted] is cut off', box: [100, 140, 120, 48], components: ['Pay'], attributes: REDACTED, styles: { color: 'red' } });
+  assert.equal(hit.elements[0].text, 'Away');
+  assert.equal(hit.title, 'Pay [redacted]');
+  assert.equal(at([0, 0, 20, 20]).pickedElement.text, 'Pay now', 'the margin around it holds nothing');
+});
+
+test('short redacted words only match as words, and never touch structure', () => {
+  const context = {
+    title: 'My App Dashboard', viewport, console: [{ level: 'error', text: 'Apple app AppX App.' }],
+    elements: [
+      { selector: '#App', text: 'App', box: [0, 0, 50, 20], components: ['App'], source: { file: 'src/App.tsx' } },
+      { selector: '#Apple > i', text: 'Apple', box: [0, 300, 50, 20], components: ['App'], source: { file: 'src/App.tsx' } },
+      { selector: 'i', text: 'OK', box: [0, 5, 50, 20] },
+      { selector: 'i', text: 'OK then', box: [0, 500, 50, 20] },
+    ],
+  };
+  const out = scrubRedactedContext(context, [[0, 0, 100, 40]], whole);
+  assert.equal(out.title, 'My [redacted] Dashboard');
+  assert.equal(out.console[0].text, 'Apple [redacted] AppX [redacted].');
+  assert.deepEqual(out.elements[1], context.elements[1]);
+  assert.deepEqual([out.elements[0].components, out.elements[0].source], [['App'], { file: 'src/App.tsx' }]);
+  assert.equal(out.elements[0].selector, '#[redacted]');
+  assert.equal(out.elements[3].text, 'OK then', 'two letters are too few to look for');
+});
+
+test('without a known place on the page, every text goes', () => {
+  const context = { ...shotContext(), pickedElement: { selector: '#x', text: 'Any', box: [0, 0, 1, 1], attributes: { id: 'x' } } };
+  for (const how of [{ ...whole, matchesPage: false }, { ...whole, imageWidth: 0 }]) {
+    const out = scrubRedactedContext(context, OVER_FIRST, how);
+    assert.ok(out.elements.every((e) => e.text === REDACTED && e.props === REDACTED));
+    assert.deepEqual([out.pickedElement.text, out.pickedElement.attributes], [REDACTED, REDACTED]);
+    for (const key of ['focused', 'actions', 'title', 'appState', 'localStorage']) assert.equal(key in out, false, key);
+    assert.deepEqual(out.redaction.omitted, ['appState', 'localStorage', 'sessionStorage', 'pushedState', 'actions', 'title']);
+  }
+  assert.ok(scrubRedactedContext({ ...context, viewport: undefined }, OVER_FIRST, whole).elements.every((e) => e.text === REDACTED));
+});
+
+test('blurring averages coarse blocks, never more than three across the short side', () => {
+  assert.equal(computeBlurCellSize(200, 40, 2), 32);
+  assert.equal(computeBlurCellSize(200, 40, 0.5), 16);
+  assert.equal(computeBlurCellSize(900, 300, 1), 100);
+  for (const [w, h, scale] of [[80, 30, 2], [500, 97, 1], [97, 500, 2], [1900, 1000, 3]]) {
+    const cell = computeBlurCellSize(w, h, scale);
+    assert.ok(cell >= 16 * scale && Math.ceil(Math.min(w, h) / cell) <= 3, `${w}x${h}`);
+  }
+  const data = new Uint8ClampedArray([0, 0, 0, 255, 100, 20, 0, 255, 10, 10, 10, 255, 50, 30, 0, 255, 50, 30, 0, 255, 30, 10, 30, 55]);
+  blurImageData({ data, width: 3, height: 2 }, 2);
+  assert.deepEqual([...data], [50, 20, 0, 255, 50, 20, 0, 255, 20, 10, 20, 155, 50, 20, 0, 255, 50, 20, 0, 255, 20, 10, 20, 155]);
 });
 
 test('the pick shortcut never takes over a combination that is already in use', () => {

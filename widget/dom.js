@@ -35,6 +35,8 @@ export const ICONS = {
   box: 'M4 6h16v12H4z',
   arrow: 'M5 19L19 5M10 5h9v9',
   pen: 'M3 16c3-9 6-9 7-4s3 6 5 1 3-6 6-5',
+  callout: 'M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16M10 10l2.2-1.7V16',
+  redact: 'M4 6h16v12H4zM4 12l6-6M4 18L16 6M10 18L20 8M16 18l4-4',
   undo: 'M8 5L4 9l4 4M4 9h10a5 5 0 0 1 0 10h-4',
   alert: 'M12 4L2.5 20h19zM12 10v4.5M12 17.2h.01',
   chevron: 'M6 9l6 6l6-6',

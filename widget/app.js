@@ -1,13 +1,13 @@
-import { ANNOTATE_CSS, annotateImage } from './annotate.js';
+import { ANNOTATE_CSS, annotateImage, applyRedactionsToImage, mapRedactions } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, formatSourceHint, getProblems, latestProblemId, onNavigation, onProblem, startRecording, verifyElementPath } from './context.js';
+import { collect, componentName, focusedBox, formatSourceHint, getProblems, latestProblemId, onNavigation, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { copyControl, copyText, h, icon, plural, wordmark } from './dom.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { executeMcpTool, pageInfo } from './mcp.js';
 import { PICKER_CSS, deepElementAt, isOnScreen, pickElement } from './picker.js';
 import { ACTIONS, DEFAULT_MCP, DEFAULT_PREFS, ENTER_KEYS, MCP_MODES, MCP_TOOLS, PANEL_MODES, THEMES, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels, resolveEffectiveMcp } from './prefs.js';
-import { redactText } from './redact.js';
+import { redactText, scrubRedactedContext } from './redact.js';
 import { formatSourceLocation } from './stack.js';
 import { MAX_ATTACH_GROUPS, TRIAGE_CSS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, createTriage, problemSignature } from './triage.js';
 import {
@@ -1545,6 +1545,8 @@ function openCommit() {
   (boxes.length ? message : me.go).focus();
 }
 
+const isRedaction = (stroke) => stroke.tool === 'redact';
+const markedAs = (strokes) => [strokes.every(isRedaction) ? null : 'Annotated', strokes.some(isRedaction) ? 'Redacted' : null].filter(Boolean).join(' · ');
 function renderChips() {
   chips.hidden = !state.drafts.length;
   chips.replaceChildren(...state.drafts.map((d) => {
@@ -1558,7 +1560,7 @@ function renderChips() {
       h('button', { type: 'button', title: note ? `Note: ${note}` : 'See the data sent with this', onclick: () => preview(d) },
         h('img', { src: d.thumb ?? '', alt: '' }),
         h('span', { textContent: d.name }),
-        d.annotations?.length ? h('span', { className: 'marked', textContent: 'Annotated' }) : null,
+        d.annotations?.length ? h('span', { className: 'marked', textContent: markedAs(d.annotations) }) : null,
         note ? h('span', { className: 'noted', textContent: 'Note' }) : null),
       mark, remove);
   }));
@@ -1583,26 +1585,50 @@ async function resolveDraftSource(d) {
   const source = d.context?.pickedElement?.source;
   const answer = source && (await resolveSourceViaHub({ source }));
   if (!answer || !state.drafts.includes(d)) return;
-  if (answer.source) d.context.pickedElement.source = answer.source;
-  else delete d.context.pickedElement.source;
+  for (const context of [d.context, d.baseContext]) {
+    if (!context?.pickedElement) continue;
+    if (answer.source) context.pickedElement.source = answer.source;
+    else delete context.pickedElement.source;
+  }
   if (activePreview?.draft === d) activePreview.refresh();
 }
 const canAnnotate = (d) => d.images?.length === 1; // a clip has several frames
-async function annotate(d) {
+const captureScaleOf = (d) => Math.max(1, d.context?.viewport?.scale ?? devicePixelRatio ?? 1);
+// Says whether the user confirmed. `options` are those of annotateImage().
+async function annotate(d, options = {}) {
   // Kept on the draft only; send() picks the fields that leave the page.
-  if (!d.baseImage) Object.assign(d, { baseImage: d.images[0], baseThumb: d.thumb, annotations: [] });
-  const res = await inOverlay(() => annotateImage({ root, baseImage: d.baseImage, baseThumb: d.baseThumb, initialAnnotations: d.annotations }));
+  if (!d.baseImage) Object.assign(d, { baseImage: d.images[0], baseThumb: d.thumb, baseContext: structuredClone(d.context ?? {}), annotations: [] });
+  const res = await inOverlay(() => annotateImage({
+    root, baseImage: d.baseImage, baseThumb: d.baseThumb, initialAnnotations: d.annotations, captureScale: captureScaleOf(d), ...options,
+  }));
   if (res) {
-    const { annotations } = res;
-    Object.assign(d, { images: [res.image], thumb: res.thumb, annotations });
+    const { annotations, width, height } = res;
+    Object.assign(d, { images: [res.image], thumb: res.thumb, annotations, imageSize: { width, height } });
+    const areas = annotations.filter(isRedaction).map(({ points: [[x1, y1], [x2, y2]] }) => [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)]);
+    // Always from the original, so that a redaction taken back brings its data back.
+    d.context = areas.length
+      ? scrubRedactedContext(d.baseContext, areas, { imageWidth: width, imageHeight: height, matchesPage: d.matchesPage, focusedBox: d.focusedBox })
+      : structuredClone(d.baseContext);
     if (annotations.length) {
       const tools = {};
       for (const { tool } of annotations) tools[tool] = (tools[tool] ?? 0) + 1;
-      d.context = { ...d.context, annotations: { count: annotations.length, tools } };
-    } else delete d.context?.annotations;
+      const callouts = annotations.filter((s) => s.tool === 'callout').map(({ label }, i) => ({ number: i + 1, label: label.trim() }));
+      d.context.annotations = { count: annotations.length, tools, ...(callouts.length && { callouts }) };
+    }
     renderChips();
   }
   if (!main.hidden) input.focus();
+  return Boolean(res);
+}
+// A new capture of something the user had redacted. What was hidden can have moved, so it is only attached once they have
+// checked the redactions. Says whether it was.
+async function reviewRedactions(d, strokes) {
+  if (state.drafts.length >= MAX_DRAFTS) {
+    flash(DRAFTS_FULL);
+    return false;
+  }
+  const options = { initialTool: 'redact', initialAnnotations: strokes, notice: 'Review and adjust redaction positions, then click Done to attach.' };
+  return (await annotate(d, options)) && addDraft(d);
 }
 let activePreview = null; // { draft, sheet, refresh }
 function preview(d) {
@@ -2147,11 +2173,16 @@ async function prepare() {
 }
 
 const contextFor = async (extra) => (companion ? { capturedAt: new Date().toISOString(), source: 'Shared window or screen' } : collect(extra));
+// The data of a capture, and what a later redaction needs to find its place in it. send() leaves the latter out.
+async function dataFor(extra, matchesPage) {
+  const focused = companion ? null : focusedBox(); // now, as collect() also reads the focus first
+  return { context: await contextFor(extra), matchesPage: matchesPage && !companion, focusedBox: focused };
+}
 
 async function shoot() {
   await prepare();
-  const { canvas } = await withUserCaptureSlot(() => grab({ hide }));
-  addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() });
+  const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
+  addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({}, matchesPage)) });
 }
 
 // `groups` are copies of what the list showed, so they do not change while the screenshot is taken.
@@ -2166,14 +2197,15 @@ async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null
   const sent = groups.slice(0, MAX_ATTACH_GROUPS);
   const attach = async () => {
     await prepare();
-    const { canvas } = await withUserCaptureSlot(() => grab({ hide }));
-    const context = { ...(await contextFor()), triageProblems: buildTriageContextEntry(sent) };
+    const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
+    const data = await dataFor({}, matchesPage);
+    data.context.triageProblems = buildTriageContextEntry(sent);
     const added = addDraft({
       kind: 'error triage',
       name: sent.length > 1 ? `${sent.length} errors` : sent[0].kind === 'network' ? 'Failed req' : 'Error',
       images: [toImage(canvas)],
       thumb: toThumb(canvas),
-      context,
+      ...data,
       // A card counts from the start of its turn, the list from the start of the session.
       triageRefs: sent.map(({ signature, lastId, count, totalCount, globalTotalCount }) => ({ signature, lastId, count, totalCount: globalTotalCount ?? totalCount })),
     });
@@ -2194,7 +2226,7 @@ async function shootRegion() {
   const k = innerWidth / canvas.width;
   const region = matchesPage ? Object.fromEntries(Object.entries(area).map(([n, v]) => [n, Math.round(v * k)])) : null;
   const verifyRegionContainers = region ? regionContainersAt(region) : undefined;
-  addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region }), verifyRegionContainers });
+  addDraft({ kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), ...(await dataFor({ region }, matchesPage)), verifyRegionContainers });
 }
 
 const GONE = 'The selected element is no longer on the page.';
@@ -2253,15 +2285,15 @@ async function elementDraft(el, { shot, final }, { note = '', pinIndex = 0, pinT
   const { x, y, width, height } = final.rect;
   const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
   const name = componentName(el) ?? el.tagName.toLowerCase();
-  const context = await contextFor({ element: el, region: final.rect, box: final.rawBox });
-  if (note.trim()) context.pickedElement.note = note.trim().slice(0, 500);
+  const data = await dataFor({ element: el, region: final.rect, box: final.rawBox }, true);
+  if (note.trim()) data.context.pickedElement.note = note.trim().slice(0, 500);
   return {
     kind: 'picked element',
     name: pinTotal > 1 ? `#${pinIndex + 1} ${name}`.slice(0, 20) : name.slice(0, 18),
     images: [toImage(part)],
     thumb: toThumb(part),
     verifyTarget: makeVerifyTarget(el),
-    context,
+    ...data,
   };
 }
 
@@ -2463,8 +2495,8 @@ async function shootTarget(target) {
     return shootRegionAgain(target);
   }
   await prepare();
-  const { canvas } = await grab({ hide });
-  return { draft: { kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), context: await contextFor() }, note: null };
+  const { canvas, matchesPage } = await grab({ hide });
+  return { draft: { kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({}, matchesPage)) }, note: null };
 }
 
 async function shootElementAgain(target) {
@@ -2512,7 +2544,7 @@ async function shootRegionAgain(target) {
   ].filter(Boolean);
   const verifyRegionContainers = regionContainersAt(rect);
   const draft = {
-    kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), context: await contextFor({ region: rect }), verifyRegionContainers,
+    kind: 'screenshot of a selected region', name: 'Region', images: [toImage(part)], thumb: toThumb(part), ...(await dataFor({ region: rect }, true)), verifyRegionContainers,
   };
   return { draft, note: notes.join(' · ') || null };
 }
@@ -2537,7 +2569,7 @@ async function runCardAction(item, v, action, run) {
 // Only marks the card as busy inside attempt(): that refuses to run while another capture is going on.
 async function compareTarget(item, v) {
   if (v.busy || !v.target?.beforeImage) return;
-  const { beforeImage, name } = v.target; // it may be dropped for newer cards in the meantime
+  const { beforeImage, name, redactions } = v.target; // it may be dropped for newer cards in the meantime
   await attempt(() => runCardAction(item, v, 'compare', async () => {
     const { error, draft, note } = await shootTarget(v.target);
     if (error) throw new Error(error);
@@ -2545,8 +2577,12 @@ async function compareTarget(item, v) {
       v.error = 'A native modal dialog opened over the page. Close the dialog, then compare again.';
       return false; // the page cannot take the focus now
     }
-    const choice = await inOverlay(() => openCompare({ root, beforeImage, afterImage: draft.images[0], label: name, note }));
-    return choice !== 'attach' || !addDraft(draft);
+    const strokes = redactions?.length ? await mapRedactions(draft.images[0], redactions) : null;
+    const afterImage = strokes ? await applyRedactionsToImage(draft.images[0], strokes, { captureScale: captureScaleOf(draft) }) : draft.images[0];
+    const notes = [note, strokes && 'Mapped redactions from Before (positions may have shifted — review in Annotate before attaching)'];
+    const choice = await inOverlay(() => openCompare({ root, beforeImage, afterImage, label: name, note: notes.filter(Boolean).join(' · ') || null }));
+    if (choice !== 'attach') return true;
+    return !(strokes ? await reviewRedactions(draft, strokes) : addDraft(draft));
   }));
 }
 async function recaptureTarget(item, v) {
@@ -2555,7 +2591,8 @@ async function recaptureTarget(item, v) {
   await attempt(() => runCardAction(item, v, 'recapture', async () => {
     const { error, draft } = await shootTarget(v.target);
     if (error) throw new Error(error);
-    return !addDraft(draft);
+    if (!v.target.redactions?.length) return !addDraft(draft);
+    return !(await reviewRedactions(draft, await mapRedactions(draft.images[0], v.target.redactions)));
   }));
 }
 async function attachVerifyErrors(item, v) {

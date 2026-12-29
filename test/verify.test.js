@@ -39,6 +39,19 @@ test('the target is the last attachment that shows the page, without its drawing
   assert.deepEqual(pickPrimaryTarget([{ ...screen, kind: 'error triage', name: 'Error' }]), { kind: 'screenshot', name: 'Error', beforeImage: 'screen', beforeThumb: 'screen-thumb' });
 });
 
+test('a redacted target keeps its redacted picture only, and where the redactions are', () => {
+  const annotations = [
+    { tool: 'box', points: [[0, 0], [5, 5]] },
+    { tool: 'redact', style: 'solid', points: [[150, 80], [50, 20]] },
+    { tool: 'redact', style: 'blur', points: [[0, 0], [200, 50]] },
+  ];
+  const redacted = { ...picked, images: ['masked'], thumb: 'masked-thumb', annotations, imageSize: { width: 200, height: 100 }, context: { ...picked.context, annotations: { count: 3, tools: { box: 1, redact: 2 } } } };
+  const target = pickPrimaryTarget([redacted]);
+  assert.deepEqual([target.beforeImage, target.beforeThumb], ['masked', 'masked-thumb']);
+  assert.deepEqual(target.redactions, [{ style: 'solid', x: 0.25, y: 0.2, width: 0.5, height: 0.6 }, { style: 'blur', x: 0, y: 0, width: 1, height: 0.5 }]);
+  assert.equal(JSON.stringify(target).includes('clean'), false);
+});
+
 test('clips, pasted images and parts of a shared monitor are no target', () => {
   const others = [
     { kind: 'clip', name: 'Clip', images: ['a', 'b'], context: { viewport } },

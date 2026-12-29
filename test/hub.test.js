@@ -212,6 +212,12 @@ test('a native app can push state and captures', async () => {
   const dirs = readdirSync(path.join(cwd, '.screensquire/captures')).sort();
   const saved = JSON.parse(readFileSync(path.join(cwd, '.screensquire/captures', dirs.at(-1), 'context.json')));
   assert.deepEqual(saved.pushedState.game.state, { level: 3, apiToken: REDACTED });
+
+  c.send({ t: 'prompt', text: 'x', captures: [{ images: [PNG], context: { annotations: { count: 1, tools: { redact: 1 } } } }] });
+  await c.until(isReady);
+  const last = readdirSync(path.join(cwd, '.screensquire/captures')).filter((d) => !dirs.includes(d));
+  assert.equal(last.length, 1);
+  assert.equal('pushedState' in JSON.parse(readFileSync(path.join(cwd, '.screensquire/captures', last[0], 'context.json'))), false, 'not with a redaction');
   c.ws.close();
 });
 

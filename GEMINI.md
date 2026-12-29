@@ -42,7 +42,8 @@ widget/
   mcp.js            Browser-side live-page MCP tool executor (8 read/interactive tools, same-origin + hub-base guards, open shadow DOM walker)
   picker.js         Element picker: numbered pins with notes, one or many per pick, wheel scrolling through its shield (`pickElement`, `deepElementAt`, `isOnScreen`)
   prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
-  redact.js         Secret redaction and bounded serialization (`toPlain`, `redactText`)
+  annotate.js       Annotation editor: box, arrow, pen, numbered callouts, Solid/Blur redaction (`annotateImage`, `applyRedactionsToImage`)
+  redact.js         Secret redaction, bounded serialization (`toPlain`, `redactText`) and cleaning the context of redacted captures (`scrubRedactedContext`)
   mark.jpeg         256×256 circular-cropped button artwork
   mark.svg          Legacy placeholder SVG
 test/
@@ -59,6 +60,7 @@ test/
   - Hub binds to `127.0.0.1` and validates `Host` and `Origin` against loopback + `allowedHosts`.
   - Non-local/proxied clients must pair with the token from `~/.config/screensquire/token`.
   - Secrets are redacted in `widget/redact.js`, secret-like files (`LIKELY_SECRET` in `src/git.js`) are unticked on commit and blocked from inline diff/edit.
+  - Redacted captures: `baseImage`, `baseThumb` and `baseContext` stay on the draft and are never sent; the context is always scrubbed again from `baseContext`; `pickPrimaryTarget` keeps only the redacted image; the hub adds no `pushedState`; and Compare/Recapture attach a new capture only after the user has confirmed the mapped redactions in the editor. **Solid** is the default style on every open. Never call **Blur** safe for secrets.
   - Dictation API keys live in `~/.config/screensquire/dictation.json` (mode `0600`), scoped per server origin, never sent to the browser (`publicDictation` only exposes `hasKey`), and `SCREENSQUIRE_STT_API_KEY` is stripped from spawned ACP agents in `src/acp.js`.
   - Dictation cleanup runs `askOnce` inside an empty temp directory with `onTool: 'abort'` and validates output against prompt-injection/answering heuristics in `src/dictation.js`.
   - Source resolution (`src/sourcemap.js`) never uses the network: remote `sourceMappingURL`s are ignored, and `http(s)` frames only count from the page's origin or Vite's own. Every path must be inside `cwd` after `realpathSync`, and secret files are refused by both the requested and the real path.

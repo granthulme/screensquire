@@ -131,3 +131,92 @@ export function toPlain(value, { depth = 8, items = 200, text = 4000, nodes = 20
   };
   return walk(value, depth);
 }
+
+// ---------- the data of a capture the user has redacted ----------
+const NO_PLACE = ['appState', 'localStorage', 'sessionStorage', 'pushedState']; // cannot be tied to a part of the image
+const MIN_TEXT = 3; // shorter ones are everywhere
+const SHORT_TEXT = 6; // from here on, parts of words count too
+const LABEL_ATTRIBUTES = ['alt', 'title', 'aria-label', 'placeholder'];
+const QUOTED_LABEL = / "([^]*)"$/; // as describe() in context.js puts it after the selector
+
+// Matches any of the texts, or null when there are none to look for.
+function textMatcher(texts) {
+  const clean = [...new Set(texts.map((s) => s.replace(/\s+/g, ' ').trim()))].filter((s) => s.length >= MIN_TEXT && s !== REDACTED);
+  if (!clean.length) return null;
+  const sources = clean.sort((a, b) => b.length - a.length).map((s) => {
+    const words = s.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&').replace(/ /g, '(?:\\s|%20|\\+)+'); // also as it is in a URL
+    return s.length < SHORT_TEXT ? `(?<![A-Za-z0-9_])${words}(?![A-Za-z0-9_])` : words;
+  });
+  return new RegExp(sources.join('|'), 'gi');
+}
+
+// Returns a copy of a capture's context without what `rects` ([x, y, width, height] in image pixels) cover: neither where it
+// was, nor where the same text is repeated. If the image does not line up with the page, the texts of all elements go.
+export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, imageHeight = 0, matchesPage = false, focusedBox = null } = {}) {
+  const context = structuredClone(baseContext ?? {});
+  const omitted = [...NO_PLACE];
+  for (const key of NO_PLACE) delete context[key];
+  const elements = Array.isArray(context.elements) ? context.elements : [];
+  const everyElement = [...elements, ...(context.pickedElement ? [context.pickedElement] : [])];
+  const hide = (el) => {
+    el.text = REDACTED;
+    for (const key of ['props', 'attributes']) if (el[key] !== undefined) el[key] = REDACTED;
+  };
+
+  const { viewport } = context;
+  const shown = context.region ?? (viewport && { x: 0, y: 0, width: viewport.width, height: viewport.height });
+  if (!matchesPage || !viewport || !(shown.width > 0 && shown.height > 0) || !(imageWidth > 0 && imageHeight > 0)) {
+    everyElement.forEach(hide);
+    for (const key of ['focused', 'actions', 'title']) delete context[key];
+    omitted.push('actions', 'title');
+  } else {
+    const [kx, ky] = [shown.width / imageWidth, shown.height / imageHeight];
+    const areas = rects.map(([x, y, w, hgt]) => [shown.x + x * kx, shown.y + y * ky, w * kx, hgt * ky]);
+    const isCovered = (box) => Array.isArray(box) && areas.some(([x, y, w, hgt]) => box[0] < x + w && box[0] + box[2] > x && box[1] < y + hgt && box[1] + box[3] > y);
+
+    const texts = [];
+    for (const el of everyElement) {
+      if (!isCovered(el.box)) continue;
+      texts.push(el.text, ...LABEL_ATTRIBUTES.map((name) => el.attributes?.[name]));
+      hide(el);
+    }
+    if (!focusedBox) delete context.focused;
+    else if (context.focused && isCovered(focusedBox)) {
+      texts.push(QUOTED_LABEL.exec(context.focused)?.[1]);
+      context.focused = REDACTED;
+    }
+
+    const matcher = textMatcher(texts.filter((s) => typeof s === 'string'));
+    const scrub = (s) => (matcher ? s.replace(matcher, REDACTED) : s);
+    const scrubDeep = (v) => {
+      if (typeof v === 'string') return scrub(v);
+      if (Array.isArray(v)) return v.map(scrubDeep);
+      return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, inner]) => [k, scrubDeep(inner)])) : v;
+    };
+    // Only a whole id or attribute value: anything else in a selector is structure.
+    const scrubSelector = (s) => s
+      .replace(/="((?:[^"\\]|\\.)*)"/g, (all, value) => (scrub(value) === REDACTED ? `="${REDACTED}"` : all))
+      .replace(/#((?:[\w-]|[^\x00-\x7f]|\\.)+)/g, (all, id) => (scrub(id.replace(/\\(.)/g, '$1')) === REDACTED ? `#${REDACTED}` : all));
+    const scrubFields = (item, fields) => {
+      for (const key of fields) if (typeof item?.[key] === 'string') item[key] = scrub(item[key]);
+    };
+
+    if (typeof context.focused === 'string' && context.focused !== REDACTED) context.focused = scrub(context.focused);
+    for (const action of context.actions ?? []) {
+      if (typeof action.target !== 'string') continue;
+      // The label can join the texts of several elements, so it goes whatever it says. Going to a page has a URL instead.
+      action.target = action.type === 'navigate' ? scrub(action.target) : scrubSelector(action.target.replace(QUOTED_LABEL, ''));
+    }
+    scrubFields(context, ['title', 'url']);
+    for (const el of everyElement) {
+      scrubFields(el, ['text', 'note']);
+      for (const key of ['props', 'attributes']) if (el[key] !== undefined) el[key] = scrubDeep(el[key]);
+      if (typeof el.selector === 'string') el.selector = scrubSelector(el.selector);
+    }
+    for (const x of context.console ?? []) scrubFields(x, ['text']);
+    for (const x of context.network ?? []) scrubFields(x, ['url', 'error', 'response']);
+    for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail']);
+  }
+  context.redaction = { regions: rects.length, contextScrubbed: true, omitted };
+  return context;
+}

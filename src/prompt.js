@@ -35,11 +35,21 @@ function pickedLines(p) {
   ].filter(Boolean);
 }
 
-const MARKS = { box: ['box', 'boxes'], arrow: ['arrow', 'arrows'], pen: ['freehand stroke', 'freehand strokes'] };
-function annotationLine({ count, tools }) {
-  const parts = Object.entries(MARKS).filter(([id]) => tools?.[id] > 0).map(([id, [one, many]]) => `${Number(tools[id])} ${tools[id] === 1 ? one : many}`);
-  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0] ?? `${Number(count)} ${count === 1 ? 'mark' : 'marks'}`;
-  return `Annotations: The user drew ${list} on this image to point things out; ${count === 1 ? 'this mark is' : 'these marks are'} not part of the app.`;
+const MARKS = { box: ['box', 'boxes'], arrow: ['arrow', 'arrows'], pen: ['freehand stroke', 'freehand strokes'], callout: ['numbered callout', 'numbered callouts'] };
+function annotationLine({ count, tools, callouts }) {
+  const amount = (id) => Math.max(0, Number(tools?.[id] ?? 0)) || 0;
+  const used = Object.entries(MARKS).filter(([id]) => amount(id) > 0);
+  const parts = used.map(([id, [one, many]]) => `${amount(id)} ${amount(id) === 1 ? one : many}`);
+  const redacted = amount('redact');
+  const marks = used.reduce((sum, [id]) => sum + amount(id), 0) || (redacted ? 0 : Number(count));
+  const said = [];
+  if (marks > 0) {
+    const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0] ?? `${marks} ${marks === 1 ? 'mark' : 'marks'}`;
+    said.push(`The user drew ${list} on this image to point things out; ${marks === 1 ? 'this mark is' : 'these marks are'} not part of the app.`);
+  }
+  if (redacted > 0) said.push(`The user redacted ${redacted} ${redacted === 1 ? 'region' : 'regions'} on this image for privacy; ignore redacted areas and do not treat them as UI bugs.`);
+  const labels = (Array.isArray(callouts) ? callouts : []).filter((c) => typeof c?.label === 'string' && c.label.trim());
+  return [`Annotations: ${said.join(' ')}`, ...labels.map((c) => `- Callout #${Number(c.number)}: "${line(c.label.trim(), 120)}"`)].join('\n');
 }
 
 export function summarise(c) {

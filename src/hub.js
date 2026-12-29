@@ -166,6 +166,11 @@ export function createHub(options = {}) {
   const pageWriteQueues = new Map(); // pageId -> Promise
   const tabMetaWaiters = new Map(); // pageId -> Set<{ fromUrl, resolve }>
   const appStates = {}; // latest state pushed by each native app
+  // Not to a capture the user has redacted: nobody checked that state for what the redaction hides.
+  const attachAppStates = (captures) => {
+    if (!Object.keys(appStates).length) return;
+    for (const c of captures) if (!(c.context?.annotations?.tools?.redact > 0)) c.context = { ...c.context, pushedState: appStates };
+  };
   const activeTurns = new Set();
   const turns = {
     start(chatId) {
@@ -1801,7 +1806,7 @@ export function createHub(options = {}) {
           const activeChat = requireChat();
           if (gitBusy) throw new Error('A git action is still running. Send again when it is done.');
           const captures = (m.captures ?? []).slice(0, 10);
-          if (Object.keys(appStates).length) captures.forEach((c) => (c.context = { ...c.context, pushedState: appStates }));
+          attachAppStates(captures);
           await activeChat.prompt(String(m.text ?? ''), captures);
           if (captures.length) scheduleCapturePrune();
         } else if (m.t === 'cancel') requireChat().cancel();

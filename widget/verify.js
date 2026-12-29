@@ -28,14 +28,28 @@ export function createSeenSignatureTracker({ maxSignatures = MAX_SEEN_SIGNATURES
 }
 
 // ---------- the target of a turn ----------
-// Describes the last attachment that shows the page, or null. `baseImage` is the capture without drawings.
+// The redactions of a draft as fractions of its image, for putting them on a later capture.
+function relativeRedactions({ annotations = [], imageSize }) {
+  return annotations.filter((s) => s.tool === 'redact').map(({ style, points: [[x1, y1], [x2, y2]] }) => ({
+    style,
+    x: Math.min(x1, x2) / imageSize.width,
+    y: Math.min(y1, y2) / imageSize.height,
+    width: Math.abs(x2 - x1) / imageSize.width,
+    height: Math.abs(y2 - y1) / imageSize.height,
+  }));
+}
+
+// Describes the last attachment that shows the page, or null. `baseImage` is the capture without drawings; what the user has
+// redacted is never kept.
 export function pickPrimaryTarget(drafts) {
   for (const draft of [...drafts].reverse()) {
     const { kind, name, context, verifyTarget } = draft;
+    const isRedacted = context?.annotations?.tools?.redact > 0;
     const before = {
       name,
-      beforeImage: draft.baseImage ?? draft.images?.[0] ?? null,
-      beforeThumb: draft.baseThumb ?? draft.thumb ?? null,
+      beforeImage: (isRedacted ? null : draft.baseImage) ?? draft.images?.[0] ?? null,
+      beforeThumb: (isRedacted ? null : draft.baseThumb) ?? draft.thumb ?? null,
+      ...(isRedacted && { redactions: relativeRedactions(draft) }),
     };
     const view = context?.viewport;
     if (kind === 'picked element' && (verifyTarget?.elementRef || verifyTarget?.selectorSteps?.length)) {

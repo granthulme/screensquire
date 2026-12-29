@@ -195,7 +195,26 @@ Warnings, cancelled requests and ScreenSquire's own requests are not listed. To 
 
 ## Drawing on a screenshot
 
-Press the pencil on an attachment, or in its preview, to draw boxes, arrows and freehand lines in three colors. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.
+Press the pencil on an attachment, or in its preview, to draw on it. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.
+
+| Tool | Key | Does |
+|---|---|---|
+| Box, Arrow, Pen | B, A, P | draw in one of three colors |
+| Callout | N | puts a numbered pin where you click, with an optional label. Click a pin to change its label. The agent gets the labels as text too, so you can write "make 2 look like 1". |
+| Redact | M | hides a rectangle, see below |
+
+### Hiding sensitive data
+
+**Redact** covers part of the picture before it is sent:
+
+- **Solid**, the default, overwrites the pixels. Use it for secrets.
+- **Blur** averages the pixels in large blocks. It only softens what is there, so it is not for secrets.
+
+A redaction also cleans the data sent with the picture. The texts, props and attributes of the elements it covers are replaced by `[redacted]`, and so is the same text in the page title, address, console, requests, attached problems and other elements. The labels of your last actions, the app state and the browser's storage are left out altogether. In an image that cannot be matched to the page, such as a pasted one, the texts of all elements go, along with the title and your last actions.
+
+Only what matches word for word is found. Data can also appear in another form in the address, console or requests, such as an ID, so check the attachment's preview, which shows everything that is sent.
+
+**Compare** and **Recapture** never attach a new picture of something you redacted by themselves. They open it here with the redactions in their old places, because what they hid can have moved. Adjust them and press **Done**.
 
 ## Choosing the agent
 
@@ -402,7 +421,7 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 - Whatever you attach goes to the agent you chose, and so to its model provider. Do not capture data you may not share with them.
 - The hub listens on 127.0.0.1 and refuses unknown hosts and origins.
 - Pages on this computer connect by themselves. Through a tunnel or on a phone, the chat box asks for the token from `screensquire token`. Add the public hostname to `allowedHosts` first.
-- Password, token and key fields are removed before data leaves the page. This matches names and common formats, so it can miss some. **Images are not redacted.**
+- Password, token and key fields are removed before data leaves the page. This matches names and common formats, so it can miss some. Images are sent as they are, unless you hide parts of them with [**Redact**](#hiding-sensitive-data).
 - Page content is marked as data, not instructions, but a hostile page could still try to steer the agent. Prefer a permission mode that asks.
 - Avoid committing `dictation.apiKey` in `screensquire.config.json`; use the in-widget setup sheet (`~/.config/screensquire/dictation.json`, mode `0600`, scoped per server origin) or `SCREENSQUIRE_STT_API_KEY` in `.env.local`. `SCREENSQUIRE_STT_API_KEY` is stripped from spawned agent processes and never sent to the browser.
 

@@ -667,11 +667,21 @@ async function appState() {
   return out;
 }
 
+const focusedElement = () => {
+  const active = document.activeElement;
+  return active && active !== document.body && !active.closest('[data-screensquire]') ? active : null;
+};
+// Where the focused element is, for finding out whether a redaction covers it. Kept in the page.
+export function focusedBox() {
+  const r = focusedElement()?.getBoundingClientRect();
+  return r ? [r.x, r.y, r.width, r.height].map(Math.round) : null;
+}
+
 // `region` is a viewport rectangle; null means the whole viewport. `element` is the one the user picked, `box` where it was.
 export async function collect({ region = null, element = null, box = null, since, maxElements, includeSelectorSteps = false } = {}) {
   const view = { x: 0, y: 0, width: innerWidth, height: innerHeight };
   const recent = (list) => (since ? list.filter((x) => x.at >= since) : list).map((x) => ({ ...x }));
-  const active = document.activeElement;
+  const active = focusedElement();
   const limit = maxElements === undefined ? (element ? 20 : region ? 80 : 150) : maxElements;
   return {
     capturedAt: now(),
@@ -684,7 +694,7 @@ export async function collect({ region = null, element = null, box = null, since
     colorScheme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
     region: region ?? undefined,
     pickedElement: element ? inspectElement(element, box) : undefined,
-    focused: active && active !== document.body && !active.closest('[data-screensquire]') ? describe(active) : undefined,
+    focused: active ? describe(active) : undefined,
     appState: await appState(),
     elements: limit === 0 ? undefined : elementsIn(region ?? view, limit, { includeSelectorSteps }),
     console: recent(logs),

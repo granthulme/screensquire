@@ -692,6 +692,216 @@ test('annotations are drawn, counted, cleared without loss and announced to the 
   await page.locator('.agent', { hasText: 'Annotations: The user drew 1 box and 1 arrow on this image' }).waitFor();
 });
 
+// ---------- the annotation editor ----------
+const editor = (page) => page.locator('.annotate');
+const editorButton = (page, name) => editor(page).getByRole('button', { name, exact: true });
+const annotateChip = async (page) => {
+  await page.locator('.chip').getByRole('button', { name: 'Annotate screenshot' }).click();
+  await editor(page).waitFor();
+};
+const spot = async (page, [x, y]) => {
+  const b = await editor(page).locator('canvas').boundingBox();
+  return [b.x + b.width * x, b.y + b.height * y];
+};
+// From and to are fractions of the image.
+async function dragOnImage(page, from, to) {
+  await page.mouse.move(...(await spot(page, from)));
+  await page.mouse.down();
+  await page.mouse.move(...(await spot(page, to)), { steps: 4 });
+  await page.mouse.up();
+}
+const canvasPixel = (page, [x, y]) => editor(page).locator('canvas').evaluate((c, [fx, fy]) => [...c.getContext('2d').getImageData(c.width * fx, c.height * fy, 1, 1).data].slice(0, 3), [x, y]);
+const finishEditor = async (page) => {
+  await editorButton(page, 'Done').click();
+  await editor(page).waitFor({ state: 'detached' });
+};
+const MASK = [15, 20, 30];
+
+for (const colorScheme of ['dark', 'light']) {
+  test(`the editor's toolbar stays put while tools change, also on a phone, in the ${colorScheme} theme`, { skip }, async (t) => {
+    resetPrefs(t); // the theme then follows the system
+    for (const viewport of [{ width: 1280, height: 800 }, { width: 700, height: 740 }, { width: 390, height: 740 }]) {
+      const page = await open(t, { viewport, colorScheme });
+      await page.locator(`.root[data-theme=${colorScheme}]`).waitFor({ state: 'attached' });
+      await tool(page, 'Screen').click();
+      await page.locator('.chip').waitFor();
+      await annotateChip(page);
+      const boxes = () => page.evaluate(() => {
+        const layer = document.querySelector('[data-screensquire]').shadowRoot.querySelector('.annotate');
+        const box = (el) => {
+          const { left, top, right, bottom } = el.getBoundingClientRect();
+          return [left, top, right, bottom];
+        };
+        return {
+          fixed: ['.annotate-tools', '.annotate-end', '.annotate-work', '.annotate-bar', 'canvas'].map((s) => box(layer.querySelector(s))),
+          controls: [...layer.querySelectorAll('.annotate-bar button, .annotate-next')].map(box),
+          crowded: [...layer.querySelectorAll('.annotate-work, .annotate-bar')].some((el) => el.scrollWidth > el.clientWidth + 1),
+        };
+      });
+      const start = await boxes();
+      assert.ok(start.fixed[4][3] <= start.fixed[3][1], 'the image ends above the toolbar');
+      for (const name of ['Arrow', 'Pen', 'Callout', 'Redact', 'Box']) {
+        await editorButton(page, name).click();
+        const now = await boxes();
+        const what = `${name} at ${viewport.width}px`;
+        assert.deepEqual(now.fixed, start.fixed, what);
+        assert.equal(now.crowded, false, what);
+        for (const [left, top, right, bottom] of now.controls) assert.ok(left >= 0 && top >= 0 && right <= viewport.width && bottom <= viewport.height, `${what}: ${[left, top, right, bottom]}`);
+      }
+    }
+  });
+}
+
+test('callouts are numbered, labelled, edited and taken back, and reach the agent with their labels', { skip }, async (t) => {
+  const page = await open(t);
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  await annotateChip(page);
+  const next = page.locator('.annotate-next b');
+  const label = page.locator('.annotate-callout-pop input');
+  await page.keyboard.press('n');
+  assert.equal(await editorButton(page, 'Callout').getAttribute('aria-pressed'), 'true');
+  assert.equal(await next.textContent(), '1');
+  const clean = await canvasPixel(page, [0.8, 0.2]);
+
+  await dragOnImage(page, [0.8, 0.8], [0.5, 0.5]); // it goes where the press began
+  assert.deepEqual(await canvasPixel(page, [0.791, 0.8]), [255, 59, 107]);
+  assert.equal(await next.textContent(), '2');
+  await page.keyboard.type('Bad name');
+  await page.keyboard.press('Enter');
+  assert.equal(await label.isVisible(), false);
+  await page.mouse.click(...(await spot(page, [0.8, 0.2])));
+  await page.keyboard.press('Escape');
+  assert.equal(await editor(page).count(), 1, 'Escape only closes the label');
+  assert.equal(await next.textContent(), '3');
+  await page.keyboard.press('Control+z');
+  assert.equal(await next.textContent(), '2');
+  assert.deepEqual(await canvasPixel(page, [0.8, 0.2]), clean);
+  await page.mouse.click(...(await spot(page, [0.8, 0.2])));
+  await page.mouse.click(...(await spot(page, [0.8, 0.8]))); // the first one again
+  assert.equal(await next.textContent(), '3', 'none is added on top');
+  assert.equal(await label.inputValue(), 'Bad name');
+  await label.fill('Better name');
+  await finishEditor(page);
+  assert.equal(await page.locator('.chip .marked').textContent(), 'Annotated');
+  const annotations = { count: 2, tools: { callout: 2 }, callouts: [{ number: 1, label: 'Better name' }, { number: 2, label: '' }] };
+  assert.deepEqual((await previews(page))[0].annotations, annotations);
+
+  // Cancel leaves the label as it was.
+  await annotateChip(page);
+  await editorButton(page, 'Callout').click();
+  await page.mouse.click(...(await spot(page, [0.8, 0.8])));
+  await label.fill('Dropped');
+  await editorButton(page, 'Cancel').click();
+  assert.deepEqual((await previews(page))[0].annotations, annotations);
+  await send(page);
+  const said = page.locator('.agent', { hasText: 'The user drew 2 numbered callouts on this image' });
+  await said.waitFor();
+  assert.match(await said.textContent(), /- Callout #1: \\"Better name\\"/); // the fake agent answers in JSON
+
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  const before = await page.locator('.chip img').getAttribute('src');
+  await annotateChip(page);
+  await editorButton(page, 'Callout').click();
+  await page.mouse.click(...(await spot(page, [0.8, 0.8])));
+  await finishEditor(page);
+  assert.notEqual(await page.locator('.chip img').getAttribute('src'), before);
+  await annotateChip(page);
+  await editorButton(page, 'Clear').click();
+  await finishEditor(page);
+  assert.equal(await page.locator('.chip img').getAttribute('src'), before);
+  assert.equal('annotations' in (await previews(page))[0], false);
+});
+
+test('Solid is the default and hides all pixels, Blur leaves a few blocks at most', { skip }, async (t) => {
+  const page = await open(t, { deviceScaleFactor: 2 });
+  await page.evaluate(() => (document.querySelector('#target').style.background = 'repeating-linear-gradient(black 0 3px,white 3px 6px)'));
+  // How often the color changes on the way down through the middle of the redaction, and its colors.
+  const column = (png) => page.evaluate(async (url) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const c = document.createElement('canvas');
+    [c.width, c.height] = [img.naturalWidth, img.naturalHeight];
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const [top, bottom] = [Math.ceil(c.height * 0.3) + 1, Math.floor(c.height * 0.7) - 1];
+    const { data } = ctx.getImageData(c.width / 2, top, 1, bottom - top);
+    const colors = [];
+    for (let i = 0; i < data.length; i += 4) {
+      const color = [...data.slice(i, i + 3)];
+      if (String(color) !== String(colors.at(-1))) colors.push(color);
+    }
+    return { height: c.height, colors };
+  }, `data:image/png;base64,${png.toString('base64')}`);
+  for (const style of ['Solid', 'Blur']) {
+    await pick(page, page.locator('#target'));
+    await annotateChip(page);
+    await page.keyboard.press('m');
+    assert.equal(await editorButton(page, 'Solid').getAttribute('aria-pressed'), 'true', `before ${style}`);
+    if (style === 'Blur') await editorButton(page, 'Blur').click();
+    await dragOnImage(page, [0.25, 0.3], [0.75, 0.7]);
+    await finishEditor(page);
+    assert.equal(await page.locator('.chip .marked').textContent(), 'Redacted');
+    const { png, context } = await send(page);
+    const { height, colors } = await column(png);
+    assert.equal(height, 160);
+    if (style === 'Solid') assert.deepEqual(colors, [MASK]);
+    else {
+      assert.ok(colors.length <= 3, `blocks: ${JSON.stringify(colors)}`);
+      for (const c of colors) assert.ok(c[0] > 60 && c[0] < 200, `an average: ${c}`);
+    }
+    assert.deepEqual(context.annotations, { count: 1, tools: { redact: 1 } });
+    assert.equal(context.pickedElement.text, '[redacted]');
+  }
+});
+
+test('a redacted name is in neither the saved context nor the prompt', { skip }, async (t) => {
+  const secret = 'SecretCustomerName';
+  const page = await open(t);
+  await page.evaluate((name) => {
+    document.title = `Orders of ${name}`;
+    localStorage.setItem('customer', name);
+    const el = document.createElement('button');
+    el.id = 'customer';
+    el.textContent = name;
+    el.style.cssText = 'position:absolute;left:100px;top:500px;width:200px;height:40px';
+    document.body.append(el);
+    console.error(`Could not load ${name}`);
+  }, secret);
+  await page.locator('#customer').click();
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  assert.ok(JSON.stringify((await previews(page))[0].actions).includes(secret));
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.09, 0.64], [0.31, 0.72]);
+  await finishEditor(page);
+
+  // Taking it back brings the data back.
+  await annotateChip(page);
+  await editorButton(page, 'Clear').click();
+  await finishEditor(page);
+  assert.ok((await previews(page))[0].title.includes(secret));
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.09, 0.64], [0.31, 0.72]);
+  await editorButton(page, 'Box').click();
+  await dragOnImage(page, [0.5, 0.2], [0.7, 0.4]);
+  await finishEditor(page);
+  assert.equal(await page.locator('.chip .marked').textContent(), 'Annotated · Redacted');
+
+  const { raw, context } = await send(page);
+  assert.equal(raw.includes(secret), false);
+  assert.equal(context.title, 'Orders of [redacted]');
+  assert.equal('localStorage' in context, false);
+  assert.equal(context.redaction.regions, 1);
+  const answer = page.locator('.agent', { hasText: 'The user redacted 1 region on this image for privacy' }).last();
+  await answer.waitFor();
+  assert.equal((await answer.textContent()).includes(secret), false);
+});
+
 test('the floating panel is resized by dragging, survives a reload, a cancelled drag and other tabs', { skip }, async (t) => {
   resetPrefs(t);
   const page = await open(t, { viewport: { width: 1280, height: 800 } });
@@ -1630,6 +1840,51 @@ check('Compare shows the clean picture before and the new one after, and survive
   await page.locator('.compare').getByRole('button', { name: 'Attach after' }).click();
   await eventually(async () => (await page.locator('.chip').count()) === 2, 'the new picture is attached');
   assertColor((await decodeUrl(page, await page.locator('.chip img').last().getAttribute('src'))).center, BLUE, 'attached');
+});
+
+check('a new capture of something redacted is only attached after a look at the redactions', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  const secret = 'SecretCustomerName';
+  await setPage(page, `<section id="wrap" style="position:absolute;left:40px;top:80px;width:400px;height:200px;background:${css(YELLOW)}">
+    <p id="who" style="position:absolute;left:20px;top:10px;margin:0;width:160px;height:30px">${secret}</p></section>`);
+  await pickAt(page, 420, 260); // the section
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.05, 0.08], [0.5, 0.28]);
+  await finishEditor(page);
+  const card = await sendEdit(page);
+  await page.evaluate(() => (document.querySelector('#who').style.top = '150px'));
+
+  await openCompare(page, card);
+  assert.match(await page.locator('.compare-meta').textContent(), /Mapped redactions from Before \(positions may have shifted/);
+  const [before, after] = await compared(page, [60, 40]);
+  assertColor(before.point, MASK, 'before', 4);
+  assertColor(after.point, MASK, 'after', 4);
+  const notice = page.locator('.annotate-notice', { hasText: 'Review and adjust redaction positions' });
+  const attachAfter = () => page.locator('.compare').getByRole('button', { name: 'Attach after' }).click();
+  await attachAfter();
+  await notice.waitFor();
+  assert.equal(await editorButton(page, 'Redact').getAttribute('aria-pressed'), 'true');
+  assertColor(await canvasPixel(page, [0.2, 0.2]), MASK, 'the old place is filled in', 4);
+  await page.keyboard.press('Escape');
+  await editor(page).waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.chip').count(), 0, 'cancelled: nothing is attached');
+
+  for (const again of ['Compare', 'Recapture']) {
+    if (again === 'Compare') {
+      await openCompare(page, card);
+      await attachAfter();
+    } else await cardButton(card, 'Recapture').click();
+    await notice.waitFor();
+    assert.equal(await page.locator('.chip').count(), 0, `${again} attaches nothing by itself`);
+    await dragOnImage(page, [0.05, 0.68], [0.5, 0.9]);
+    await finishEditor(page);
+    await page.locator('.chip .marked', { hasText: /^Redacted$/ }).waitFor();
+    const [context] = await previews(page);
+    assert.equal(JSON.stringify(context).includes(secret), false, again);
+    assert.deepEqual(context.annotations, { count: 2, tools: { redact: 2 } });
+    await page.getByRole('button', { name: 'Remove attachment' }).click();
+  }
 });
 
 check('Recapture finds an element again turn after turn, in shadow roots and among lookalikes', async (t) => {

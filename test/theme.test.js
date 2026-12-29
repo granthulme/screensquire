@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { CALLOUT_TEXT, INKS } from '../widget/annotate.js';
 
 const widgetDir = path.join(import.meta.dirname, '../widget');
 const source = (name) => readFileSync(path.join(widgetDir, name), 'utf8');
@@ -69,6 +70,14 @@ test('dom.js, picker.js, annotate.js, layout.js, triage.js, verify.js, stack.js 
     const src = name === 'annotate.js' ? source(name).replace(inks, '') : source(name);
     assert.deepEqual(src.match(/#[0-9a-fA-F]{3,8}/g) ?? [], [], `Hardcoded color in widget/${name}`);
   }
+});
+
+test('the number of a callout meets WCAG AA (>= 4.5:1) on every ink', () => {
+  const channels = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(CALLOUT_TEXT);
+  assert.ok(channels, CALLOUT_TEXT);
+  const text = `#${channels.slice(1).map((c) => Number(c).toString(16).padStart(2, '0')).join('')}`;
+  assert.equal(Object.keys(INKS).length, 3);
+  for (const [name, ink] of Object.entries(INKS)) assert.ok(contrast(text, ink) >= 4.5, `${name}: ${contrast(text, ink).toFixed(2)}`);
 });
 
 test('no widget module writes markup', () => {
