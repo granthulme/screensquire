@@ -1303,3 +1303,23 @@ test('queue: a hub closed while a turn is ending starts no other', async (t) => 
   assert.deepEqual(types(), ['user', 'agent', 'changes']);
   assert.equal(delays.includes(QUEUE_DRAIN_DELAY_MS), false);
 });
+
+test('queue: malformed capture entries give a clean validation error even with pushed app state', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-queue-bad-cap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const one = await startHub({ config: loadConfig(dir, { port: 0, agent: 'fake', agents: { fake } }), token: 'secret', prefsFile: path.join(dir, 'prefs.json') });
+  t.after(() => one.close());
+  const c = client({ at: one });
+  await c.until((m) => m.t === 'chat');
+  const res = await fetch(`${one.url}/api/state`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+    body: JSON.stringify({ app: 'game', state: { hp: 10 } }),
+  });
+  assert.equal(res.status, 200);
+  c.send({ t: 'queue', id: queueId(1), text: 'bad cap', captures: [null] });
+  const err = await c.until((m) => m.t === 'queueError');
+  assert.equal(err.id, queueId(1));
+  assert.doesNotMatch(err.text, /Cannot read properties/);
+  c.ws.close();
+});

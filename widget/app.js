@@ -2600,6 +2600,7 @@ async function shootElement() {
   const notes = lost.filter((p) => p.note).map((p) => `Note for uncaptured element #${p.number}: ${p.note}`);
   if (notes.length) {
     input.value = [input.value, ...notes].filter(Boolean).join('\n');
+    updateSendBtn();
     if (main.hidden) setOpen(true);
   }
   if (pins.length === 1) return flash(`${lost[0].error}${notes.length ? ' Its note was kept in the message box.' : ''}`);

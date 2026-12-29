@@ -215,7 +215,7 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
     }
     for (const x of context.console ?? []) scrubFields(x, ['text']);
     for (const x of context.network ?? []) scrubFields(x, ['url', 'error', 'response']);
-    for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail']);
+    for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail', 'url', 'error']);
   }
   context.redaction = { regions: rects.length, contextScrubbed: true, omitted };
   return context;

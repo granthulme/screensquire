@@ -102,7 +102,10 @@ const shotContext = () => ({
   console: [{ at: 't1', level: 'error', text: 'No Jane Roe here' }],
   network: [{ at: 't2', method: 'GET', url: '/api/Jane Roe', error: 'Jane Roe failed', response: '{"n":"Jane Roe"}', status: 500 }],
   actions: [{ at: 't3', type: 'click', by: 'agent', target: '#row > td "Jane Roe Edit Delete"' }, { at: 't4', type: 'navigate', target: 'http://localhost/Jane Roe' }],
-  triageProblems: [{ kind: 'console', summary: 'Jane Roe broke', detail: 'at Jane Roe', mappedDetail: 'Jane Roe (src/x.ts:1:1)' }],
+  triageProblems: [
+    { kind: 'console', summary: 'Jane Roe broke', detail: 'at Jane Roe', mappedDetail: 'Jane Roe (src/x.ts:1:1)' },
+    { kind: 'network', summary: 'GET /api/Jane Roe -> 500', url: '/api/Jane%20Roe', error: 'Jane Roe timeout' },
+  ],
   appState: { a: 1 }, localStorage: { b: 1 }, sessionStorage: { c: 1 }, pushedState: { d: 1 },
 });
 // In a 2000x1400 image of the whole window, over the first element only.
@@ -121,7 +124,10 @@ test('what a redaction covers is taken out of the data too, wherever it is repea
   assert.equal(out.console[0].text, 'No [redacted] here');
   assert.deepEqual(out.network[0], { at: 't2', method: 'GET', url: '/api/[redacted]', error: '[redacted] failed', response: '{"n":"[redacted]"}', status: 500 });
   assert.deepEqual(out.actions, [{ at: 't3', type: 'click', by: 'agent', target: '#row > td' }, { at: 't4', type: 'navigate', target: 'http://localhost/[redacted]' }]);
-  assert.deepEqual(out.triageProblems, [{ kind: 'console', summary: '[redacted] broke', detail: 'at [redacted]', mappedDetail: '[redacted] (src/x.ts:1:1)' }]);
+  assert.deepEqual(out.triageProblems, [
+    { kind: 'console', summary: '[redacted] broke', detail: 'at [redacted]', mappedDetail: '[redacted] (src/x.ts:1:1)' },
+    { kind: 'network', summary: 'GET /api/[redacted] -> 500', url: '/api/[redacted]', error: '[redacted] timeout' },
+  ]);
   assert.equal(out.browser, 'Jane Roe browser');
   for (const key of ['appState', 'localStorage', 'sessionStorage', 'pushedState']) assert.equal(key in out, false, key);
   assert.deepEqual(out.redaction, { regions: 1, contextScrubbed: true, omitted: ['appState', 'localStorage', 'sessionStorage', 'pushedState'] });

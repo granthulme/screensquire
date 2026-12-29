@@ -169,7 +169,7 @@ export function createHub(options = {}) {
   // Not to a capture the user has redacted: nobody checked that state for what the redaction hides.
   const attachAppStates = (captures) => {
     if (!Object.keys(appStates).length) return;
-    for (const c of captures) if (!(c.context?.annotations?.tools?.redact > 0)) c.context = { ...c.context, pushedState: appStates };
+    for (const c of captures) if (c && typeof c === 'object' && !(c.context?.annotations?.tools?.redact > 0)) c.context = { ...c.context, pushedState: appStates };
   };
   const activeTurns = new Set();
   const turns = {
