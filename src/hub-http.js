@@ -38,6 +38,7 @@ export const WIDGET_FILES = {
   '/mcp.js': new URL('../widget/mcp.js', import.meta.url),
   '/fab.js': new URL('../widget/fab.js', import.meta.url),
   '/git-ui.js': new URL('../widget/git-ui.js', import.meta.url),
+  '/settings.js': new URL('../widget/settings.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
   '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
