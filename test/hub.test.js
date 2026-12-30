@@ -10,6 +10,7 @@ import { readSettings } from '../src/acp.js';
 import { Chat, MAX_QUEUE, QUEUE_DRAIN_DELAY_MS } from '../src/chat.js';
 import { DEFAULT_CAPTURES, loadConfig } from '../src/config.js';
 import { MAX_TURN_FILES } from '../src/git.js';
+import { WIDGET_FILES } from '../src/hub-http.js';
 import { createHub, startHub } from '../src/hub.js';
 import { DEFAULT_PREFS, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from '../widget/prefs.js';
 import { REDACTED, redactText, toPlain } from '../widget/redact.js';
@@ -71,6 +72,62 @@ test('createHub and startHub return exactly their documented keys', () => {
     bare.close();
   }
   assert.deepEqual(Object.keys(hub).sort(), ['close', 'closeSync', 'config', 'handle', 'port', 'snapshotViteModules', 'token', 'upgrade', 'url']);
+});
+
+const widgetDir = path.join(import.meta.dirname, '../widget');
+const srcDir = path.join(import.meta.dirname, '../src');
+
+test('every widget module is served, at the root and under a base', async (t) => {
+  for (const name of readdirSync(widgetDir).filter((f) => f.endsWith('.js'))) assert.ok(WIDGET_FILES[`/${name}`], `widget/${name} is not in WIDGET_FILES`);
+  const base = '/__screensquire';
+  const mounted = createHub({ ...options(), base });
+  const server = http.createServer((req, res) => mounted.handle(req, res));
+  t.after(() => {
+    mounted.close();
+    server.closeAllConnections();
+    server.close();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  for (const at of [`http://127.0.0.1:${hub.port}`, `http://127.0.0.1:${server.address().port}${base}`]) {
+    for (const file of Object.keys(WIDGET_FILES)) {
+      const res = await fetch(at + file);
+      await res.arrayBuffer();
+      assert.equal(res.status, 200, at + file);
+      const type = { '.js': 'text/javascript', '.svg': 'image/svg+xml', '.jpeg': 'image/jpeg' }[path.extname(file)];
+      assert.equal(res.headers.get('content-type').split(';')[0], type, at + file);
+    }
+  }
+});
+
+test('the modules of the widget and of the hub import each other one way only', () => {
+  const importsOf = (dir, name) => [...readFileSync(path.join(dir, name), 'utf8').matchAll(/^(?:import|export)\s(?:[^'";]*?\sfrom\s*)?['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+  const graphOf = (dir, names) => new Map(names.map((name) => [name, importsOf(dir, name)]));
+  const assertAcyclic = (graph) => {
+    const done = new Set();
+    const visit = (name, trail) => {
+      assert.ok(!trail.includes(name), `Import cycle: ${[...trail, name].join(' -> ')}`);
+      if (done.has(name) || !graph.has(name)) return;
+      for (const spec of graph.get(name)) if (spec.startsWith('./')) visit(spec.slice(2), [...trail, name]);
+      done.add(name);
+    };
+    for (const name of graph.keys()) visit(name, []);
+  };
+
+  const widget = graphOf(widgetDir, readdirSync(widgetDir).filter((f) => f.endsWith('.js')));
+  assert.ok(widget.get('app.js').length > 5, 'the imports are found');
+  for (const [name, specs] of widget) {
+    for (const spec of specs) {
+      assert.match(spec, /^\.\/[\w-]+\.js$/, `widget/${name}`);
+      assert.ok(WIDGET_FILES[spec.slice(1)], `widget/${name} imports ${spec}, which is not served`);
+      assert.notEqual(spec, './app.js', `widget/${name}`);
+    }
+  }
+  assertAcyclic(widget);
+
+  const hubModules = graphOf(srcDir, readdirSync(srcDir).filter((f) => /^hub.*\.js$/.test(f)));
+  assert.ok(hubModules.get('hub.js').includes('./hub-http.js'), 'the imports are found');
+  for (const [name, specs] of hubModules) if (name !== 'hub.js') assert.equal(specs.includes('./hub.js'), false, `src/${name}`);
+  assertAcyclic(hubModules);
 });
 
 test('a prompt with a capture reaches the agent with image, summary and saved files', async () => {
