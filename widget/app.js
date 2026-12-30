@@ -3,6 +3,7 @@ import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb 
 import { collect, componentName, focusedBox, formatSourceHint, getProblems, latestProblemId, onNavigation, onProblem, startRecording, verifyElementPath } from './context.js';
 import { applyHunkEdit, extractHunkForEdit, hunkNewSideText } from './diff.js';
 import { copyControl, copyText, h, icon, plural, wordmark } from './dom.js';
+import { createFabController } from './fab.js';
 import { LAYOUT_CSS, attachPanelLayout, effectiveDimensions, viewport } from './layout.js';
 import { executeMcpTool, pageInfo } from './mcp.js';
 import { PICKER_CSS, deepElementAt, isOnScreen, pickElement } from './picker.js';
@@ -277,9 +278,6 @@ const queuedVerifyMeta = new Map(); // id -> { target, triageRefs }: what the ca
 const hadActiveChatOnBoot = !companion && load(sessionStorage, 'activeChat') === '1'; // something was going on when the page was reloaded
 let hasReceivedChatSnapshot = false;
 let awaitingBootToast = hadActiveChatOnBoot;
-let attention = null; // what the closed chat wants, in the button's label
-let toast = null; // { kind: 'ask' | 'done', id, el, shown, onShow, measure, dispose } beside the button
-let dismissedAsk = null; // the approval whose popover was hidden
 const pendingPermission = () => state.items.findLast((x) => x.type === 'permission' && !x.answer) ?? null;
 // So a page reloaded with the chat closed joins again only when there is something to follow.
 function syncActiveChatFlag() {
@@ -328,6 +326,46 @@ let token = null;
 let retry = 0;
 let clip = null;
 
+// ---------- what the parts below are given ----------
+const getPrefs = () => prefs;
+let listening = null; // the settings row waiting for a key press
+let modalActive = false; // an overlay is open: shortcuts are swallowed, not run
+const MAX_DRAFTS = 10;
+const DRAFTS_FULL = 'Up to 10 attachments per message.';
+const captureScaleOf = (d) => Math.max(1, d.context?.viewport?.scale ?? devicePixelRatio ?? 1);
+const post = (msg) => {
+  if (ws?.readyState !== 1) return false;
+  ws.send(JSON.stringify(msg));
+  return true;
+};
+const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
+function pick(label, options, value, onchange, disabled) {
+  const el = h('select', { title: label, 'aria-label': label, disabled, onchange: () => onchange(el.value) }, ...options.map((o) => h('option', { value: o.value, textContent: o.name })));
+  el.value = value;
+  return el;
+}
+const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
+function flash(text) {
+  const el = h('p', { className: 'error', role: 'alert', textContent: text });
+  chips.before(el);
+  setTimeout(() => el.remove(), 7000);
+}
+async function inOverlay(run) {
+  modalActive = true;
+  fabCtrl.syncFabToast();
+  try {
+    return await run();
+  } finally {
+    modalActive = false;
+    fabCtrl.syncFabToast();
+  }
+}
+// A button loses the focus while it is disabled. Gives it back, unless the user went elsewhere.
+function refocus(el) {
+  const page = host.ownerDocument;
+  if (!page.activeElement || page.activeElement === page.body) el?.focus();
+}
+
 // ---------- layout ----------
 const host = h('div');
 host.dataset.screensquire = '';
@@ -337,15 +375,14 @@ shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAY
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
-const button = (name, label, onclick, className = 'ic') => h('button', { type: 'button', className, title: label, 'aria-label': label, onclick }, icon(name));
-const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !dragged && setOpen(true) }, h('img', { src: new URL('mark.svg', BASE).href, alt: '' }));
+const fab = h('button', { type: 'button', className: 'fab', title: 'Open ScreenSquire', 'aria-label': 'Open ScreenSquire', onclick: () => !fabCtrl.isDragged() && setOpen(true) }, h('img', { src: new URL('mark.svg', BASE).href, alt: '' }));
 let activeProblems = 0; // as shown on the badge
 const triage = createTriage({
   isEnabled: () => !companion && prefs.errorBadge !== false,
-  onAttach: attachTriage,
+  onAttach: (...args) => attachTriage(...args),
   onChange: (count) => {
     activeProblems = count;
-    updateFabLabel();
+    fabCtrl.updateFabLabel();
   },
   onDismissEmpty: () => input.focus(),
   onResolveStack: async (id, text) => {
@@ -354,23 +391,7 @@ const triage = createTriage({
   },
 });
 fab.append(triage.badge);
-function updateFabLabel() {
-  const label = `Open ScreenSquire${attention ? ` — ${attention}` : ''}${activeProblems > 0 ? ` (${plural(activeProblems, 'runtime problem')})` : ''}`;
-  const combo = prefs.keys.chat;
-  fab.setAttribute('aria-label', label);
-  fab.title = combo ? `${label} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : label;
-}
 const seenSignatures = createSeenSignatureTracker(); // what is not new in the next turn
-if (!companion) {
-  const initialProblems = getProblems(); // recorded before this line
-  triage.seed(initialProblems);
-  seenSignatures.seed(initialProblems);
-  triage.sync();
-  onProblem((problem, meta) => {
-    triage.push(problem, meta);
-    seenSignatures.record(problem);
-  });
-}
 const verifyStore = createVerifyStore({
   onPruneImage: (entry) => {
     if (state.chat === entry.chatId) syncVerifyCard(entry.itemId);
@@ -400,7 +421,7 @@ const input = h('textarea', {
     if (enterCombo(e, MAC) === prefs.send) sendOrQueue();
     else if (!input.ownerDocument.execCommand('insertText', false, '\n')) input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
   },
-  onpaste: pasteImages,
+  onpaste: (e) => pasteImages(e),
 });
 const action = (name, label, title, run) => h('button', { type: 'button', className: 'tool-btn', title, onclick: run }, icon(name), label);
 const screenBtn = action('screen', 'Screen', 'Attach a screenshot', () => attempt(shoot));
@@ -432,7 +453,7 @@ function updateSendBtn() {
   const room = state.queue.length + pendingEnqueues.size < MAX_QUEUE;
   sendBtn.disabled = !connected || (state.busy && !(room && (input.value.trim() || state.drafts.length)));
 }
-const settingsBtn = button('settings', 'Settings', openSettings);
+const settingsBtn = button('settings', 'Settings', () => openSettings());
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
 const dockBtn = button('dockRight', 'Dock panel to right side', () => {
@@ -503,12 +524,11 @@ function setOpen(open) {
   main.hidden = !open;
   fab.hidden = open || companion;
   if (open) {
-    dismissedAsk = null;
-    attention = null;
+    fabCtrl.clearOnOpen();
     connect({ join: true });
     input.focus();
   }
-  syncAttention();
+  fabCtrl.syncAttention();
 }
 
 // ---------- history ----------
@@ -572,72 +592,32 @@ function renderHistory() {
   if (focused) past.querySelector(`[data-id="${focused}"]`)?.focus();
 }
 
-// ---------- moving the button ----------
-// It rests against an edge: `side`, and how far along that edge from 0 to 1. The chat opens from the same corner.
-const SIZE = 56;
-const MARGIN = 16;
-let spot = { side: 'right', at: 1 };
-let dragged = false; // the click that ends a drag must not open the chat
-try {
-  const saved = JSON.parse(load(localStorage, 'spot'));
-  if (['left', 'right', 'top', 'bottom'].includes(saved?.side) && saved.at >= 0 && saved.at <= 1) spot = saved;
-} catch {
-  // keep the default
-}
-function place(next) {
-  if (next) {
-    spot = next;
-    keep(localStorage, 'spot', JSON.stringify(spot));
-  }
-  const { side, at } = spot;
-  const upright = side === 'left' || side === 'right';
-  const along = `calc(${MARGIN}px + (100${upright ? 'dvh' : 'vw'} - ${SIZE + 2 * MARGIN}px) * ${at})`;
-  fab.style.cssText = `${side}:${MARGIN}px;${upright ? 'top' : 'left'}:${along}`;
-  root.dataset.x = upright ? side : at < 0.5 ? 'left' : 'right';
-  root.dataset.y = upright ? (at < 0.5 ? 'top' : 'bottom') : side;
-  layout.sync();
-  updateDockBtn();
-  syncFabToast();
-}
-const share01 = (px, total) => Math.min(1, Math.max(0, (px - MARGIN) / Math.max(1, total - SIZE - 2 * MARGIN)));
+// ---------- the parts ----------
+// None of them calls what it is given while it is being built. What is defined further down is passed as an arrow function.
+const fabCtrl = createFabController({
+  root, shadow, fab, main, log, host, companion, MAC, state,
+  getPrefs, load, keep, button, post,
+  isModalActive: () => modalActive, getActiveProblems: () => activeProblems, pendingPermission,
+  setOpen: (open) => setOpen(open),
+  onPlace: () => {
+    layout.sync();
+    updateDockBtn();
+  },
+  getVerifyEntry: (chatId, itemId) => verifyStore.get(`${chatId}:${itemId}`),
+  onCompareCard: (card, v) => compareTarget(card, v),
+});
 
-fab.addEventListener('pointerdown', (e) => {
-  dragged = false;
-  if (e.button) return;
-  fab.setPointerCapture(e.pointerId); // from the start, or a fast drag outruns the button
-  const box = fab.getBoundingClientRect();
-  const [dx, dy] = [e.clientX - box.x, e.clientY - box.y];
-  const move = (m) => {
-    if (!dragged && Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 5) return;
-    dragged = true;
-    fab.classList.add('drag');
-    fab.style.cssText = `left:${Math.min(innerWidth - SIZE, Math.max(0, m.clientX - dx))}px;top:${Math.min(innerHeight - SIZE, Math.max(0, m.clientY - dy))}px`;
-    syncFabToast();
-  };
-  const end = () => {
-    fab.removeEventListener('pointermove', move);
-    fab.removeEventListener('pointerup', end);
-    fab.removeEventListener('pointercancel', end);
-    fab.classList.remove('drag');
-    if (!dragged) return;
-    const { x, y } = fab.getBoundingClientRect();
-    const gaps = { left: x, right: innerWidth - SIZE - x, top: y, bottom: innerHeight - SIZE - y };
-    const side = Object.keys(gaps).reduce((a, b) => (gaps[b] < gaps[a] ? b : a));
-    place({ side, at: side === 'left' || side === 'right' ? share01(y, innerHeight) : share01(x, innerWidth) });
-  };
-  fab.addEventListener('pointermove', move);
-  fab.addEventListener('pointerup', end);
-  fab.addEventListener('pointercancel', end);
-});
-fab.addEventListener('keydown', (e) => {
-  dragged = false;
-  const to = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'top', ArrowDown: 'bottom' }[e.key];
-  if (!to || e.altKey || e.ctrlKey || e.metaKey) return;
-  e.preventDefault();
-  const upright = (side) => side === 'left' || side === 'right';
-  if (upright(to) !== upright(spot.side)) place({ ...spot, at: Math.min(1, Math.max(0, spot.at + (to === 'left' || to === 'top' ? -0.1 : 0.1))) });
-  else place({ ...spot, side: to });
-});
+// ---------- start: problems so far, layout and listeners ----------
+if (!companion) {
+  const initialProblems = getProblems(); // recorded before this line
+  triage.seed(initialProblems);
+  seenSignatures.seed(initialProblems);
+  triage.sync();
+  onProblem((problem, meta) => {
+    triage.push(problem, meta);
+    seenSignatures.record(problem);
+  });
+}
 const layout = attachPanelLayout({
   root,
   panel: main,
@@ -648,133 +628,35 @@ const layout = attachPanelLayout({
     settings?.updateSize(effective, mode, panelPrefs);
   },
 });
-place();
+fabCtrl.place();
 addEventListener('resize', () => {
   layout.sync();
-  syncFabToast();
+  fabCtrl.syncFabToast();
 });
-
-// ---------- what the closed chat wants ----------
-const isMinimized = () => !companion && host.ownerDocument === document && main.hidden;
-const lastTurnItems = () => state.items.slice(state.items.findLastIndex((x) => x.type === 'user') + 1);
-
-function closeToast() {
-  toast?.dispose?.();
-  toast?.el.remove();
-  toast = null;
-}
-function openToast(next) {
-  closeToast();
-  toast = { shown: false, ...next };
-  toast.el.hidden = true;
-  root.append(toast.el);
-  syncFabToast();
-}
-// Beside the button, on the side with room, and inside the window.
-function syncFabToast() {
-  if (!toast) return;
-  const visible = isMinimized() && !modalActive;
-  toast.el.hidden = !visible;
-  if (visible && !toast.shown) toast.onShow?.();
-  toast.shown = visible;
-  if (!visible) return;
-  const box = fab.getBoundingClientRect();
-  const toRight = fab.classList.contains('drag') ? box.x + box.width / 2 < innerWidth / 2 : root.dataset.x === 'left';
-  const room = (toRight ? innerWidth - box.right : box.left) - 20;
-  toast.el.style.cssText = `width:${Math.max(160, Math.min(300, room))}px`;
-  toast.measure?.();
-  const { offsetWidth: w, offsetHeight: hgt } = toast.el;
-  const clamp = (v, max) => Math.max(8, Math.min(v, max));
-  toast.el.style.left = `${clamp(toRight ? box.right + 12 : box.left - 12 - w, innerWidth - w - 8)}px`;
-  toast.el.style.top = `${clamp(box.y + (box.height - hgt) / 2, innerHeight - hgt - 8)}px`;
-}
-
-function syncAttention() {
-  const ask = isMinimized() ? pendingPermission() : null;
-  fab.classList.toggle('attn', Boolean(ask));
-  if (ask) attention = 'Approval needed';
-  else if (attention === 'Approval needed' || state.busy) attention = null;
-  if (!isMinimized() || (toast?.kind === 'ask' && toast.id !== ask?.id)) closeToast();
-  if (ask && toast?.id !== ask.id && dismissedAsk !== ask.id) showApprovalToast(ask);
-  updateFabLabel();
-}
-
-const toastHead = (text, label, close) => h('div', { className: 'fab-toast-head' }, h('strong', { textContent: text }), button('close', label, close, 'ic'));
-const toastBtn = (text, onclick, className = 'btn') => h('button', { type: 'button', className, textContent: text, onclick });
-
-// Allows only what can be read in full right here. Nothing gets the focus, so no key press meant for the app answers it.
-function showApprovalToast(item) {
-  const detail = item.detail ?? '';
-  const isReject = (o) => /^reject/.test(o.kind ?? '');
-  let shownAt = Infinity;
-  let complex = null;
-  const open = () => {
-    setOpen(true);
-    log.children[state.items.findIndex((x) => x.type === 'permission' && x.id === item.id)]?.scrollIntoView({ block: 'center' });
-  };
-  const pre = detail ? h('pre', { className: 'fab-toast-detail', tabIndex: 0, 'aria-label': 'Full request', textContent: detail }) : null;
-  const note = h('p', { textContent: 'Open chat to review full command before allowing' });
-  const row = h('div', { className: 'row' });
-  const answerBtn = (o) => toastBtn(o.name, () => {
-    if (!isReject(o) && performance.now() - shownAt < 350) return; // a click that was meant for the app
-    post({ t: 'answer', id: item.id, option: o.id });
-  }, o.kind === 'allow_once' ? 'btn main' : 'btn');
-  const measure = () => {
-    const now = complex || /[\r\n\u2028\u2029]/.test(detail) || detail.length > 160 || Boolean(pre && pre.scrollHeight > pre.clientHeight);
-    if (now === complex) return;
-    complex = now;
-    note.hidden = !complex;
-    row.replaceChildren(...item.options.filter((o) => !complex || isReject(o)).map(answerBtn), toastBtn('Open', open, complex ? 'btn main' : 'btn'));
-  };
-  const hideIt = () => {
-    dismissedAsk = item.id;
-    closeToast();
-  };
-  openToast({
-    kind: 'ask', id: item.id, measure,
-    onShow: () => (shownAt = performance.now()),
-    el: h('div', { className: 'fab-toast ask-toast', role: 'alertdialog', 'aria-label': 'Approval needed', onkeydown: (e) => e.key === 'Escape' && hideIt() },
-      toastHead('Approval needed', 'Hide', hideIt), h('p', { textContent: item.title }), pre, note, row),
+addEventListener('keydown', onShortcut, true);
+addEventListener('pagehide', () => {
+  if (!companion && pageId) keep(sessionStorage, 'pageId', pageId);
+  cancelDictation();
+  clearPendingTurn();
+  stopActiveWatch({ finalize: false });
+  verifyStore.clearAll();
+});
+addEventListener('pageshow', (e) => {
+  if (e.persisted && !companion) keep(sessionStorage, 'pageId', null);
+});
+if (!companion) {
+  onNavigation(() => sendTabMeta());
+  addEventListener('blur', () => sendTabMeta());
+  document.addEventListener('visibilitychange', () => {
+    sendTabMeta();
+    if (!ws && main.hidden && document.visibilityState === 'visible') initPresence();
   });
 }
-
-// Says first how the turn ended: a crash or a stop is never hidden behind the files it changed.
-function showTurnCompletionToast(turnItems) {
-  const card = turnItems.find((x) => x.type === 'changes');
-  const failed = turnItems.some((x) => x.type === 'error');
-  const stopped = turnItems.some((x) => x.type === 'notice' && x.text.startsWith('Stopped:'));
-  const nextStarting = state.queue.length > 0 && !state.queuePaused;
-  const headline = [
-    failed ? 'Turn failed' : stopped ? 'Turn stopped' : card ? 'Done' : 'Reply ready',
-    card && `${plural(card.files.length, 'file')} changed`,
-    nextStarting && 'next message starting',
-  ].filter(Boolean).join(' · ');
-  const before = () => (card ? verifyStore.get(`${state.chat}:${card.id}`) : null);
-  let timer = 0;
-  const wait = () => {
-    clearTimeout(timer);
-    timer = setTimeout(closeToast, 8000);
-  };
-  const el = h('div', {
-    className: 'fab-toast', role: 'status',
-    onpointerenter: () => clearTimeout(timer),
-    onfocusin: () => clearTimeout(timer),
-    onpointerleave: () => el.contains(shadow.activeElement) || wait(),
-    onfocusout: (e) => el.contains(e.relatedTarget) || el.matches(':hover') || wait(),
-    onkeydown: (e) => e.key === 'Escape' && closeToast(),
-  },
-  toastHead(headline, 'Dismiss', closeToast),
-  h('div', { className: 'row' },
-    toastBtn('Open', () => setOpen(true), 'btn main'),
-    !nextStarting && before()?.target?.beforeImage ? toastBtn('Compare', () => {
-      const v = before();
-      setOpen(true);
-      if (v) compareTarget(card, v);
-    }) : null));
-  attention = 'Turn finished';
-  updateFabLabel();
-  openToast({ kind: 'done', id: null, el, onShow: wait, dispose: () => clearTimeout(timer) });
-}
+addEventListener('focus', () => {
+  sendTabMeta();
+  if (!companion && !ws && main.hidden) initPresence();
+  if (!main.hidden && !sheet && chatJoined) post({ t: 'git' }); // branches can change outside the chat
+});
 
 // ---------- connection ----------
 async function getToken() {
@@ -918,11 +800,6 @@ function askToken(problem) {
   );
 }
 
-const post = (msg) => {
-  if (ws?.readyState !== 1) return false;
-  ws.send(JSON.stringify(msg));
-  return true;
-};
 
 // Asks the hub which project files a location or a stack stands for. Null when no answer came.
 let sourceReqSeq = 0;
@@ -1038,7 +915,7 @@ function receive(m) {
     renderLog();
     if (awaitingBootToast) {
       awaitingBootToast = false;
-      if (isMinimized() && !m.busy && !pendingPermission() && lastTurnItems().length) showTurnCompletionToast(lastTurnItems()); // it ended during the reload
+      if (fabCtrl.isMinimized() && !m.busy && !pendingPermission() && fabCtrl.lastTurnItems().length) fabCtrl.showTurnCompletionToast(fabCtrl.lastTurnItems()); // it ended during the reload
     }
     post({ t: 'git' });
     if (unsaved) unsaved = !post({ t: 'prefs', prefs });
@@ -1171,7 +1048,7 @@ function receive(m) {
     if (ended) post({ t: 'git' });
     Object.assign(state, { busy: m.busy, ready: m.ready, settings: m.settings });
     // The hub told before this whether the queue goes on.
-    if (ended && isMinimized() && !pendingPermission() && lastTurnItems().length) showTurnCompletionToast(lastTurnItems());
+    if (ended && fabCtrl.isMinimized() && !pendingPermission() && fabCtrl.lastTurnItems().length) fabCtrl.showTurnCompletionToast(fabCtrl.lastTurnItems());
   } else if (m.t === 'queue') {
     Object.assign(state, queueOf(m));
     for (const { id } of m.queue) acceptFollowUp(id);
@@ -1229,7 +1106,7 @@ function receive(m) {
   if (['chat', 'status', 'queue', 'queueStarted', 'queueError'].includes(m.t)) renderBar();
   if (['chat', 'status', 'queue', 'queueStarted', 'item'].includes(m.t)) {
     syncActiveChatFlag();
-    syncAttention();
+    fabCtrl.syncAttention();
   }
 }
 
@@ -1247,7 +1124,6 @@ const showEmpty = (text, hints) => {
       hints ? shortcutHints() : null));
   }
 };
-const kbd = (combo) => h('span', { className: 'keys' }, ...keyLabels(combo, MAC).map((k) => h('kbd', { textContent: k })));
 function shortcutHints() {
   const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
@@ -1257,11 +1133,6 @@ function renderLog() {
   log.replaceChildren(...state.items.map((x) => renderItem(x)));
   showEmpty(companion ? 'Attach a screenshot of any window, then say what should change.' : 'Attach what you see, then say what should change.', true);
   log.scrollTop = log.scrollHeight;
-}
-function flash(text) {
-  const el = h('p', { className: 'error', role: 'alert', textContent: text });
-  chips.before(el);
-  setTimeout(() => el.remove(), 7000);
 }
 
 function inline(text) {
@@ -1631,11 +1502,6 @@ function renderChanges(item) {
   return card;
 }
 
-function pick(label, options, value, onchange, disabled) {
-  const el = h('select', { title: label, 'aria-label': label, disabled, onchange: () => onchange(el.value) }, ...options.map((o) => h('option', { value: o.value, textContent: o.name })));
-  el.value = value;
-  return el;
-}
 function renderBar() {
   const connected = ws?.readyState === 1;
   const lists = [pick('Agent', state.agents, state.agent, (v) => post({ t: 'new', agent: v }), state.busy || !connected)];
@@ -1791,8 +1657,6 @@ function renderChips() {
       mark, remove);
   }));
 }
-const MAX_DRAFTS = 10;
-const DRAFTS_FULL = 'Up to 10 attachments per message.';
 // Says whether it was added.
 function addDraft(d) {
   if (main.hidden) setOpen(true); // taken with a shortcut while the chat was closed
@@ -1819,7 +1683,6 @@ async function resolveDraftSource(d) {
   if (activePreview?.draft === d) activePreview.refresh();
 }
 const canAnnotate = (d) => d.images?.length === 1; // a clip has several frames
-const captureScaleOf = (d) => Math.max(1, d.context?.viewport?.scale ?? devicePixelRatio ?? 1);
 // Says whether the user confirmed. `options` are those of annotateImage().
 async function annotate(d, options = {}) {
   // Kept on the draft only; send() picks the fields that leave the page.
@@ -1916,7 +1779,7 @@ function applyPrefs(next) {
     el.title = combo ? `${title} (${keyLabels(combo, MAC).join(MAC ? '' : '+')})` : title;
   }
   triage.sync();
-  updateFabLabel();
+  fabCtrl.updateFabLabel();
   if (!state.items.length && ws?.readyState === 1) renderLog();
   settings?.draw();
   layout.sync(); // after the settings, which draw the saved size and not the one being dragged
@@ -1927,7 +1790,6 @@ function savePrefs(change) {
   unsaved = !post({ t: 'prefs', prefs });
 }
 
-let listening = null; // the settings row waiting for a key press
 const RUN = {
   screen: () => attempt(shoot),
   region: () => attempt(shootRegion),
@@ -1936,17 +1798,6 @@ const RUN = {
   dictate: () => toggleDictation({ fromShortcut: true }),
   chat: () => !companion && host.ownerDocument === document && !clip && setOpen(main.hidden),
 };
-let modalActive = false; // an overlay is open: shortcuts are swallowed, not run
-async function inOverlay(run) {
-  modalActive = true;
-  syncFabToast();
-  try {
-    return await run();
-  } finally {
-    modalActive = false;
-    syncFabToast();
-  }
-}
 // On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
 function onShortcut(e) {
   const combo = comboOf(e);
@@ -1957,12 +1808,6 @@ function onShortcut(e) {
   if (listening) {
     if (combo) listening(combo);
   } else if (!modalActive && !e.repeat) RUN[id]();
-}
-
-// A button loses the focus while it is disabled. Gives it back, unless the user went elsewhere.
-function refocus(el) {
-  const page = host.ownerDocument;
-  if (!page.activeElement || page.activeElement === page.body) el?.focus();
 }
 
 function formatBytes(bytes) {
@@ -4147,33 +3992,9 @@ async function float() {
   });
 }
 
-// ---------- start ----------
-addEventListener('keydown', onShortcut, true);
-addEventListener('pagehide', () => {
-  if (!companion && pageId) keep(sessionStorage, 'pageId', pageId);
-  cancelDictation();
-  clearPendingTurn();
-  stopActiveWatch({ finalize: false });
-  verifyStore.clearAll();
-});
-addEventListener('pageshow', (e) => {
-  if (e.persisted && !companion) keep(sessionStorage, 'pageId', null);
-});
-if (!companion) {
-  onNavigation(() => sendTabMeta());
-  addEventListener('blur', () => sendTabMeta());
-  document.addEventListener('visibilitychange', () => {
-    sendTabMeta();
-    if (!ws && main.hidden && document.visibilityState === 'visible') initPresence();
-  });
-}
+// ---------- first render ----------
 applyPrefs(prefs);
 fetch(new URL('prefs', BASE)).then((r) => r.json()).then((p) => unsaved || applyPrefs(p), () => {});
-addEventListener('focus', () => {
-  sendTabMeta();
-  if (!companion && !ws && main.hidden) initPresence();
-  if (!main.hidden && !sheet && chatJoined) post({ t: 'git' }); // branches can change outside the chat
-});
 renderChips();
 renderBar();
 renderLog();
