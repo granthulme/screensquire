@@ -9,7 +9,11 @@ Zero-build pure ESM (`"type": "module"`), targeting **Node >= 22** with minimal 
 ```
 bin/cli.js          CLI entrypoint (`start`, `proxy <target>`, `init`, `shot`, `clip`, `token`, `mcp`; `--next-dist-dir` for `start` and `proxy`)
 src/
-  hub.js            HTTP + WebSocket server, static widget asset serving, REST, MCP & WS API
+  hub.js            Hub coordinator: shared state, host/origin/token guards, chat lifecycle, teardown order (`createHub`, `startHub`). The `hub-*.js` parts get what they need as arguments and never import `hub.js` or each other
+  hub-storage.js    Deleted-chat lease records, capture pruning, diagnostics (`createHubStorage`)
+  hub-mcp.js        MCP policy watcher, live-page routing and call budgets, ACP auto-attach, self-test (`createHubMcp`)
+  hub-http.js       Static widget assets (`WIDGET_FILES`), companion page, REST, `/mcp` and `/prefs` (`createHubHttp`)
+  hub-ws.js         WebSocket handshake and dispatch, git turn lock, file edits, branch and commit actions (`createHubWs`, `publicRepo`)
   mcp.js            Zero-dependency MCP JSON-RPC 2.0 Streamable HTTP protocol engine, validation, enrichment & 64 KB serialization
   mcp-stdio.js      Concurrent stdio-to-Streamable-HTTP bridge (`screensquire mcp`) with loopback guard and TLS error classification
   vite.js           Vite dev-only plugin (mounts hub at `/__screensquire`, injects widget)
@@ -31,7 +35,12 @@ src/
   sourcemap.js      Resolves element sources and stack traces to project files through Vite's module graph (with HMR history), local `.map` files and Next.js's build folder (`createSourceResolver`)
 widget/
   widget.js         Loader: starts recording, then loads `app.js`, at most once per page and never in a frame of a proxied page (`data-proxy`)
-  app.js            Shadow DOM UI (FAB and its popovers, chat panel, follow-up strip, history, diff/hunk editor, git sheets, settings, dictation)
+  app.js            Shadow DOM shell: theme CSS, state, connection and `receive(m)`, chat rendering, composer, follow-up strip, history, shortcuts. Builds the five parts below in a fixed order; none of them calls what it is given while being built, and none imports `app.js`
+  fab.js            Floating button: placement, dragging, attention state, approval and completion popovers (`createFabController`)
+  git-ui.js         Change cards, inline hunk editor, revert, branch bar, New Branch and Commit sheets (`createGitUi`)
+  settings.js       Settings sheet, MCP setup and self-test sheet, help tips (`createSettingsUi`, `createHelpTips`)
+  dictation.js      Speech server setup, microphone menu, recording, transcription and text insertion (`createDictationUi`)
+  captures-ui.js    Screen, region, element, clip and paste captures, MCP/user capture slots, checking a turn's result (`createCapturesUi`)
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
   context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + React/Vue fiber inspection + state collection
   triage.js         Runtime problem grouping (`problemSignature`, `createProblemStore`), FAB error badge + diagnostics strip with "Attach & fix" (`createTriage`)
@@ -53,8 +62,8 @@ test/
 
 ## Key Invariants & Guardrails
 
-- **Static widget assets**: Every browser module/image served by the hub must be explicitly listed in `FILES` in `src/hub.js` and included via `"files"` in `package.json` (`bin`, `src`, `widget`).
-- **Shadow DOM & XSS safety**: `widget/app.js` (loaded by `widget/widget.js`) mounts inside an open Shadow DOM (`[data-screensquire]`) and builds all DOM nodes via `h(...)` using `textContent` — never `innerHTML` with untrusted/agent text.
+- **Static widget assets**: Every browser module/image served by the hub must be explicitly listed in `WIDGET_FILES` in `src/hub-http.js` and included via `"files"` in `package.json` (`bin`, `src`, `widget`).
+- **Shadow DOM & XSS safety**: `widget/app.js` (loaded by `widget/widget.js`) mounts inside an open Shadow DOM (`[data-screensquire]`). It and its UI modules build all DOM nodes via `h(...)` using `textContent` — never `innerHTML` with untrusted/agent text.
 - **Theme & Accessibility**: `test/theme.test.js` enforces **WCAG AA (>= 4.5:1)** contrast across `--bg`, `--soft`, and `--deep` for both dark and light themes, and forbids legacy amber/charcoal/hardcoded diff hex colors. Always use CSS custom properties (`var(--bg)`, `var(--text)`, `var(--dim)`, `var(--line)`, `var(--soft)`, `var(--deep)`, `var(--act)`, `var(--link)`, etc.).
 - **Security boundaries**:
   - Hub binds to `127.0.0.1` and validates `Host` and `Origin` against loopback + `allowedHosts`.
@@ -74,10 +83,10 @@ test/
   - `withScreenSquire` acts in `phase-development-server` only. `SCREENSQUIRE_NEXT_HUB_URL` counts only with a matching `SCREENSQUIRE_NEXT_HUB_PROJECT` and a loopback URL. Both, and `NEXT_PUBLIC_SCREENSQUIRE_URL`, are removed from the environment of agents in `src/acp.js`.
   - Files in Next.js's `distDir` are read for their source maps only and never reported as source files. `turbopack:///[project]/` is also looked up from the folders above `cwd`, but only files inside `cwd` count.
 - **Follow-up queue** (`src/chat.js`): the hub owns it, in memory only. At the end of a turn the order is `save()`, pause decision, `queue` broadcast, `status` broadcast, because the page decides on `status` whether the next message is about to start. It goes on by itself only after `end_turn` and while `canDrain()` (hub open, no git action). A new message never lifts the pause of an idle chat. A message that did not reach the transcript goes back to the front. The page keeps a copy (`pendingEnqueues`) until the hub has confirmed the id.
-- **Closed panel** (`widget/app.js`): the approval popover never takes the focus, offers **Allow** only for one short line that is fully visible, and ignores clicks on it for 350 ms. A tab with the panel closed joins its chat (which starts an agent) only if `needsChat()`.
+- **Closed panel**: the approval popover (`widget/fab.js`) never takes the focus, offers **Allow** only for one short line that is fully visible, and ignores clicks on it for 350 ms. A tab with the panel closed joins its chat (which starts an agent) only if `needsChat()` (`widget/app.js`).
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.
 - **Any git remote**: `parseRemote` (`src/git.js`) recognizes providers by exact host, never by substring; other hosts are `generic`, and local paths give `null`. All of them can be pushed to. `commitWebUrl` is only used after a push that succeeded, and gives no link for unknown hosts.
-- **Git errors and paths**: `publicRepo` (`src/hub.js`) drops `root` before the repository is sent to the page. Git errors reach the page only through `sanitizeGitError` / `publicGitError`, which work on the uncut output (`error.rawMessage`). They remove URL userinfo before cutting, token-like HTTP(S) credentials of the configured remotes, and the paths and `file://` URLs of the project, worktree, local remotes and home folder, at safe boundaries only. The context for this is read after an error, so successful actions start no extra git processes.
+- **Git errors and paths**: `publicRepo` (`src/hub-ws.js`) drops `root` before the repository is sent to the page. Git errors reach the page only through `sanitizeGitError` / `publicGitError`, which work on the uncut output (`error.rawMessage`). They remove URL userinfo before cutting, token-like HTTP(S) credentials of the configured remotes, and the paths and `file://` URLs of the project, worktree, local remotes and home folder, at safe boundaries only. The context for this is read after an error, so successful actions start no extra git processes.
 
 ## Commands
 
@@ -88,5 +97,5 @@ test/
 ## Conventions
 
 - Keep dependencies minimal; prefer Node 22 built-ins (`node:test`, `node:assert/strict`, `node:util` `parseArgs`/`parseEnv`, native `fetch`/`FormData`).
-- When adding user-facing UI in `widget/app.js` (not in the loader `widget/widget.js`), verify both dark and light themes and keyboard/focus accessibility.
+- When adding user-facing UI in `widget/app.js` or its UI modules (`widget/fab.js`, `widget/git-ui.js`, `widget/settings.js`, `widget/dictation.js`, `widget/captures-ui.js`; not in the loader `widget/widget.js`), verify both dark and light themes and keyboard/focus accessibility.
 - Run `pnpm test` after any change and keep all suites green.
