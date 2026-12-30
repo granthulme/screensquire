@@ -503,6 +503,43 @@ test('a capture never carries home folders or project paths made up by the page'
   assert.deepEqual(out.console[1], { level: 'log', text: stack });
 });
 
+test('a replay carries only what the hub has resolved, for the latest actions and stacks', () => {
+  const p = project({ 'src/App.tsx': 'x' });
+  const app = mod('/src/App.tsx', p.at('src/App.tsx'), { transformResult: { code: 'js', map: shifted('App.tsx', 50, 10) } });
+  const { resolveContext } = createSourceResolver({ cwd: p.cwd, viteServer: vite(p.cwd, graphOf(app)) });
+  const stack = `Error: x\n    at App (${APP}:2:1)`;
+  const made = { file: '/home/alice/z' };
+  const clicks = Array.from({ length: 20 }, (_, i) => ({ kind: 'action', type: 'click', target: `b${i}`, source: { file: p.at('src/App.tsx'), line: i + 1 } }));
+  const logs = Array.from({ length: 10 }, (_, i) => (i % 2
+    ? { kind: 'console', level: 'error', text: stack, mappedText: 'made up' }
+    : { kind: 'exception', summary: 's', detail: stack, mappedDetail: 'made up', source: made }));
+  const server = { kind: 'server', hubInstanceId: 'h', serverId: 1, summary: 'page', detail: 'page', source: made, mappedDetail: 'made up', correlated: { path: 'made up' } };
+  const context = {
+    url: 'http://localhost:5173/', actions: [{ type: 'click', target: 'b', source: made }],
+    replay: { windowMs: 60_000, timeline: [...clicks, ...logs, server, { ...server, serverId: 2 }, { kind: 'console', level: 'warn', text: stack, source: made }, null, 5] },
+  };
+  const before = structuredClone(context);
+  assert.doesNotMatch(JSON.stringify(stripEnrichedSources(context)), /alice|made up|"source"/);
+
+  const auth = { at: 't9', summary: 'hub', detail: 'hub detail', mappedDetail: 'hub mapped', source: { file: 'src/db.js', line: 4 }, correlated: { method: 'GET', path: '/x', status: 500 } };
+  const lookupServerError = (hub, id) => (hub === 'h' && id === 1 ? auth : null);
+  const out = resolveContext(context, { lookupServerError });
+  assert.deepEqual(context, before, 'the original is left alone');
+  assert.doesNotMatch(JSON.stringify(out), /alice|made up/);
+  assert.deepEqual(out.actions, [{ type: 'click', target: 'b' }]);
+  const { timeline } = out.replay;
+  assert.deepEqual(timeline.slice(0, 20).map((e) => e.source?.line), [...Array(5).fill(undefined), ...Array.from({ length: 15 }, (_, i) => i + 6)]);
+  const mapped = 'Error: x\n    at App (src/App.tsx:12:3)';
+  assert.deepEqual(timeline.slice(20, 30).map((e) => e.mappedText ?? e.mappedDetail), [undefined, undefined, ...Array(8).fill(mapped)]);
+  assert.deepEqual(timeline[30], { kind: 'server', hubInstanceId: 'h', serverId: 1, latestAt: 't9', summary: 'hub', detail: 'hub detail', mappedDetail: 'hub mapped', source: auth.source, correlated: auth.correlated });
+  assert.deepEqual(timeline[31], { kind: 'server', hubInstanceId: 'h', serverId: 2, summary: 'page', detail: 'page' });
+  assert.deepEqual(timeline.slice(32), [{ kind: 'console', level: 'warn', text: stack }, null, 5]);
+
+  const covered = resolveContext({ ...context, annotations: { tools: { redact: 1 } } }, { lookupServerError }).replay.timeline[30];
+  assert.deepEqual(covered, { kind: 'server', hubInstanceId: 'h', serverId: 1, summary: 'page', detail: 'page', source: auth.source, latestAt: 't9' });
+  for (const replay of [null, 5, [], { timeline: 'x' }]) assert.deepEqual(resolveContext({ replay }), { replay });
+});
+
 test('malformed input is ignored entry by entry', () => {
   const p = project({ 'src/App.tsx': 'x' });
   const { resolveContext, resolveSource, resolveStack } = createSourceResolver({ cwd: p.cwd });

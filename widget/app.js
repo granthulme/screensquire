@@ -4,12 +4,13 @@ import { emitExternalProblem, formatSourceHint, getProblems, onNavigation, onPro
 import { createDictationUi } from './dictation.js';
 import { copyControl, h, icon, wordmark } from './dom.js';
 import { createFabController } from './fab.js';
+import { REPLAY_WINDOWS, REPLAY_WINDOW_LABELS, buildRegressionTestPrompt, buildReplayFixPrompt, formatReplaySummary, replayChipName, resliceReplayContext } from './flow.js';
 import { createGitUi } from './git-ui.js';
 import { LAYOUT_CSS, attachPanelLayout } from './layout.js';
 import { executeMcpTool, pageInfo } from './mcp.js';
 import { PICKER_CSS } from './picker.js';
 import { ACTIONS, cleanPrefs, comboOf, enterCombo, keyLabels } from './prefs.js';
-import { redactText, scrubRedactedContext } from './redact.js';
+import { buildRedactedContext, redactText } from './redact.js';
 import { createSettingsUi } from './settings.js';
 import { formatSourceLocation } from './stack.js';
 import { TRIAGE_CSS, attachedSignatures, createTriage, serverKey } from './triage.js';
@@ -136,8 +137,8 @@ footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:
 textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
 @media(min-width:481px){textarea{font-size:14px}}
 textarea::placeholder{color:var(--dim)}
-.bar{display:flex;flex-wrap:wrap;gap:2px;align-items:center}
-.bar .tool-btn{display:flex;align-items:center;gap:3px;padding:5px 3px;font-size:12.5px}.bar .tool-btn svg{width:16px;height:16px}
+.bar{display:flex;flex-wrap:wrap;gap:1px;align-items:center}
+.bar .tool-btn{display:flex;align-items:center;gap:2px;height:28px;padding:0 2px;font-size:12px}.bar .tool-btn svg{width:14px;height:14px}
 .bar .mic-btn{margin-left:auto;margin-right:2px;flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:8px;color:var(--dim)}
 .bar .mic-btn:hover:not(:disabled){color:var(--text)}
 .bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad);color:var(--onbad)}
@@ -147,6 +148,10 @@ textarea::placeholder{color:var(--dim)}
 .queue-bar{display:flex;flex-direction:column;gap:4px;max-height:150px;overflow:auto;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--deep);font-size:12.5px}
 .queue-head,.queue-item{display:flex;align-items:center;gap:6px;min-width:0}.queue-head{min-height:26px}.queue-head strong{font-weight:600;margin-right:auto}
 .queue-paused{color:var(--bad)}.queue-bar .btn{flex:none;padding:2px 8px;font-size:12px}
+.replay-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);color:var(--text);font-size:12.5px}
+.replay-sum{flex:1 1 150px;min-width:0;color:var(--dim)}
+.replay-bar .seg{flex:none;padding:1px}.replay-bar .seg button{padding:2px 7px;font-size:12px}
+.replay-bar .btn{flex:none;padding:3px 8px;font-size:12px}.replay-bar button:not([aria-pressed=true]):not(.main):hover:not(:disabled){background:var(--line)}
 .queue-item .ic{width:24px;height:24px;color:var(--dim)}.queue-item .ic svg{width:14px;height:14px}
 .queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .queue-thumb{flex:none;display:flex;align-items:center;gap:3px;color:var(--dim)}.queue-thumb img{width:30px;height:22px;object-fit:cover;border:1px solid var(--line);border-radius:4px;display:block}
@@ -386,6 +391,18 @@ const chips = h('div', { className: 'chips' });
 const dictBar = h('div', { className: 'dict-bar', hidden: true });
 const origBar = h('div', { className: 'dict-bar', hidden: true });
 const queueBar = h('div', { className: 'queue-bar', role: 'group', 'aria-label': 'Queued messages', hidden: true });
+const replaySummary = h('span', { className: 'replay-sum' });
+const replayWindowBtns = REPLAY_WINDOWS.map((ms) => h('button', {
+  type: 'button', textContent: REPLAY_WINDOW_LABELS[ms], title: `Show the last ${REPLAY_WINDOW_LABELS[ms]}`, 'aria-pressed': 'false', onclick: () => resliceReplayDraft(replayDraft(), ms),
+}));
+const replayFixBtn = h('button', { type: 'button', className: 'btn main', textContent: 'Fix issue', onclick: () => applyReplayPrompt((replay) => buildReplayFixPrompt(replay)) });
+const replayTestBtn = h('button', {
+  type: 'button', className: 'btn', textContent: 'Write regression test',
+  onclick: () => applyReplayPrompt((replay) => buildRegressionTestPrompt(replay, { hasChecks: state.checks.length > 0 })),
+});
+// Changed in place, so its buttons keep the focus.
+const replayBar = h('div', { className: 'replay-bar', role: 'group', 'aria-label': 'Instant replay options', hidden: true },
+  replaySummary, h('div', { className: 'seg' }, ...replayWindowBtns), replayFixBtn, replayTestBtn);
 const input = h('textarea', {
   placeholder: 'What should change?',
   'aria-label': 'Message',
@@ -408,6 +425,9 @@ const regionBtn = action('region', 'Region', 'Drag over part of the screen', () 
 const pickBtn = action('pick', 'Pick', 'Pick a page element', () => captures.attempt(captures.shootElement));
 pickBtn.hidden = companion;
 const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => captures.attempt(captures.toggleClip));
+const REPLAY_TITLE = 'Save what just happened (recent actions, requests & errors)';
+const replayBtn = action('replay', 'Replay', REPLAY_TITLE, () => captures.attempt(captures.shootReplay));
+replayBtn.hidden = companion;
 const micBtn = h('button', {
   type: 'button',
   className: 'mic-btn',
@@ -479,8 +499,8 @@ const chatBox = h(
   repoBar,
   log,
   triage.strip,
-  h('footer', {}, dictBar, origBar, queueBar, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, pickBtn, clipBtn, micBtn, stopBtn, sendBtn)),
+  h('footer', {}, dictBar, origBar, queueBar, replayBar, chips, input, h('div', { className: 'bar' },
+    screenBtn, regionBtn, pickBtn, clipBtn, replayBtn, micBtn, stopBtn, sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -1074,7 +1094,7 @@ const showEmpty = (text, hints) => {
   }
 };
 function shortcutHints() {
-  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ...(companion ? [] : [['replay', 'Replay']]), ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
   return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
 }
@@ -1179,6 +1199,44 @@ function renderChips() {
         note ? h('span', { className: 'noted', textContent: 'Note' }) : null),
       mark, remove);
   }));
+  renderReplayBar();
+}
+
+// ---------- instant replay ----------
+const replayDraft = () => state.drafts.findLast((d) => d.kind === 'instant replay');
+let lastAutoReplayPrompt = null; // as put into the message box, until it is sent or its replay is gone
+function renderReplayBar() {
+  const d = replayDraft();
+  replayBar.hidden = !d;
+  if (!d) {
+    lastAutoReplayPrompt = null;
+    return;
+  }
+  const replay = d.context?.replay;
+  replaySummary.textContent = replay ? formatReplaySummary(replay) : 'Timeline removed by redaction';
+  replayWindowBtns.forEach((btn, i) => btn.setAttribute('aria-pressed', String(Boolean(replay) && d.replayWindowMs === REPLAY_WINDOWS[i])));
+  for (const btn of [...replayWindowBtns, replayFixBtn, replayTestBtn]) btn.disabled = !replay;
+}
+// Shows another part of what was recorded. The picture stays.
+function resliceReplayDraft(d, windowMs) {
+  if (!d?.replayRaw || !d.context?.replay) return;
+  const { baseContext, context, replayWindowMs } = resliceReplayContext(d, windowMs);
+  Object.assign(d, { context, replayWindowMs, name: replayChipName(context.replay), ...(baseContext && { baseContext }) });
+  renderChips();
+  if (activePreview?.draft === d) activePreview.refresh();
+}
+// Takes the place of the last such prompt, and never of what the user has written.
+function applyReplayPrompt(build) {
+  const replay = replayDraft()?.context?.replay;
+  if (!replay) return;
+  const next = build(replay);
+  const text = input.value;
+  if (!text.trim() || text === lastAutoReplayPrompt) input.value = next;
+  else if (lastAutoReplayPrompt && text.includes(lastAutoReplayPrompt)) input.value = text.replace(lastAutoReplayPrompt, () => next);
+  else if (!text.includes(next)) input.value = `${text.trimEnd()}\n\n${next}`;
+  lastAutoReplayPrompt = next;
+  updateSendBtn();
+  input.focus();
 }
 // Says whether it was added.
 function addDraft(d) {
@@ -1216,17 +1274,7 @@ async function annotate(d, options = {}) {
   if (res) {
     const { annotations, width, height } = res;
     Object.assign(d, { images: [res.image], thumb: res.thumb, annotations, imageSize: { width, height } });
-    const areas = annotations.filter(isRedaction).map(({ points: [[x1, y1], [x2, y2]] }) => [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)]);
-    // Always from the original, so that a redaction taken back brings its data back.
-    d.context = areas.length
-      ? scrubRedactedContext(d.baseContext, areas, { imageWidth: width, imageHeight: height, matchesPage: d.matchesPage, focusedBox: d.focusedBox })
-      : structuredClone(d.baseContext);
-    if (annotations.length) {
-      const tools = {};
-      for (const { tool } of annotations) tools[tool] = (tools[tool] ?? 0) + 1;
-      const callouts = annotations.filter((s) => s.tool === 'callout').map(({ label }, i) => ({ number: i + 1, label: label.trim() }));
-      d.context.annotations = { count: annotations.length, tools, ...(callouts.length && { callouts }) };
-    }
+    d.context = buildRedactedContext(d.baseContext, d);
     renderChips();
   }
   if (!main.hidden) input.focus();
@@ -1295,6 +1343,7 @@ function applyPrefs(next) {
     region: [regionBtn, 'Drag over part of the screen'],
     pick: [pickBtn, 'Pick a page element'],
     clip: [clipBtn, 'Record up to a minute'],
+    replay: [replayBtn, REPLAY_TITLE],
     dictate: [micBtn, 'Dictate with your voice — right-click to choose microphone'],
   };
   for (const [id, [el, title]] of Object.entries(targets)) {
@@ -1318,6 +1367,7 @@ const RUN = {
   region: () => captures.attempt(captures.shootRegion),
   pick: () => !companion && captures.attempt(captures.shootElement),
   clip: () => captures.attempt(captures.toggleClip),
+  replay: () => !companion && captures.attempt(captures.shootReplay),
   dictate: () => dictation.toggleDictation({ fromShortcut: true }),
   chat: () => !companion && host.ownerDocument === document && !captures.isClipping() && setOpen(main.hidden),
 };

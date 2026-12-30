@@ -25,6 +25,7 @@ import { runMcpStdio } from '../src/mcp-stdio.js';
 import { summarise } from '../src/prompt.js';
 import { createSourceResolver } from '../src/sourcemap.js';
 import screensquireVite from '../src/vite.js';
+import { executeMcpTool } from '../widget/mcp.js';
 import {
   DEFAULT_MCP,
   DEFAULT_MCP_TOOLS,
@@ -1030,6 +1031,24 @@ test('stdio bridge: CLI round-trip, immediate EOF drain, concurrent ping during 
   } finally {
     await hub?.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// get_page_context needs a whole page: test/e2e/widget.e2e.test.js has its part.
+test('get_runtime_problems says which failed requests were errors in a successful response', async () => {
+  const page = { location: { href: 'http://localhost/' }, document: { title: 'T', visibilityState: 'visible' } };
+  Object.assign(globalThis, page);
+  try {
+    const groups = [
+      { kind: 'network', summary: 's', detail: 'd', count: 1, method: 'POST', url: '/graphql', status: 200, apiError: true, apiErrorKind: 'graphql', operationName: 'CreateOrder' },
+      { kind: 'network', summary: 's', detail: 'd', count: 1, method: 'GET', url: '/x', status: 500 },
+    ];
+    const { activeProblems } = await executeMcpTool({
+      tool: 'get_runtime_problems', args: {}, pageId: 'p', effectiveTools: ['get_runtime_problems'], getHubNow: () => 0, isCancelled: () => false, getTriageGroups: () => groups,
+    });
+    assert.deepEqual(activeProblems, groups);
+  } finally {
+    for (const key of Object.keys(page)) delete globalThis[key];
   }
 });
 

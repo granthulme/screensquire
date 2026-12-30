@@ -16,6 +16,7 @@ export const ICONS = {
   screen: 'M3 5h18v12H3zM8 21h8M12 17v4',
   region: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4',
   clip: 'M3 6h12v12H3zM15 10l6-3v10l-6-3',
+  replay: 'M4 12a8 8 0 1 0 2.6-5.9L4 8.5M4 4v4.5h4.5M12 8v4.5l3 2',
   mic: 'M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8',
   send: 'M12 20V5M5 12l7-7 7 7',
   stop: 'M7 7h10v10H7z',

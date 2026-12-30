@@ -342,3 +342,50 @@ The work is on the existing branch `feat/ux-workflow-upgrades`. The plan's branc
 - The strip and the approval popover were looked at in screenshots, at 390×740 in both themes.
 - **Not done:** the manual smoke test in a real Vite app and through `screensquire proxy`, and the Gemini audit. The plan asks for both before merging, and they are left to the owner.
 - **Not tested:** Firefox and Safari, real touch screens, and real input methods for Japanese, Chinese or Korean.
+
+## Instant replay and API errors
+
+Decisions made while implementing `docs/plans/instant_replay_api_errors_plan.md`, where the plan was silent or ambiguous.
+
+### Timeline
+
+- **The 5-minute window is only used if it finds more** than the chosen one. Otherwise an empty timeline would claim to cover 5 minutes.
+- **`failedRequests` includes API errors**, and uncaught exceptions and rejections count as console errors. All counts are those of the events kept, not of those cut off.
+- **A server error the hub does not know stays as the page sent it**, and its stack is not resolved.
+- **The attachment is called "Replay 60s"**, after its window.
+
+### Locators
+
+- **Only `text`, `email`, `tel` and `url` inputs get the implicit role `textbox`.** Password, search, number and other inputs get none; `inputType` tells them apart.
+- **`selectorSteps` are left out if the secret redaction would change them**, because a changed selector finds nothing.
+
+### Redaction and prompt
+
+- **`replay` is listed in `redaction.omitted` only if there was one.**
+- **In the prompt a role equal to the tag is left out**, and the selector stands in for an element without name, test id or field name.
+- **When a replay is attached, its own prompt section replaces those of console, requests and actions**, which would repeat it. The context file still has them all.
+
+### Widget
+
+- **The composer toolbar was tightened again** for the sixth button: smaller text, icons and gaps. The buttons have a fixed height of 28px, so that they line up with **Send**.
+- **The shortcut for Replay is hidden in the settings of the chat for games and desktop apps**, where it does nothing.
+
+### Tests
+
+- **`detectJsonApiError`, request shapes and the grouping of API errors are tested in `test/api-errors.test.js`**, the timeline and its prompts in `test/flow.test.js`. `test/triage.test.js` was not changed, although the plan lists it.
+- **`get_page_context` is tested in `test/e2e/mcp.e2e.test.js`**, not in `test/mcp.test.js`, because it needs a whole page.
+
+### Verification
+
+- `pnpm test` passes (358 tests), `pnpm run test:types` passes, and so do both halves of the browser suite, `test:e2e:widget` and `test:e2e:verify`. Together they are all of `test:e2e`.
+- Before the changes, one run of `pnpm test:e2e` had the timeout in the Next.js 16 webpack test that is described above ("App boom" was not reported). It did not come back in the later runs. The cause was not looked into.
+- The replay bar and the toolbar were looked at in screenshots, at 390×760 in both themes.
+- **Not tested:** Firefox and Safari, a real app with a GraphQL or JSON-RPC server, and a real agent writing a regression test from a replay.
+
+### Found, not changed
+
+- **`briefLabel()` in `widget/mcp.js` still reads `innerText`.** The live MCP tools can therefore return text typed into a `contenteditable` editor. Replay and captures no longer do.
+
+### Rollout
+
+- Nothing was committed. The plan's three commits are left to the owner.

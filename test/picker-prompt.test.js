@@ -68,6 +68,62 @@ test('sources and mapped stacks are part of the summary', () => {
   assert.equal(onlyLibs.match(/node_modules/g).length, 5);
 });
 
+test('an error in a successful response counts as a failed request', () => {
+  const text = summarise({
+    network: [
+      { method: 'POST', url: '/graphql', status: 200, operationName: 'CreateOrder', apiError: { kind: 'graphql', message: 'Insufficient funds' } },
+      { method: 'POST', url: '/graphql', status: 200, apiError: { kind: 'graphql', message: 'Many', count: 30, countTruncated: true } },
+      { method: 'GET', url: '/api/ok', status: 200 }, { method: 'GET', url: '/api/x', status: 500 },
+    ],
+  });
+  assert.equal(text, 'Failed requests:\n- POST /graphql (CreateOrder) -> 200 (graphql: Insufficient funds)\n- POST /graphql -> 200 (graphql: Many) (30+ errors)\n- GET /api/x -> 500');
+});
+
+test('a replay is told as one numbered timeline inside the data of the app', () => {
+  const timeline = [
+    { kind: 'action', offsetMs: 0, type: 'navigate', target: 'http://localhost/cart' },
+    { kind: 'action', offsetMs: 1000, type: 'change', target: 'input', locator: { tag: 'input', role: 'textbox', name: 'Email', fieldName: 'email', sensitive: true } },
+    { kind: 'action', offsetMs: 1200, type: 'click', target: '#x', by: 'agent', locator: { tag: 'button', role: 'button', name: 'Checkout', testId: 'checkout-btn' }, source: { file: 'src/Cart.tsx', line: 42 } },
+    { kind: 'network', offsetMs: 1300, method: 'POST', url: '/graphql', status: 200, operationName: 'CreateOrder', apiError: { kind: 'graphql', message: 'Insufficient funds' }, request: '{"a":"<string:3>"}', response: '{"errors":[]}', afterActionIndex: 2 },
+    { kind: 'network', offsetMs: 1300, method: 'POST', url: '/api/checkout', pending: true, elapsedMs: 20_000 },
+    { kind: 'network', offsetMs: 1400, method: 'GET', url: '/api/ok', status: 200, response: 'not shown' },
+    { kind: 'server', offsetMs: 1400, summary: 'TypeError: no\nstack', source: { file: 'src/api/orders.js', line: 88 }, afterActionIndex: 2 },
+    { kind: 'action', offsetMs: 1500, type: 'click', target: 'main > p', locator: { tag: 'p', withinTestId: 'page' } },
+  ];
+  const context = {
+    replay: { windowMs: 60_000, durationMs: 12_400, fallbackUsed: false, counts: { actions: 4, requests: 3, apiErrors: 1, consoleErrors: 0, serverErrors: 1 }, timeline },
+    console: [{ level: 'error', text: 'Twice' }], network: [{ method: 'GET', url: '/twice', status: 500 }], actions: [{ type: 'click', target: 'twice' }],
+  };
+  assert.deepEqual(summarise(context).split('\n'), [
+    'Instant replay (last 60s window, 12.4s span, 4 actions, 3 requests, 1 API errors, 1 server errors):',
+    '- #0 [+0.0s] navigate http://localhost/cart',
+    '- #1 [+1.0s] change input [role=textbox, name="Email", field=email, sensitive]',
+    '- #2 [+1.2s] [agent] click button "Checkout" [testid=checkout-btn] (src/Cart.tsx:42)',
+    '- #3 [+1.3s] POST /graphql (CreateOrder) -> 200 [graphql error: Insufficient funds] (after #2)',
+    '  Request shape: {"a":"<string:3>"}',
+    '  Response: {"errors":[]}',
+    '- #4 [+1.3s] POST /api/checkout -> pending after 20.0s',
+    '- #5 [+1.4s] GET /api/ok -> 200',
+    '- #6 [+1.4s] [server] TypeError: no (src/api/orders.js:88) (after #2)',
+    '- #7 [+1.5s] click main > p [within=page]',
+  ]);
+
+  const { text } = buildPrompt({ text: 'x', first: false, captures: [{ kind: 'instant replay', images: [], contextFile: 'c.json', context }] })[0];
+  assert.match(text, /<(app-data-[0-9a-f]+)>\n[^]*Instant replay \([^]*\n<\/\1>$/);
+});
+
+test('a long replay shows its last 30 events under their own numbers, and no link to one that is left out', () => {
+  const timeline = Array.from({ length: 40 }, (_, i) => ({ kind: 'network', offsetMs: i, method: 'GET', url: `/r${i}`, status: 200, afterActionIndex: i === 35 ? 12 : 3 }));
+  timeline[12] = { kind: 'action', offsetMs: 12, type: 'click', target: 'b' };
+  const lines = summarise({ replay: { windowMs: 60_000, durationMs: 0, fallbackUsed: true, counts: { actions: 1, requests: 39 }, timeline } }).split('\n');
+  assert.equal(lines[0], 'Instant replay (last 5m fallback window, 1 actions, 39 requests):');
+  assert.equal(lines[1], '(showing last 30 of 40 events; full timeline in context.json)');
+  assert.equal(lines.length, 32);
+  assert.equal(lines[2], '- #10 [+0.0s] GET /r10 -> 200');
+  assert.equal(lines[27], '- #35 [+0.0s] GET /r35 -> 200 (after #12)');
+  for (const replay of [{ timeline: [null, 5, {}] }, { timeline: [], counts: null }]) assert.match(summarise({ replay }), /^Instant replay/);
+});
+
 test('annotations are announced as marks of the user, and only while there are any', () => {
   const said = (tools) => summarise({ annotations: { count: Object.values(tools).reduce((a, b) => a + b, 0), tools } });
   assert.equal(said({ box: 1, arrow: 1 }), 'Annotations: The user drew 1 box and 1 arrow on this image to point things out; these marks are not part of the app.');

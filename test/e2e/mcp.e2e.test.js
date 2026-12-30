@@ -532,6 +532,21 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       assert.ok(boomProb);
       assert.equal(typeof boomProb.latestAt, 'string', 'triage problem must include latestAt');
 
+      // An error in a 200 response counts as a failed request; actions keep their short form
+      const failedBefore = parseToolJson(await callTool(origin, 'get_page_context', { pageId: pid })).counts.failedRequests;
+      await page.route('**/api/hidden-error', (route) => route.fulfill({ contentType: 'application/json', body: '{"errors":[{"message":"Hidden boom"}]}' }));
+      await page.evaluate(() => {
+        document.querySelector('#green-box').click();
+        return fetch('/api/hidden-error');
+      });
+      const seen = await waitUntil(async () => {
+        const r = parseToolJson(await callTool(origin, 'get_page_context', { pageId: pid }));
+        return r.counts.failedRequests === failedBefore + 1 ? r : null;
+      });
+      await page.unroute('**/api/hidden-error'); // a route turns the HTTP cache off, which the timing below depends on
+      assert.ok(seen.recentActions.length > 0);
+      for (const action of seen.recentActions) assert.deepEqual(Object.keys(action).filter((k) => !['at', 'type', 'target', 'by'].includes(k)), []);
+
       // HiDPI 2x capture_screenshot of #green-box -> exact green pixel & 2x dimensions
       const shot = await callTool(origin, 'capture_screenshot', { pageId: pid, target: 'element', selector: '#green-box' });
       assert.equal(shot.isError, undefined);

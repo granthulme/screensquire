@@ -88,7 +88,44 @@ const ROUTES = {
     setTimeout(() => res.end('{"error":"late boom","api_key":"LeakLate!66"}'), 150);
   },
   '/same-origin.png': (res) => servePng(res),
+  // Errors behind a success status. `n` picks the message, `delay` holds the body back after the headers.
+  '/graphql': async (res) => {
+    const { variables = {} } = await jsonBody(res.req);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.flushHeaders();
+    setTimeout(() => res.end(JSON.stringify({ data: null, errors: [{ message: variables.n === 2 ? 'Out of stock' : 'Insufficient funds' }] })), variables.delay ?? 0);
+  },
+  '/rpc': async (res) => {
+    const { id } = await jsonBody(res.req);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Internal error' } }));
+  },
+  '/api/refuse': async (res) => {
+    await jsonBody(res.req);
+    res.writeHead(422, { 'content-type': 'application/json' });
+    res.end('{"error":"invalid"}');
+  },
+  // The same error in responses that are not looked into.
+  '/odd/text': (res) => res.writeHead(200, { 'content-type': 'text/plain' }).end(HIDDEN_ERROR),
+  '/odd/events': (res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(HIDDEN_ERROR),
+  '/odd/large': (res) => res.writeHead(200, { 'content-type': 'application/json', 'content-length': HIDDEN_ERROR.length + 250_000 }).end(HIDDEN_ERROR + ' '.repeat(250_000)),
+  '/odd/chunked': (res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write(HIDDEN_ERROR);
+    res.end(' '.repeat(250_000));
+  },
+  '/odd/slow': (res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write(HIDDEN_ERROR);
+    setTimeout(() => res.end(' '), 2600);
+  },
 };
+const HIDDEN_ERROR = JSON.stringify({ errors: [{ message: 'Hidden boom' }] });
+async function jsonBody(req) {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  return JSON.parse(raw);
+}
 
 let other; // a second origin, without CORS headers
 let crossOriginCorsHits = 0;
@@ -2746,6 +2783,261 @@ test('a lost connection ends the test of the MCP server', { skip }, async (t) =>
   await page.locator('.sheet .dict-status', { hasText: 'Connection lost. Try again when reconnected.' }).waitFor();
   assert.equal(await run.isEnabled(), true);
   await asked.abort();
+});
+
+// ---------- API errors behind a success status, and instant replay ----------
+const replayBar = (page) => page.locator('.replay-bar');
+const replayButton = (page, name) => replayBar(page).getByRole('button', { name, exact: true });
+async function takeReplay(page) {
+  await tool(page, 'Replay').click();
+  await page.locator('.chip').waitFor();
+  return (await previews(page))[0];
+}
+// Resolves as soon as the headers are in.
+const post = (page, url, body) => page.evaluate(async ([to, data]) => {
+  await fetch(to, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+}, [url, body]);
+const order = (variables = {}) => ({ operationName: 'CreateOrder', query: 'mutation CreateOrder { createOrder { id } }', variables });
+const requestsOf = (context) => context.replay.timeline.filter((e) => e.kind === 'network');
+const actionsOf = (context) => context.replay.timeline.filter((e) => e.kind === 'action');
+// Puts elements above the app, clear of the panel.
+const addToPage = (page, html) => page.evaluate((markup) => {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:absolute;left:10px;top:420px;width:420px;background:#fff';
+  box.innerHTML = markup;
+  document.body.append(box);
+}, html);
+
+test('only small, finished JSON responses are searched for errors, and the app can always read its own', { skip }, async (t) => {
+  const page = await open(t);
+  const opaqueUrl = `http://127.0.0.1:${other.address().port}/opaque`;
+  const read = await page.evaluate(async (opaque) => {
+    const lengths = {};
+    await Promise.all(['text', 'events', 'large', 'chunked', 'slow'].map(async (name) => {
+      lengths[name] = (await (await fetch(`/odd/${name}`)).text()).length;
+    }));
+    return { lengths, opaque: (await fetch(opaque, { mode: 'no-cors' })).type };
+  }, opaqueUrl);
+  const n = HIDDEN_ERROR.length;
+  assert.deepEqual(read, { lengths: { text: n, events: n, large: n + 250_000, chunked: n + 250_000, slow: n + 1 }, opaque: 'opaque' });
+  await post(page, '/graphql', order());
+  await expectBadge(page, '1'); // the only one that is looked into
+  const context = await takeReplay(page);
+  assert.deepEqual(requestsOf(context).filter((e) => e.apiError).map((e) => e.url.replace(origin, '')), ['/graphql']);
+  assert.equal(requestsOf(context).filter((e) => e.url.includes('/odd/')).length, 5);
+  assert.equal(context.replay.counts.apiErrors, 1);
+});
+
+test('a replay taken while a body is still on its way has its error, and the time of the headers', { skip }, async (t) => {
+  const page = await open(t);
+  await page.evaluate((body) => {
+    const replay = [...document.querySelector('[data-screensquire]').shadowRoot.querySelectorAll('.bar .tool-btn')].find((b) => b.textContent.includes('Replay'));
+    return fetch('/graphql', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(() => replay.click());
+  }, order({ delay: 250 }));
+  await page.locator('.chip').waitFor();
+  const [context] = await previews(page);
+  const [request] = requestsOf(context);
+  assert.deepEqual([request.status, request.operationName, request.apiError.kind, request.apiError.message], [200, 'CreateOrder', 'graphql', 'Insufficient funds']);
+  assert.ok(request.ms < 250, `${request.ms} ms, without the wait for the body`);
+  assert.ok(request.endedAtMs - request.startedAtMs < 250);
+  await expectBadge(page, '1');
+  await page.locator('.replay-sum', { hasText: '1 request (1 API error)' }).waitFor();
+});
+
+test('different API errors at one address are different problems, with fetch and with XHR', { skip }, async (t) => {
+  const page = await open(t);
+  await post(page, '/graphql', order({ n: 1 }));
+  await post(page, '/graphql', order({ n: 2 }));
+  await post(page, '/graphql', order({ n: 2 }));
+  await expectBadge(page, '2');
+  await page.evaluate(() => Promise.all(['orders.create', 'orders.list'].map((method, id) => new Promise((r) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/rpc');
+    x.setRequestHeader('content-type', 'application/json');
+    x.addEventListener('loadend', r);
+    x.send(JSON.stringify({ jsonrpc: '2.0', id, method }));
+  }))));
+  await expectBadge(page, '4');
+  await expandTriage(page);
+  assert.equal(await triageRow(page, 'Out of stock').locator('.triage-count').textContent(), '×2');
+  for (const text of ['Insufficient funds', 'orders.create', 'orders.list']) assert.equal(await triageRow(page, text).count(), 1, text);
+});
+
+test('an action names the control a test can find, and never what was typed', { skip }, async (t) => {
+  const page = await open(t);
+  await addToPage(page, `
+    <button data-testid="save-btn" aria-label="Save"><svg id="glyph" width="20" height="20"><rect width="20" height="20"/></svg></button>
+    <main data-testid="page"><p id="details" style="margin:0">Details</p></main>
+    <label for="u">Username</label><input id="u" name="user_login"><input name="email" id="mail">
+    <div id="row" role="option"><input type="checkbox"><span style="display:none">Hidden</span><div>Plan</div><div>Pro</div></div>
+    <div data-testid="editor-card" id="card2" style="padding-left:60px"><div id="draft" contenteditable="true" style="min-height:20px"></div><div role="textbox" id="aria"><span>custom textbox text</span></div></div>`);
+  for (const id of ['#glyph', '#details', '#card button', '#draft', '#aria span']) await page.locator(id).click();
+  await page.locator('#row').click({ position: { x: 100, y: 5 } });
+  await page.locator('#draft').click();
+  await page.keyboard.type('secret draft text');
+  await page.locator('#card2').click({ position: { x: 5, y: 5 } });
+  await page.locator('#u').fill('alice@example.com');
+  await page.locator('#mail').fill('alice@example.com');
+  await page.locator('#login input').fill('typed-password-1');
+  await page.locator('#login input').blur();
+  await post(page, '/api/refuse', { email: 'alice@example.com' });
+
+  // An ordinary screenshot tells of actions as it always has.
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  const [plain] = await previews(page);
+  assert.ok(plain.actions.length > 5);
+  for (const action of plain.actions) assert.deepEqual(Object.keys(action).filter((k) => !['at', 'type', 'target', 'by'].includes(k)), []);
+  assert.ok(plain.actions.some((a) => a.type === 'change' && a.target.includes('"email"')));
+  await page.getByRole('button', { name: 'Remove attachment' }).click();
+
+  const context = await takeReplay(page);
+  const actions = actionsOf(context);
+  const find = (what, match) => {
+    const found = actions.find(match);
+    assert.ok(found, `${what}: ${JSON.stringify(actions.map((a) => [a.type, a.target]))}`);
+    return found.locator;
+  };
+  const save = find('svg', (a) => a.locator?.testId === 'save-btn');
+  assert.deepEqual([save.tag, save.role, save.name], ['button', 'button', 'Save']);
+  const details = find('text', (a) => a.locator?.name === 'Details');
+  assert.deepEqual([details.tag, details.withinTestId, details.testId], ['p', 'page', undefined]);
+  assert.equal(find('shadow', (a) => a.locator?.name === 'Nested').selectorSteps.length, 2);
+  const user = find('label', (a) => a.type === 'change' && a.locator?.fieldName === 'user_login');
+  assert.equal(user.name, 'Username');
+  const mail = find('no label', (a) => a.type === 'change' && a.locator?.fieldName === 'email');
+  assert.equal('name' in mail, false);
+  assert.equal(find('password', (a) => a.type === 'change' && a.locator?.fieldName === 'password').sensitive, true);
+  assert.equal(find('row', (a) => a.locator?.role === 'option').name, 'Plan Pro');
+  find('editor card', (a) => a.locator?.testId === 'editor-card');
+  const refused = requestsOf(context).find((e) => e.status === 422);
+  assert.equal(refused.request, '{"email":"<string:17>"}');
+
+  const { raw } = await send(page);
+  const answer = page.locator('.agent', { hasText: 'Instant replay (' }).last();
+  await answer.waitFor();
+  const told = await answer.textContent();
+  assert.ok(told.includes('[testid=save-btn]') && told.includes('Request shape:'), 'the agent gets the locators and the request');
+  for (const secret of ['secret draft text', 'custom textbox text', 'alice@example.com', 'typed-password-1']) {
+    for (const [where, text] of Object.entries({ context: raw, prompt: told, screenshot: JSON.stringify(plain) })) assert.equal(text.includes(secret), false, `${secret} in the ${where}`);
+  }
+});
+
+test('a replay can show another window, and its buttons write only their own words', { skip }, async (t) => {
+  const page = await open(t);
+  assert.equal(await replayBar(page).isVisible(), false);
+  await page.locator('#off').evaluate((el) => (el.disabled = false));
+  await page.locator('#off').click();
+  await post(page, '/graphql', order());
+  await expectBadge(page, '1');
+  await pause(page, 100);
+  await takeReplay(page);
+  assert.deepEqual(await chipNames(page), ['Replay 60s']);
+  const image = await page.locator('.chip img').getAttribute('src');
+  const pressed = () => replayBar(page).locator('[aria-pressed=true]').allTextContents();
+  assert.deepEqual(await pressed(), ['60s']);
+  for (const [name, ms] of [['15s', 15_000], ['3m', 180_000]]) {
+    await replayButton(page, name).click();
+    assert.deepEqual([await pressed(), await chipNames(page)], [[name], [`Replay ${name}`]]);
+    assert.equal((await previews(page))[0].replay.windowMs, ms);
+  }
+  assert.equal(await page.locator('.chip img').getAttribute('src'), image, 'the picture is not taken again');
+
+  const box = message(page);
+  const fix = /^Find and fix the cause of the issue in the attached instant replay\./;
+  const regression = /^Write a focused regression test for the user flow in the attached instant replay\./;
+  await replayButton(page, 'Fix issue').click();
+  assert.match(await box.inputValue(), fix);
+  await replayButton(page, 'Write regression test').click();
+  const testPrompt = await box.inputValue();
+  assert.match(testPrompt, regression);
+  assert.equal(testPrompt.includes('Find and fix'), false);
+
+  await box.fill('My own words');
+  await replayButton(page, 'Fix issue').click();
+  const both = await box.inputValue();
+  assert.match(both, /^My own words\n\nFind and fix the cause/);
+  await replayButton(page, 'Fix issue').click();
+  assert.equal(await box.inputValue(), both, 'added once');
+  await replayButton(page, 'Write regression test').click();
+  assert.equal(await box.inputValue(), `My own words\n\n${testPrompt}`);
+
+  await page.getByRole('button', { name: 'Remove attachment' }).click();
+  assert.equal(await replayBar(page).isVisible(), false);
+  await box.fill('');
+  await page.keyboard.press('Alt+Shift+KeyY');
+  await replayBar(page).waitFor();
+});
+
+test('a redacted name leaves the timeline of a replay too, and stays out of another window', { skip }, async (t) => {
+  const secret = 'SecretCustomerName';
+  const page = await open(t);
+  await page.evaluate((name) => {
+    const el = document.createElement('button');
+    el.id = 'customer';
+    el.textContent = name;
+    el.style.cssText = 'position:absolute;left:100px;top:500px;width:200px;height:40px';
+    document.body.append(el);
+  }, secret);
+  await page.locator('#customer').click();
+  assert.ok(JSON.stringify((await takeReplay(page)).replay).includes(secret));
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.09, 0.64], [0.31, 0.72]);
+  await finishEditor(page);
+  for (const name of ['60s', '3m']) {
+    await replayButton(page, name).click();
+    const [context] = await previews(page);
+    assert.equal(actionsOf(context).length, 1);
+    assert.equal(context.annotations.tools.redact, 1);
+    assert.equal(JSON.stringify(context).includes(secret), false);
+  }
+  const { raw } = await send(page);
+  assert.equal(raw.includes(secret), false);
+  assert.equal(await replayBar(page).isVisible(), false);
+});
+
+test('a redaction that cannot be matched to the page takes the timeline away until it is undone', { skip }, async (t) => {
+  const page = await open(t, { init: shareMonitor });
+  await logErrors(page, 'Replay boom');
+  await takeReplay(page);
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.1, 0.1], [0.3, 0.3]);
+  await finishEditor(page);
+  await page.locator('.replay-sum', { hasText: 'Timeline removed by redaction' }).waitFor();
+  for (const button of await replayBar(page).getByRole('button').all()) assert.equal(await button.isDisabled(), true);
+  const [context] = await previews(page);
+  assert.equal('replay' in context, false);
+  assert.ok(context.redaction.omitted.includes('replay'));
+  await annotateChip(page);
+  await editorButton(page, 'Clear').click();
+  await finishEditor(page);
+  await page.locator('.replay-sum', { hasText: '1 console error' }).waitFor();
+  for (const button of await replayBar(page).getByRole('button').all()) assert.equal(await button.isDisabled(), false);
+  assert.ok((await previews(page))[0].replay);
+});
+
+for (const colorScheme of ['dark', 'light']) {
+  test(`the replay bar fits a phone in the ${colorScheme} theme`, { skip }, async (t) => {
+    const page = await open(t, { colorScheme, viewport: { width: 390, height: 760 } });
+    await logErrors(page, 'Replay boom');
+    await takeReplay(page);
+    const bar = await replayBar(page).evaluate((el) => ({ inner: el.clientWidth, content: el.scrollWidth, right: el.getBoundingClientRect().right }));
+    assert.ok(bar.content <= bar.inner && bar.right <= 390, JSON.stringify(bar));
+  });
+}
+
+check('a turn with a replay can be compared afterwards', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await logErrors(page, 'Replay boom');
+  await tool(page, 'Replay').click();
+  await page.locator('.chip').waitFor();
+  const card = await sendEdit(page);
+  await cardButton(card, 'Compare').waitFor();
+  await openCompare(page, card);
+  assert.equal(await page.locator('.compare-side img').count(), 2);
+  await closeCompare(page);
 });
 
 describe('checking what a turn did', { skip, concurrency: 4 }, () => {

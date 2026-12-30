@@ -47,6 +47,7 @@ export const WIDGET_FILES = {
   '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
   '/redact.js': new URL('../widget/redact.js', import.meta.url),
+  '/flow.js': new URL('../widget/flow.js', import.meta.url),
   '/modern-screenshot.js': require.resolve('modern-screenshot').replace(/index\.c?js$/, 'index.mjs'),
 };
 const COMPANION = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScreenSquire</title><style>html{color-scheme:light dark}body{margin:0}</style><body><script type="module" src="widget.js" data-companion></script></body></html>`;

@@ -45,9 +45,10 @@ widget/
   git-ui.js         Change cards, inline hunk editor, revert, branch bar, New Branch and Commit sheets (`createGitUi`)
   settings.js       Settings sheet, MCP setup and self-test sheet, help tips (`createSettingsUi`, `createHelpTips`)
   dictation.js      Speech server setup, microphone menu, recording, transcription and text insertion (`createDictationUi`)
-  captures-ui.js    Screen, region, element, clip and paste captures, MCP/user capture slots, checking a turn's result (`createCapturesUi`)
+  captures-ui.js    Screen, region, element, clip, paste and instant replay captures, MCP/user capture slots, checking a turn's result (`createCapturesUi`)
   capture.js        Screen sharing (`getDisplayMedia`), DOM fallback (`modern-screenshot`), region crop, clip recording
-  context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + React/Vue fiber inspection + state collection
+  context.js        Console/network/action recorders + live redacted problem feed (`onProblem`, `getProblems`, `latestProblemId`) + API errors in 2xx JSON responses (`detectJsonApiError`) + safe action locators + `getReplaySnapshot` + React/Vue fiber inspection + state collection
+  flow.js           Instant replay, pure: timeline from the recorded buffers, choosing another window, summary and composer prompts (`buildReplayTimeline`, `resliceReplayContext`, `buildRegressionTestPrompt`)
   triage.js         Runtime problem grouping (`problemSignature`, `createProblemStore`), FAB error badge + diagnostics strip with "Attach & fix" (`createTriage`)
   layout.js         Floating/docked panel layout, resize handles and size limits (`attachPanelLayout`, `effectiveDimensions`)
   verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
@@ -57,7 +58,7 @@ widget/
   picker.js         Element picker: numbered pins with notes, one or many per pick, wheel scrolling through its shield (`pickElement`, `deepElementAt`, `isOnScreen`)
   prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
   annotate.js       Annotation editor: box, arrow, pen, numbered callouts, Solid/Blur redaction (`annotateImage`, `applyRedactionsToImage`)
-  redact.js         Secret redaction, bounded serialization (`toPlain`, `redactText`) and cleaning the context of redacted captures (`scrubRedactedContext`)
+  redact.js         Secret redaction, bounded serialization (`toPlain`, `redactText`) and cleaning the context of redacted captures (`scrubRedactedContext`, `buildRedactedContext`)
   mark.jpeg         256×256 circular-cropped button artwork
   mark.svg          Legacy placeholder SVG
 test/
@@ -79,6 +80,10 @@ test/
   - Dictation cleanup runs `askOnce` inside an empty temp directory with `onTool: 'abort'` and validates output against prompt-injection/answering heuristics in `src/dictation.js`.
   - Source resolution (`src/sourcemap.js`) never uses the network: remote `sourceMappingURL`s are ignored, and `http(s)` frames only count from the page's origin or Vite's own. Every path must be inside `cwd` after `realpathSync`, and secret files are refused by both the requested and the real path.
   - `source`, `mappedDetail` and `mappedText` in a capture are written by the hub only. Whatever the page sent under those names is stripped first (`stripEnrichedSources`), so no home folder ends up in them.
+  - The same goes for `actions` and `replay.timeline`, also for `correlated`. Of a replay only the last 15 actions with a source and the last 8 stacks are resolved.
+  - Typed values are never recorded: labels and locators skip form fields, editors and ARIA text fields (`safeVisibleText`), and a request preview has the shape of a body only (`toShapePreview`), on failed requests only.
+  - Responses with a 2xx status are read from a clone, only if they are JSON, for at most 200 KB and 2 s. The first `done()` of a request sets its time; a later one only adds what the body revealed.
+  - `replayRaw` and `replayWindowMs` stay on the draft and are never sent. Another window is always built from `replayRaw` and `baseContext`, with the redactions applied again.
   - A line number is only reported if a source map, framework metadata or an identical file on disk proves it; otherwise only the file is.
   - Live-Page MCP (`src/mcp.js`, `src/mcp-stdio.js`, `widget/mcp.js`): user policy lives in `~/.config/screensquire/mcp.json` (mode `0600`, failing closed to `Off` if damaged, immune to `preferences.json` resets); project/plugin `mcp` options can only restrict (intersect) user access. `POST <base>/mcp` requires `allowed(req)` + timing-safe Bearer token; `screensquire mcp` restricts `--url` to loopback by default and strips `SCREENSQUIRE_TOKEN`/`SCREENSQUIRE_TOKEN_FILE` from spawned ACP agents; presence-only sockets stay isolated from chat broadcasts and spawn zero agents; `interact_element` blocks `[data-screensquire]`, password values, and cross-origin/`target="_blank"`/`/__screensquire/` links/forms; `navigate_page` is strictly same-origin `http(s)` outside hub routes with Navigation API `canGoBack`/`canGoForward` gating; all MCP responses sanitize keys and values via `sanitizeText` and drop `selectorSteps` rather than emitting corrupted selectors.
   - Dev proxy (`src/proxy.js`): targets are loopback only unless `allowRemoteTarget`; `Host` (and `Origin` on upgrades) is checked before anything is forwarded, against DNS rebinding; `x-screensquire-proxy` and a check of its own port stop loops; TLS certificates are always verified; a refused upgrade closes the connection.

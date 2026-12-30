@@ -21,6 +21,7 @@ export const RECORDER_CONSOLE_CAP = 4000; // and a console entry's `text`
 const MAX_STACK_INPUT_CHARS = 4000;
 const MAX_MAPPED_OUTPUT_CHARS = 2000;
 const MAX_ELEMENTS_TO_RESOLVE = 30;
+const MAX_REPLAY_ACTIONS_TO_RESOLVE = 15;
 const MAX_CANDIDATE_FRAMES = 6;
 const KNOWN_FRAMEWORKS = new Set(['react', 'vue', 'svelte', 'astro']);
 const SOURCE_CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts', '.vue', '.svelte', '.astro', '.css', '.scss', '.less', '.html']);
@@ -96,6 +97,10 @@ export function stripEnrichedSources(context) {
   if (Array.isArray(out.elements)) out.elements = out.elements.map((x) => without(x, 'source'));
   if (Array.isArray(out.triageProblems)) out.triageProblems = out.triageProblems.map((x) => without(x, 'source', 'mappedDetail'));
   if (Array.isArray(out.console)) out.console = out.console.map((x) => without(x, 'source', 'mappedText'));
+  if (Array.isArray(out.actions)) out.actions = out.actions.map((x) => without(x, 'source'));
+  if (isObject(out.replay) && Array.isArray(out.replay.timeline)) {
+    out.replay = { ...out.replay, timeline: out.replay.timeline.map((x) => without(x, 'source', 'mappedDetail', 'mappedText', 'correlated')) };
+  }
   return out;
 }
 
@@ -612,22 +617,26 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
       if (primary) item.source = primary;
       if (mapped) item[field] = mapped;
     };
+    const redacted = context.annotations?.tools?.redact > 0;
+    // Puts the hub's own record of a server error in place of what the page says. Says whether there is one.
+    const takeServerRecord = (p) => {
+      if (p.kind !== 'server' || typeof p.hubInstanceId !== 'string' || !Number.isInteger(p.serverId)) return false;
+      const auth = lookupServerError?.(p.hubInstanceId, p.serverId);
+      if (!auth) return false;
+      if (auth.source) p.source = auth.source;
+      p.latestAt = auth.at;
+      if (redacted) return true; // the page has taken out what the user covered, and the hub's texts would bring it back
+      Object.assign(p, { summary: auth.summary, detail: auth.detail });
+      if (auth.mappedDetail) p.mappedDetail = auth.mappedDetail;
+      if (auth.correlated) p.correlated = auth.correlated;
+      return true;
+    };
     if (Array.isArray(out.triageProblems)) {
-      const redacted = context.annotations?.tools?.redact > 0;
       const known = new Set();
       for (const p of out.triageProblems) {
         if (!isObject(p)) continue;
         delete p.correlated; // only the hub knows
-        if (p.kind !== 'server' || typeof p.hubInstanceId !== 'string' || !Number.isInteger(p.serverId)) continue;
-        const auth = lookupServerError?.(p.hubInstanceId, p.serverId);
-        if (!auth) continue;
-        known.add(p);
-        if (auth.source) p.source = auth.source;
-        p.latestAt = auth.at;
-        if (redacted) continue; // the page has taken out what the user covered, and the hub's texts would bring it back
-        Object.assign(p, { summary: auth.summary, detail: auth.detail });
-        if (auth.mappedDetail) p.mappedDetail = auth.mappedDetail;
-        if (auth.correlated) p.correlated = auth.correlated;
+        if (takeServerRecord(p)) known.add(p);
       }
       for (const p of out.triageProblems.filter((x) => !known.has(x) && typeof x?.detail === 'string' && x.kind !== 'network' && x.kind !== 'resource').slice(0, 10)) {
         enrichText(p, p.detail, RECORDER_DETAIL_CAP, 'mappedDetail');
@@ -635,6 +644,18 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
     }
     if (Array.isArray(out.console)) {
       for (const x of out.console.filter((e) => e?.level === 'error' && typeof e.text === 'string').slice(-8)) enrichText(x, x.text, RECORDER_CONSOLE_CAP, 'mappedText');
+    }
+    if (isObject(out.replay) && Array.isArray(out.replay.timeline)) {
+      const { timeline } = out.replay;
+      // The latest ones, which are those nearest to the problem.
+      timeline.map((ev, i) => [ev, context.replay.timeline[i]]).filter(([ev, raw]) => ev?.kind === 'action' && raw.source).slice(-MAX_REPLAY_ACTIONS_TO_RESOLVE)
+        .forEach(([ev, raw]) => enrich(ev, raw));
+      for (const ev of timeline) if (isObject(ev)) takeServerRecord(ev);
+      const isStack = (ev) => (ev?.kind === 'console' && ev.level === 'error' && typeof ev.text === 'string') || (['exception', 'rejection'].includes(ev?.kind) && typeof ev.detail === 'string');
+      for (const ev of timeline.filter(isStack).slice(-8)) {
+        if (ev.kind === 'console') enrichText(ev, ev.text, RECORDER_CONSOLE_CAP, 'mappedText');
+        else enrichText(ev, ev.detail, RECORDER_DETAIL_CAP, 'mappedDetail');
+      }
     }
     return out;
   }

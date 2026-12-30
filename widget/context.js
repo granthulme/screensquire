@@ -1,12 +1,13 @@
 // Records what the app does and describes what is on screen. Everything returned here is already redacted.
 import { REDACTED, SECRET_KEY, redactText, toPlain } from './redact.js';
-import { parseStackFrames } from './stack.js';
+import { normalizeText, parseStackFrames } from './stack.js';
 
 export { parseStackFrames };
 
 const logs = [];
 const requests = [];
 const actions = [];
+const MAX_ACTIONS = 80;
 const push = (list, item, max) => {
   list.push(item);
   if (list.length > max) list.shift();
@@ -47,7 +48,7 @@ function notify(entry, meta) {
 }
 // Every string in `fields` is already redacted.
 function emitProblem(fields) {
-  const entry = { id: ++problemSeq, at: now(), ...fields };
+  const entry = { id: ++problemSeq, ...fields, at: fields.at ?? now(), atMs: fields.atMs ?? Date.now() };
   push(problems, entry, 100);
   notify(entry, {});
   return entry;
@@ -126,7 +127,7 @@ function checkNavigation({ by = null } = {}) {
   lastUrl = location.href;
   if (typeof document !== 'undefined') lastTitle = document.title;
   const redactedUrl = redactText(lastUrl);
-  if (urlChanged) push(actions, { at: now(), type: 'navigate', target: redactedUrl, ...(by && { by }) }, 40);
+  if (urlChanged) push(actions, { at: now(), atMs: Date.now(), type: 'navigate', target: redactedUrl, ...(by && { by }) }, MAX_ACTIONS);
   for (const listener of navigationListeners) {
     try {
       listener({ url: redactedUrl, title: lastTitle, by, urlChanged, titleChanged });
@@ -163,7 +164,7 @@ export function startRecording({ ignorePrefix = null } = {}) {
           const p = toPlain(a, { depth: 4, items: 40, nodes: 500 });
           return typeof p === 'string' ? p : JSON.stringify(p);
         }).join(' ');
-        push(logs, { at: now(), level, text: text.slice(0, 4000) }, 200);
+        push(logs, { at: now(), atMs: Date.now(), level, text: text.slice(0, 4000) }, 200);
         if (level === 'error') emitProblem({ kind: 'console', summary: firstLine(text), detail: text.slice(0, 2000) });
       } catch {
         // recording must never break the app's own logging
@@ -176,13 +177,13 @@ export function startRecording({ ignorePrefix = null } = {}) {
     if (failed) {
       const url = redactText(String(failed));
       const text = `Failed to load ${url}`;
-      push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+      push(logs, { at: now(), atMs: Date.now(), level: 'error', text: text.slice(0, 4000) }, 200);
       emitProblem({ kind: 'resource', url, summary: firstLine(text), detail: text.slice(0, 2000) });
       return;
     }
     const { error } = e;
     const text = error && typeof error === 'object' && ('stack' in error || 'message' in error) ? errorText(error) : redactText(String(e.message || 'Uncaught error'));
-    push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+    push(logs, { at: now(), atMs: Date.now(), level: 'error', text: text.slice(0, 4000) }, 200);
     if (!IGNORED_WINDOW_ERROR.test(String(e.message ?? ''))) emitProblem({ kind: 'exception', summary: firstLine(text), detail: text.slice(0, 2000) });
   }, true);
   addEventListener('unhandledrejection', (e) => {
@@ -193,15 +194,40 @@ export function startRecording({ ignorePrefix = null } = {}) {
       reason = typeof p === 'string' ? p : JSON.stringify(p);
     }
     const text = redactText(`Unhandled rejection: ${reason}`);
-    push(logs, { at: now(), level: 'error', text: text.slice(0, 4000) }, 200);
+    push(logs, { at: now(), atMs: Date.now(), level: 'error', text: text.slice(0, 4000) }, 200);
     if (!isAbortError(e.reason)) emitProblem({ kind: 'rejection', summary: firstLine(text), detail: text.slice(0, 2000) });
   });
 
   const track = (method, url) => {
-    const entry = { at: now(), method: method.toUpperCase(), url: redactText(String(url)), status: null };
+    const entry = { at: now(), atMs: Date.now(), method: method.toUpperCase(), url: redactText(String(url)), status: null };
     const began = performance.now();
+    let finished = false;
     push(requests, entry, 100);
-    return { entry, done: (result) => Object.assign(entry, { ms: Math.round(performance.now() - began) }, result) };
+    // Only the first call sets the time: what a body says is known later than the request ended.
+    const done = (result) => {
+      if (!finished) Object.assign(entry, { ms: Math.round(performance.now() - began), endedAtMs: Date.now() });
+      finished = true;
+      return Object.assign(entry, result);
+    };
+    return { entry, done };
+  };
+  const requestOf = (reqMeta) => (reqMeta?.preview ? { request: reqMeta.preview } : null); // for failed requests only
+  // A request that went through, although its body says that it failed.
+  const reportApiError = (redacted, { entry, done, reqMeta }) => {
+    const hit = detectJsonApiError(redacted);
+    if (!hit) return;
+    const { method, url, status } = entry;
+    const operationName = entry.operationName ?? reqMeta?.batchOpsById.get(hit.rpcId) ?? reqMeta?.batchOpsByIndex.get(hit.batchIndex);
+    const response = JSON.stringify(redacted).slice(0, 2000);
+    done({ apiError: hit, ...(operationName && { operationName }), response, ...requestOf(reqMeta) });
+    const start = `${method} ${url}${operationName ? ` (${operationName})` : ''} -> ${status}`;
+    const count = hit.count > 1 || hit.countTruncated ? ` (${hit.count}${hit.countTruncated ? '+' : ''} errors)` : '';
+    emitProblem({
+      kind: 'network', atMs: entry.endedAtMs ?? entry.atMs, method, url, status, apiError: true, apiErrorKind: hit.kind, apiErrorKey: apiErrorKeyOf(hit, operationName),
+      ...(operationName && { operationName }),
+      summary: firstLine(`${start} (${hit.kind}: ${hit.message})${count}`),
+      detail: `${start} (${hit.kind})${count}\n${response}`.slice(0, 2000),
+    });
   };
   const realFetch = window.fetch;
   window.fetch = async function (input, init) {
@@ -213,24 +239,28 @@ export function startRecording({ ignorePrefix = null } = {}) {
     if (isOwnRequest(url, ignorePrefix)) return realFetch.call(this, input, init);
     const { entry, done } = track(init?.method ?? input?.method ?? 'GET', url);
     const { method } = entry;
+    const reqMeta = extractRequestMeta(init?.body, contentTypeOf(init?.headers));
+    if (reqMeta?.operationName) entry.operationName = reqMeta.operationName;
     try {
       const res = await realFetch.call(this, input, init);
-      done({ status: res.status });
+      done({ status: res.status, ...(res.status >= 400 && requestOf(reqMeta)) });
       if (res.status >= 400) {
         const text = `${method} ${entry.url} -> ${res.status}`;
         const prob = emitProblem({ kind: 'network', method, url: entry.url, status: res.status, summary: firstLine(text), detail: text.slice(0, 2000) });
-        res.clone().text().then((t) => {
+        trackInspection(res.clone().text().then((t) => {
           const body = bodyText(t);
           if (!body) return;
           done({ status: res.status, response: body });
           prob.detail = `${text}\n${body}`.slice(0, 2000);
           notify(prob, { updated: true });
-        }).catch(() => {});
+        }));
+      } else if (canInspectResponse(res)) {
+        trackInspection(readBoundedResponseText(res).then((t) => t && reportApiError(toPlain(JSON.parse(t), PLAIN_INSPECT_OPTS), { entry, done, reqMeta })));
       }
       return res;
     } catch (err) {
       const error = redactText(String(err));
-      done({ error });
+      done({ error, ...requestOf(reqMeta) });
       const signal = init?.signal ?? (typeof Request !== 'undefined' && input instanceof Request ? input.signal : input?.signal);
       const isTimeout = err?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError';
       if (isTimeout || !(isAbortError(err) || signal?.aborted)) {
@@ -253,6 +283,8 @@ export function startRecording({ ignorePrefix = null } = {}) {
     const [method, url] = meta.get(this) ?? ['GET', ''];
     if (isOwnRequest(url, ignorePrefix)) return send.call(this, body);
     const { entry, done } = track(method, url);
+    const reqMeta = extractRequestMeta(body);
+    if (reqMeta?.operationName) entry.operationName = reqMeta.operationName;
     let aborted = false;
     this.addEventListener('abort', () => {
       aborted = true;
@@ -260,8 +292,17 @@ export function startRecording({ ignorePrefix = null } = {}) {
     this.addEventListener('loadend', () => {
       const { status } = this;
       const response = status >= 400 && ['', 'text'].includes(this.responseType) ? bodyText(this.responseText) : null;
-      done(status ? { status, ...(response !== null && { response }) } : { error: 'Request failed' });
-      if (aborted || (status && status < 400)) return;
+      done({ ...(status ? { status, ...(response !== null && { response }) } : { error: 'Request failed' }), ...((!status || status >= 400) && requestOf(reqMeta)) });
+      if (aborted) return;
+      if (status >= 200 && status < 300) {
+        try {
+          const redacted = plainXhrBody(this);
+          if (redacted) reportApiError(redacted, { entry, done, reqMeta });
+        } catch {
+          // not JSON after all
+        }
+      }
+      if (status && status < 400) return;
       const text = `${entry.method} ${entry.url} -> ${status || 'Request failed'}`;
       emitProblem({
         kind: 'network', method: entry.method, url: entry.url, status: status || null, error: status ? undefined : 'Request failed',
@@ -272,9 +313,14 @@ export function startRecording({ ignorePrefix = null } = {}) {
   };
 
   const note = (type) => (e) => {
-    if (!inWidget(e) && e.target instanceof Element) {
-      push(actions, { at: now(), type, target: describe(e.target), ...(agentActionDepth > 0 && { by: 'agent' }) }, 40);
-    }
+    if (inWidget(e)) return;
+    const el = resolveActionElement(e, type);
+    if (!el) return;
+    const locator = extractActionLocator(el, type);
+    const source = extractElementSource(el);
+    push(actions, {
+      at: now(), atMs: Date.now(), type, target: describe(el), ...(agentActionDepth > 0 && { by: 'agent' }), ...(locator && { locator }), ...(source && { source }),
+    }, MAX_ACTIONS);
   };
   addEventListener('click', note('click'), true);
   addEventListener('change', note('change'), true); // which field, never its value
@@ -285,6 +331,222 @@ export function startRecording({ ignorePrefix = null } = {}) {
   addEventListener('popstate', pollNav);
   addEventListener('hashchange', pollNav);
   setInterval(pollNav, 500);
+}
+
+// ---------- errors inside a successful response, and what a request asked for ----------
+const MAX_INSPECT_JSON_BYTES = 200_000;
+const MAX_INSPECT_READ_MS = 2000; // a slow or endless body is given up
+const MAX_REQUEST_PREVIEW_CHARS = 500;
+const MAX_OPERATION_NAME_CHARS = 80;
+const MAX_API_MESSAGE_CHARS = 160;
+const JSON_CONTENT_TYPE = /^application\/(?:[\w.+-]+\+)?json\b/i;
+const SAFE_PREVIEW_KEY = /^[A-Za-z_$][\w$.-]{0,63}$/;
+const MORE_ITEMS = /^… \d+ more$/; // how toPlain() ends a list it has cut
+const PLAIN_INSPECT_OPTS = { depth: 5, items: 30, text: 500, nodes: 400 }; // deep enough for extensions.code in a GraphQL batch
+
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const isText = (v) => typeof v === 'string' && v.trim() !== '';
+const isCode = (v) => isText(v) || Number.isFinite(v);
+const withoutMarker = (list) => {
+  const truncated = MORE_ITEMS.test(list.at(-1));
+  return { items: truncated ? list.slice(0, -1) : list, truncated };
+};
+const countOf = (count, truncated) => ({ ...((count > 1 || truncated) && { count }), ...(truncated && { countTruncated: true }) });
+
+// { message, code? } of a string or an object with a message or a code, or null.
+function describeApiError(v) {
+  if (isText(v)) return { message: v.trim().slice(0, MAX_API_MESSAGE_CHARS) };
+  if (!isPlainObject(v) || !(isText(v.message) || isCode(v.code))) return null;
+  const message = isText(v.message) ? v.message.trim() : `Error ${v.code}`;
+  return { message: message.slice(0, MAX_API_MESSAGE_CHARS), ...(isCode(v.code) && { code: v.code }) };
+}
+function describeApiErrors(list) {
+  const { items, truncated } = withoutMarker(list);
+  const found = items.map(describeApiError).filter(Boolean);
+  return found.length ? { ...found[0], ...countOf(found.length, truncated) } : null;
+}
+function graphqlError(obj) {
+  if (!Array.isArray(obj.errors)) return null;
+  const { items, truncated } = withoutMarker(obj.errors);
+  const valid = items.filter((e) => isText(e) || (isPlainObject(e) && isText(e.message)));
+  if (!valid.length) return null;
+  const [first] = valid;
+  const code = first.extensions?.code;
+  return { kind: 'graphql', message: (first.message ?? first).trim().slice(0, MAX_API_MESSAGE_CHARS), ...(isCode(code) && { code }), ...countOf(valid.length, truncated) };
+}
+function jsonRpcError(obj) {
+  const error = obj.jsonrpc === '2.0' ? describeApiError(obj.error) : null;
+  return error && { kind: 'jsonrpc', ...error, ...(isCode(obj.id) && { rpcId: obj.id }) };
+}
+
+// The error that a JSON body reports although the request succeeded, or null. `redacted` comes from toPlain().
+export function detectJsonApiError(redacted) {
+  if (Array.isArray(redacted)) {
+    const { items, truncated } = withoutMarker(redacted);
+    const failing = items.flatMap((item, batchIndex) => {
+      const hit = isPlainObject(item) ? graphqlError(item) ?? jsonRpcError(item) : null;
+      return hit ? [{ ...hit, batchIndex, ...(isCode(item.id) && { rpcId: item.id }) }] : [];
+    });
+    if (!failing.length) return null;
+    const { count: _, countTruncated: __, ...first } = failing[0]; // the count is that of the batch
+    return { ...first, ...countOf(failing.length, truncated) };
+  }
+  if (!isPlainObject(redacted)) return null;
+  const known = graphqlError(redacted) ?? jsonRpcError(redacted);
+  if (known) return known;
+  const { ok, success, error, message, detail, errors, data, result } = redacted;
+  if (ok === false || success === false) {
+    const found = describeApiError(error) ?? describeApiError(message) ?? describeApiError(detail) ?? (Array.isArray(errors) ? describeApiErrors(errors) : describeApiError(errors));
+    if (found) return { kind: 'envelope', ...found, ...(found.code === undefined && isCode(redacted.code) && { code: redacted.code }) };
+  }
+  const saysNone = typeof error === 'string' && /^(?:none|null|false)$/i.test(error.trim());
+  if (data === undefined && result === undefined && Object.keys(redacted).length <= 5 && !saysNone) {
+    const found = describeApiError(error);
+    if (found) return { kind: 'envelope', ...found };
+  }
+  return null;
+}
+// Tells different errors of one endpoint apart.
+export const apiErrorKeyOf = ({ kind, code, message }, operationName) =>
+  [kind, operationName ? normalizeText(operationName, 80) : '', code != null ? normalizeText(String(code), 40) : '', normalizeText(message, 80)].join(':');
+
+// What a request body looks like, without anything the user typed: no texts, no numbers, and only keys that are identifiers.
+export function toShapePreview(value, { depth = 3, items = 20, nodes = 200 } = {}) {
+  let left = nodes;
+  const walk = (v, d) => {
+    if (v === null || typeof v === 'boolean') return v;
+    if (typeof v === 'number') return '<number>';
+    if (typeof v === 'string') return `<string:${v.length}>`;
+    if (typeof v !== 'object') return `<${typeof v}>`;
+    if (left-- <= 0) return '[truncated]';
+    if (d <= 0) return Array.isArray(v) ? `[array of ${v.length}]` : '[object]';
+    if (Array.isArray(v)) {
+      const { items: list, truncated } = withoutMarker(v);
+      const out = list.slice(0, items).map((x) => walk(x, d - 1));
+      if (truncated) out.push(v.at(-1));
+      else if (list.length > items) out.push(`… ${list.length - items} more`);
+      return out;
+    }
+    const out = {};
+    const isOperation = 'variables' in v || 'operationName' in v;
+    // One more than the limit: toPlain() adds a key that counts those it left out.
+    for (const [k, inner] of Object.entries(v).slice(0, items + 1)) {
+      if (k === '…' && /^\d+ more keys$/.test(inner)) {
+        out[k] = inner;
+        continue;
+      }
+      const base = SAFE_PREVIEW_KEY.test(k) ? k : `<key:${k.length}>`;
+      let name = base;
+      for (let n = 2; Object.hasOwn(out, name); n++) name = `${base}#${n}`;
+      if (SECRET_KEY.test(k)) out[name] = REDACTED;
+      else if (k === 'query' && typeof inner === 'string' && (isOperation || /^\s*(?:query|mutation|subscription|\{)/.test(inner))) out[name] = `<graphql:${inner.length}>`;
+      else out[name] = walk(inner, d - 1);
+    }
+    return out;
+  };
+  return walk(value, depth);
+}
+
+function operationOf(item) {
+  if (!isPlainObject(item)) return null;
+  if (item.jsonrpc === '2.0' && isText(item.method)) return redactText(item.method.trim()).slice(0, MAX_OPERATION_NAME_CHARS);
+  const name = typeof item.operationName === 'string' ? item.operationName.trim() : '';
+  const found = /^[A-Za-z_]\w*$/.test(name) ? name : typeof item.query === 'string' ? /^\s*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/.exec(item.query)?.[1] : null;
+  return found ? found.slice(0, MAX_OPERATION_NAME_CHARS) : null;
+}
+// { operationName, batchOpsById, batchOpsByIndex, preview } of a JSON body, or null. Any other kind of body is never read.
+export function extractRequestMeta(rawBody, contentType = null) {
+  if (typeof rawBody !== 'string' || !rawBody || rawBody.length > MAX_INSPECT_JSON_BYTES) return null;
+  if (!JSON_CONTENT_TYPE.test(contentType ?? '') && !/^\s*[{[]/.test(rawBody)) return null;
+  try {
+    const redacted = toPlain(JSON.parse(rawBody), { depth: 4, items: 20, text: 200, nodes: 200 });
+    const batchOpsById = new Map();
+    const batchOpsByIndex = new Map();
+    let operationName = null;
+    if (Array.isArray(redacted)) {
+      const { items, truncated } = withoutMarker(redacted);
+      items.forEach((item, i) => {
+        const name = operationOf(item);
+        if (!name) return;
+        batchOpsByIndex.set(i, name);
+        if (item.jsonrpc === '2.0' && isCode(item.id)) batchOpsById.set(item.id, name);
+      });
+      const names = new Set(batchOpsByIndex.values());
+      if (!truncated && names.size === 1 && batchOpsByIndex.size === items.length) [operationName] = names;
+    } else operationName = operationOf(redacted);
+    return { operationName, batchOpsById, batchOpsByIndex, preview: JSON.stringify(toShapePreview(redacted)).slice(0, MAX_REQUEST_PREVIEW_CHARS) };
+  } catch {
+    return null; // not JSON
+  }
+}
+function contentTypeOf(headers) {
+  try {
+    return headers ? new Headers(headers).get('content-type') : null;
+  } catch {
+    return null; // fetch() will say what is wrong with them
+  }
+}
+
+const isSmallJson = (type, length) => JSON_CONTENT_TYPE.test(type ?? '') && (length == null || (Number(length) >= 0 && Number(length) <= MAX_INSPECT_JSON_BYTES));
+const canInspectResponse = (res) => res.status >= 200 && res.status < 300 && res.type !== 'opaque' && res.type !== 'opaqueredirect' && !res.bodyUsed
+  && isSmallJson(res.headers?.get?.('content-type'), res.headers?.get?.('content-length'));
+
+// Reads a copy, so that the app can still read the response itself. Null when there is too much of it, or it takes too long.
+async function readBoundedResponseText(res) {
+  let cloned;
+  try {
+    cloned = res.clone();
+  } catch {
+    return null;
+  }
+  if (!cloned.body?.getReader) {
+    const text = await cloned.text();
+    return text.length > MAX_INSPECT_JSON_BYTES ? null : text;
+  }
+  const reader = cloned.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    reader.cancel().catch(() => {});
+  };
+  const timer = setTimeout(stop, MAX_INSPECT_READ_MS);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (stopped) return null;
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > MAX_INSPECT_JSON_BYTES) {
+        stop();
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// The redacted JSON body of a finished XMLHttpRequest, or null.
+function plainXhrBody(xhr) {
+  const type = xhr.getResponseHeader('content-type');
+  if (!JSON_CONTENT_TYPE.test(type ?? '') || !isSmallJson(type, xhr.getResponseHeader('content-length'))) return null;
+  if (xhr.responseType === 'json') return xhr.response && typeof xhr.response === 'object' ? toPlain(xhr.response, PLAIN_INSPECT_OPTS) : null;
+  if (xhr.responseType !== '' && xhr.responseType !== 'text') return null;
+  const text = xhr.responseText;
+  return typeof text === 'string' && text && text.length <= MAX_INSPECT_JSON_BYTES ? toPlain(JSON.parse(text), PLAIN_INSPECT_OPTS) : null;
+}
+
+const pendingInspections = new Set(); // response bodies that are being read
+function trackInspection(reading) {
+  const settled = reading.catch(() => {}).finally(() => pendingInspections.delete(settled));
+  pendingInspections.add(settled);
+}
+export async function waitForPendingInspections(timeoutMs = 300) {
+  if (!pendingInspections.size) return;
+  await Promise.race([Promise.allSettled([...pendingInspections]), new Promise((r) => setTimeout(r, timeoutMs))]);
 }
 
 export function bodyText(t) {
@@ -302,11 +564,116 @@ const describe = (el) => {
   return selector(el) + (text ? ` "${text}"` : '');
 };
 
+// Parent in the composed tree, the path a click event takes: through slots and out of open shadow roots.
+export function composedParent(n) {
+  return n.assignedSlot ?? n.parentElement ?? (n.parentNode instanceof ShadowRoot ? n.parentNode.host : null);
+}
+const isPageRoot = (n) => n === document.body || n === document.documentElement;
+
+// What the user has typed is never read, whether it is in a form control, an editor or an ARIA text field.
+const TEXT_CONTROL_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="searchbox"], [role="combobox"]';
+const MAX_GATHERED_TEXT = 140; // label() keeps 120
+const isOwnTextControl = (n) => n instanceof Element
+  && (n.matches('input, textarea, select') || n.isContentEditable === true || TEXT_CONTROL_ROLES.has((n.getAttribute('role') ?? '').trim().toLowerCase()));
+function isTextControl(el) {
+  for (let n = el; n && !isPageRoot(n); n = composedParent(n)) if (isOwnTextControl(n)) return true;
+  return false;
+}
+function isHiddenNode(el) {
+  if (typeof el.checkVisibility === 'function') return !el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  return el.hidden || el.getAttribute('aria-hidden') === 'true';
+}
+// The text an element shows, without that of any text field in it.
+function safeVisibleText(el) {
+  if (isTextControl(el)) return '';
+  if (!el.querySelector(EDITABLE)) return el.innerText ?? el.textContent ?? '';
+  const parts = [];
+  let length = 0;
+  const gather = (node) => {
+    for (const child of node.childNodes) {
+      if (length >= MAX_GATHERED_TEXT) return;
+      if (child.nodeType === 3) {
+        const text = child.data.trim();
+        if (!text) continue;
+        parts.push(text);
+        length += text.length + 1;
+      } else if (child instanceof Element && !isOwnTextControl(child) && !child.matches('script, style, [data-screensquire]') && !isHiddenNode(child)) gather(child);
+    }
+  };
+  gather(el);
+  return parts.join(' ');
+}
+// Null, never an empty text, when there is none.
+function ariaLabelledByText(el) {
+  const ids = (el.getAttribute('aria-labelledby') ?? '').split(/\s+/).filter(Boolean);
+  const root = el.getRootNode();
+  const texts = ids.map((id) => root.getElementById?.(id)).filter(Boolean).map((ref) => safeVisibleText(ref).trim()).filter(Boolean);
+  return texts.join(' ') || null;
+}
+const cleanLabel = (text) => redactText(text.trim().replace(/\s+/g, ' ')).slice(0, 120);
+
 function label(el) {
-  const text = el.matches('input, textarea, select')
-    ? el.getAttribute('aria-label') ?? el.name ?? ''
-    : el.getAttribute('aria-label') ?? el.getAttribute('alt') ?? el.innerText ?? '';
-  return redactText(text.trim().replace(/\s+/g, ' ')).slice(0, 120);
+  const own = el.getAttribute('aria-label')?.trim();
+  if (isTextControl(el)) return cleanLabel(own || ariaLabelledByText(el) || (el.matches('input, textarea, select') ? el.name ?? '' : ''));
+  return cleanLabel(own || el.getAttribute('alt')?.trim() || safeVisibleText(el));
+}
+
+// ---------- which element an action was on, and how a test can find it ----------
+const ACTION_TARGETS = `a[href], button, summary, ${EDITABLE}, ${['button', 'link', 'menuitem', 'tab', 'checkbox', 'radio', 'switch', 'option'].map((r) => `[role="${r}"]`).join(', ')}`;
+// The control that was clicked, not the icon in it. Null for anything of ScreenSquire's own.
+function resolveActionElement(e, type) {
+  const raw = e.composedPath?.().find((n) => n instanceof Element) ?? (e.target instanceof Element ? e.target : null);
+  if (!raw || raw.closest('[data-screensquire]')) return null;
+  if (type !== 'click') return raw;
+  for (let n = raw; n && !isPageRoot(n) && !n.matches('[data-screensquire]'); n = composedParent(n)) if (n.matches(ACTION_TARGETS)) return n;
+  return raw;
+}
+
+const INPUT_ROLES = { submit: 'button', button: 'button', reset: 'button', checkbox: 'checkbox', radio: 'radio', text: 'textbox', email: 'textbox', tel: 'textbox', url: 'textbox' };
+const inputTypeOf = (el) => (el.getAttribute('type') || 'text').trim().toLowerCase().slice(0, 30);
+function roleOf(el, tag) {
+  const explicit = el.getAttribute('role')?.trim();
+  if (explicit) return explicit.slice(0, 40);
+  if (tag === 'a') return el.hasAttribute('href') ? 'link' : null;
+  if (tag === 'button') return 'button';
+  if (tag === 'input') return INPUT_ROLES[inputTypeOf(el)] ?? null;
+  if (tag === 'select') return 'combobox';
+  return tag === 'textarea' || el.isContentEditable ? 'textbox' : null;
+}
+// Without any value, and without text from an editor. Null when the element cannot be described.
+function extractActionLocator(el, type) {
+  try {
+    const short = (value) => redactText(value.trim()).slice(0, 80);
+    const tag = el.tagName.toLowerCase();
+    const isField = el.matches('input, textarea, select');
+    const role = roleOf(el, tag);
+    const testId = short(el.getAttribute('data-testid') ?? '');
+    let within = '';
+    for (let n = composedParent(el); n && !testId && !within && !isPageRoot(n); n = composedParent(n)) within = short(n.getAttribute('data-testid') ?? '');
+    // The accessible name only. The `name` attribute is not one, so it is kept apart.
+    const name = cleanLabel(el.getAttribute('aria-label')?.trim() || ariaLabelledByText(el)
+      || (isField ? [...(el.labels ?? [])].map((lbl) => safeVisibleText(lbl).trim()).filter(Boolean).join(' ') : '')
+      || (isTextControl(el) ? '' : el.getAttribute('alt')?.trim() || safeVisibleText(el)));
+    const fieldName = isField ? short(el.getAttribute('name') ?? '') : '';
+    const { selectorSteps } = verifyElementPath(el);
+    const isSecretStep = selectorSteps?.some((step) => redactText(step) !== step); // a changed selector finds nothing
+    const sensitive = isSensitiveControl(el);
+    return {
+      tag,
+      ...(role && { role }),
+      ...(name && { name }),
+      ...(fieldName && { fieldName }),
+      ...(testId && { testId }),
+      ...(within && { withinTestId: within }),
+      ...(selectorSteps?.length && !isSecretStep && { selectorSteps }),
+      ...(tag === 'input' && { inputType: inputTypeOf(el) }),
+      ...(type === 'change' && !sensitive && tag === 'input' && /^(?:checkbox|radio)$/.test(inputTypeOf(el)) && { checked: Boolean(el.checked) }),
+      ...(sensitive && { sensitive: true }),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // Up to 5 steps in each tree. An id or test id ends the search in its own tree only: a shadow root's host still follows.
@@ -691,10 +1058,27 @@ export function focusedBox() {
   return r ? [r.x, r.y, r.width, r.height].map(Math.round) : null;
 }
 
+// The recorded buffers as they were at `cutoffMs`, for a replay. Copies: Verify goes by the hub's clock in the kept problems,
+// and here all times are those of the page.
+export function getReplaySnapshot({ cutoffMs = Date.now(), hubClockOffsetMs = 0 } = {}) {
+  const until = (list) => list.filter((x) => (x.atMs ?? Date.parse(x.at)) <= cutoffMs);
+  const copies = (list) => list.map((x) => ({ ...x }));
+  const onPageClock = (p) => (p.kind === 'server' && Number.isFinite(p.atMs) ? { ...p, atMs: p.atMs - hubClockOffsetMs } : { ...p });
+  return {
+    actions: until(copies(actions)),
+    network: until(copies(requests)),
+    console: until(copies(logs)),
+    problems: until(problems.map(onPageClock)),
+    url: redactText(location.href),
+    title: document.title,
+    capturedAtMs: cutoffMs,
+  };
+}
+
 // `region` is a viewport rectangle; null means the whole viewport. `element` is the one the user picked, `box` where it was.
 export async function collect({ region = null, element = null, box = null, since, maxElements, includeSelectorSteps = false } = {}) {
   const view = { x: 0, y: 0, width: innerWidth, height: innerHeight };
-  const recent = (list) => (since ? list.filter((x) => x.at >= since) : list).map((x) => ({ ...x }));
+  const recent = (list) => (since ? list.filter((x) => x.at >= since) : list).map(({ atMs: _, endedAtMs: __, ...x }) => x); // those two are for a replay only
   const active = focusedElement();
   const limit = maxElements === undefined ? (element ? 20 : region ? 80 : 150) : maxElements;
   return {
@@ -713,7 +1097,7 @@ export async function collect({ region = null, element = null, box = null, since
     elements: limit === 0 ? undefined : elementsIn(region ?? view, limit, { includeSelectorSteps }),
     console: recent(logs),
     network: recent(requests),
-    actions: recent(actions),
+    actions: recent(actions).map(({ at, type, target, by }) => ({ at, type, target, ...(by && { by }) })), // the rest is for a replay only
     localStorage: storage(() => localStorage),
     sessionStorage: storage(() => sessionStorage),
   };

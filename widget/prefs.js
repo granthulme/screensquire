@@ -4,6 +4,7 @@ export const ACTIONS = {
   region: 'Region screenshot',
   pick: 'Pick element',
   clip: 'Start or stop a clip',
+  replay: 'Save instant replay',
   dictate: 'Start or stop voice dictation',
   chat: 'Open or close the chat',
 };
@@ -17,7 +18,7 @@ export const DEFAULT_PREFS = {
   theme: 'system',
   send: 'Enter',
   newline: 'Shift+Enter',
-  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
+  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', replay: 'Alt+Shift+KeyY', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
   cleanupModels: {},
   panel: { mode: 'floating', width: 390, height: 600, dockWidth: 440 },
   errorBadge: true, // the badge on the button and the list of runtime problems

@@ -77,7 +77,7 @@ export function pickPrimaryTarget(drafts) {
         containers: (draft.verifyRegionContainers ?? []).map((c) => ({ ...c })),
       };
     }
-    if ((kind === 'screenshot' || kind === 'error triage') && before.beforeImage) return { kind: 'screenshot', ...before };
+    if (['screenshot', 'error triage', 'instant replay'].includes(kind) && before.beforeImage) return { kind: 'screenshot', ...before };
   }
   return null;
 }

@@ -1,8 +1,11 @@
 // Captures and what is checked with them: screenshots, regions, picked elements and clips, and the result of a turn.
 import { applyRedactionsToImage, mapRedactions } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { INTERNAL_FETCH, collect, componentName, focusedBox, getProblems, latestProblemId, onProblem, verifyElementPath } from './context.js';
+import {
+  INTERNAL_FETCH, collect, componentName, focusedBox, getProblems, getReplaySnapshot, latestProblemId, onProblem, verifyElementPath, waitForPendingInspections,
+} from './context.js';
 import { h } from './dom.js';
+import { DEFAULT_REPLAY_WINDOW_MS, buildReplayTimeline, replayChipName } from './flow.js';
 import { deepElementAt, isOnScreen, pickElement } from './picker.js';
 import { MAX_ATTACH_GROUPS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, problemSignature, triageRefsOf } from './triage.js';
 import {
@@ -127,6 +130,25 @@ export function createCapturesUi({
     await prepare();
     const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
     addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({}, matchesPage)) });
+  }
+
+  // What has just happened, from what was recorded all along. The picture is of now.
+  async function shootReplay() {
+    if (companion) return;
+    if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
+    const cutoffMs = Date.now(); // first: what happens during the capture is not part of it
+    const hubClockOffsetMs = getHubNow() - cutoffMs;
+    await prepare();
+    const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
+    await waitForPendingInspections(300); // a response may still turn out to hold an error
+    const replayRaw = getReplaySnapshot({ cutoffMs, hubClockOffsetMs });
+    const replay = buildReplayTimeline({ ...replayRaw, nowMs: replayRaw.capturedAtMs, windowMs: DEFAULT_REPLAY_WINDOW_MS });
+    const data = await dataFor({}, matchesPage);
+    data.context.replay = replay;
+    // The last two stay on the draft, for choosing another window. send() leaves them out.
+    addDraft({
+      kind: 'instant replay', name: replayChipName(replay), images: [toImage(canvas)], thumb: toThumb(canvas), ...data, replayRaw, replayWindowMs: DEFAULT_REPLAY_WINDOW_MS,
+    });
   }
 
   // `groups` are copies of what the list showed, so they do not change while the screenshot is taken.
@@ -861,7 +883,7 @@ export function createCapturesUi({
 
   return {
     enqueueMcpCapture, attempt, hide, contextFor,
-    shoot, attachTriage, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
+    shoot, shootReplay, attachTriage, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
     verifyStore, getVerifyEntry: (chatId, itemId) => verifyStore.get(`${chatId}:${itemId}`), syncVerifyCard,
     seedProblems: (list) => seenSignatures.seed(list), recordProblem: (p) => seenSignatures.record(p),
     clearPendingTurn, stopActiveWatch, trackTurn, claimOrHydrateChanges, hydrateVerifyFromChat, reconcilePendingTurnOnChat, onStatus,

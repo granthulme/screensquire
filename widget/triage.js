@@ -24,7 +24,10 @@ function normalizeUrlForSignature(rawUrl) {
 }
 
 export function problemSignature(p) {
-  if (p.kind === 'network') return `network:${p.method ?? 'GET'}:${p.status ?? p.error ?? 'ERR'}:${normalizeUrlForSignature(p.url)}`;
+  if (p.kind === 'network') {
+    const base = `network:${p.method ?? 'GET'}:${p.status ?? p.error ?? 'ERR'}:${normalizeUrlForSignature(p.url)}`;
+    return p.apiErrorKey ? `${base}:${p.apiErrorKey}` : base; // GraphQL and JSON-RPC have one URL for everything
+  }
   if (p.kind === 'resource') return `resource:${normalizeUrlForSignature(p.url ?? p.summary)}`;
   return `${p.kind}:${normalizeText(p.summary)}`; // of a server error too: its request may only become known later
 }
@@ -72,6 +75,9 @@ export function createProblemStore({ maxGroups = MAX_STORED_GROUPS } = {}) {
         ...(problem.url && { url: problem.url }),
         ...(problem.status != null && { status: problem.status }),
         ...(problem.error && { error: problem.error }),
+        ...(problem.apiError && { apiError: true }),
+        ...(problem.apiErrorKind && { apiErrorKind: problem.apiErrorKind }),
+        ...(problem.operationName && { operationName: problem.operationName }),
         ...(isServer && {
           correlated: problem.correlated ?? null,
           hubInstanceId: problem.hubInstanceId,
@@ -156,8 +162,9 @@ export function buildTriagePrompt(groups) {
 }
 
 export const buildTriageContextEntry = (groups) =>
-  groups.slice(0, MAX_ATTACH_GROUPS).map(({ kind, summary, detail, count, latestAt, method, url, status, error, correlated, serverId, hubInstanceId }) => ({
+  groups.slice(0, MAX_ATTACH_GROUPS).map(({ kind, summary, detail, count, latestAt, method, url, status, error, apiError, apiErrorKind, operationName, correlated, serverId, hubInstanceId }) => ({
     kind, summary, detail, count, latestAt, ...(method && { method }), ...(url && { url }), ...(status != null && { status }), ...(error && { error }),
+    ...(apiError && { apiError: true }), ...(apiErrorKind && { apiErrorKind }), ...(operationName && { operationName }),
     ...(correlated && { correlated }), ...(serverId != null && hubInstanceId && { serverId, hubInstanceId }), // the hub looks the error up by these
   }));
 

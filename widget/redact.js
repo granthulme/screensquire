@@ -167,7 +167,8 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
   const shown = context.region ?? (viewport && { x: 0, y: 0, width: viewport.width, height: viewport.height });
   if (!matchesPage || !viewport || !(shown.width > 0 && shown.height > 0) || !(imageWidth > 0 && imageHeight > 0)) {
     everyElement.forEach(hide);
-    for (const key of ['focused', 'actions', 'title']) delete context[key];
+    if (context.replay !== undefined) omitted.push('replay');
+    for (const key of ['focused', 'actions', 'title', 'replay']) delete context[key];
     omitted.push('actions', 'title');
   } else {
     const [kx, ky] = [shown.width / imageWidth, shown.height / imageHeight];
@@ -202,11 +203,16 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
     };
 
     if (typeof context.focused === 'string' && context.focused !== REDACTED) context.focused = scrub(context.focused);
-    for (const action of context.actions ?? []) {
-      if (typeof action.target !== 'string') continue;
+    const scrubAction = (action) => {
+      if (typeof action.target !== 'string') return;
       // The label can join the texts of several elements, so it goes whatever it says. Going to a page has a URL instead.
       action.target = action.type === 'navigate' ? scrub(action.target) : scrubSelector(action.target.replace(QUOTED_LABEL, ''));
-    }
+    };
+    const scrubRequest = (x) => {
+      scrubFields(x, ['url', 'error', 'response', 'request', 'operationName']);
+      scrubFields(x?.apiError, ['message']);
+    };
+    for (const action of context.actions ?? []) scrubAction(action);
     scrubFields(context, ['title', 'url']);
     for (const el of everyElement) {
       scrubFields(el, ['text', 'note']);
@@ -214,9 +220,40 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
       if (typeof el.selector === 'string') el.selector = scrubSelector(el.selector);
     }
     for (const x of context.console ?? []) scrubFields(x, ['text']);
-    for (const x of context.network ?? []) scrubFields(x, ['url', 'error', 'response']);
-    for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail', 'url', 'error']);
+    for (const x of context.network ?? []) scrubRequest(x);
+    for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail', 'url', 'error', 'operationName']);
+    scrubFields(context.replay, ['startUrl', 'endUrl']);
+    for (const event of context.replay?.timeline ?? []) {
+      if (event.kind === 'action') {
+        scrubAction(event);
+        const { locator } = event;
+        if (!locator) continue;
+        delete locator.name; // can join several texts, like the label
+        scrubFields(locator, ['testId', 'withinTestId', 'fieldName']);
+        if (Array.isArray(locator.selectorSteps)) locator.selectorSteps = locator.selectorSteps.map(scrubSelector);
+      } else if (event.kind === 'network') scrubRequest(event);
+      else if (event.kind === 'console') scrubFields(event, ['text']);
+      else scrubFields(event, ['summary', 'detail', 'mappedDetail', 'url', 'error']);
+    }
   }
   context.redaction = { regions: rects.length, contextScrubbed: true, omitted };
+  return context;
+}
+
+// The context of a draft with its drawings: always made from the original, so that a redaction taken back brings its data
+// back. Without the size of the image nothing can be placed on the page, and scrubRedactedContext() then takes out every text.
+export function buildRedactedContext(baseContext, { annotations = [], imageSize = null, matchesPage = false, focusedBox = null } = {}) {
+  const areas = annotations
+    .filter((s) => s.tool === 'redact')
+    .map(({ points: [[x1, y1], [x2, y2]] }) => [Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1)]);
+  const context = areas.length
+    ? scrubRedactedContext(baseContext, areas, { imageWidth: imageSize?.width ?? 0, imageHeight: imageSize?.height ?? 0, matchesPage, focusedBox })
+    : structuredClone(baseContext ?? {});
+  if (annotations.length) {
+    const tools = {};
+    for (const { tool } of annotations) tools[tool] = (tools[tool] ?? 0) + 1;
+    const callouts = annotations.filter((s) => s.tool === 'callout').map(({ label }, i) => ({ number: i + 1, label: label.trim() }));
+    context.annotations = { count: annotations.length, tools, ...(callouts.length && { callouts }) };
+  }
   return context;
 }

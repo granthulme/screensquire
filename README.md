@@ -201,6 +201,8 @@ Stack traces in **Details** are translated to your source files by Vite's source
 
 Warnings, cancelled requests and ScreenSquire's own requests are not listed. To hide the badge and the list, turn off **Settings → Appearance → Show runtime error badge**. Errors are then still part of the data sent with a capture.
 
+Some APIs report an error in a response with status 200. ScreenSquire finds these in JSON responses of up to 200 KB: GraphQL `errors`, JSON-RPC errors, and bodies such as `{"success": false, "error": "…"}`. They are listed like failed requests, with the name of the GraphQL operation or JSON-RPC method if there is one. The app's own reading of the response is not affected. For failed requests the agent also gets the shape of a JSON body you sent, such as `{"email":"<string:17>"}`, but not its values.
+
 ### Errors of your server
 
 When a request fails with a 500, the page only knows that it failed. ScreenSquire can also show the error in the server that caused it, with its stack trace and `file:line`, as one problem together with the request, such as `POST /api/users → 500`. With several failed requests at the same moment it cannot be sure which one belongs to it; the request is then marked **possible**, and all of them stay in the list.
@@ -219,6 +221,22 @@ There are two ways to get these errors:
   A `message` or a `stack` is needed, the rest is optional: `level` is `error` or `warn`, and `method`, `url` and `status` name the request.
 
 Recognized secrets are removed before anything is stored, including the values of variables such as `API_KEY` in the dev server's environment. The hub keeps the last 50 errors, in memory only.
+
+## Instant replay
+
+Something just went wrong and you were not recording? Press **Replay** (or Alt+Shift+Y). ScreenSquire always remembers your last actions, requests and errors in the page's memory, and now attaches them as one timeline, together with a screenshot of the page as it is at that moment. It is not a video.
+
+The bar above the message box shows what the timeline holds:
+
+- **15s**, **60s** and **3m** choose how far back it goes, without taking the screenshot again. If hardly anything happened in the last minute, the last 5 minutes are used at first.
+- **Fix issue** writes a request to find and fix the cause.
+- **Write regression test** writes a request for a test that repeats your steps, in the test framework your project already has. If you have set up [checks](#running-the-projects-own-checks), you can run them on the card with the changes.
+
+Both only fill in the message box, below anything you have written yourself. Nothing is sent until you press Send.
+
+For each action the timeline has what a test needs to find the element, such as its test id, role, label and selector, and its place in your source code if known. What you type is never recorded, only which field you changed. A timeline holds up to 60 events and starts again when the page reloads. Replay is not available in the chat for games and desktop apps.
+
+A redaction on the screenshot also cleans the timeline. If the image cannot be matched to the page, the whole timeline is left out until you undo the redaction.
 
 ## Drawing on a screenshot
 
@@ -286,6 +304,7 @@ You can also switch agent, model and permission mode in the chat box. The agent 
 | Alt+Shift+R | Region screenshot |
 | Alt+Shift+E | Pick an element of the page |
 | Alt+Shift+C | Start or stop a clip |
+| Alt+Shift+Y | Attach an instant replay |
 | Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
 | Enter / Shift+Enter | Send, or queue during a turn / new line |

@@ -3,6 +3,7 @@ import { crop, fit, grab } from './capture.js';
 import {
   collect,
   componentNames,
+  composedParent,
   extractElementSource,
   inspectElement,
   isSensitiveControl,
@@ -203,11 +204,6 @@ function findDefaultSubmitButton(form) {
 const LINKS = 'a[href], area[href]';
 const INTERACTIVE = 'a[href], button, input:not([type="hidden" i]), select, textarea';
 
-// Parent in the composed tree, the path a click event takes: through slots and out of open shadow roots.
-function composedParent(n) {
-  return n.assignedSlot ?? n.parentElement ?? (n.parentNode instanceof ShadowRoot ? n.parentNode.host : null);
-}
-
 // Everything activating `el` could trigger: enclosing links and buttons, plus the control of an enclosing <label>.
 // `targets` can navigate or submit; `controls` must not be disabled.
 function activationTargets(el) {
@@ -314,7 +310,7 @@ export async function executeMcpTool({
     });
     const consoleErrors = (raw.console ?? []).filter((e) => e.level === 'error').length;
     const consoleWarnings = (raw.console ?? []).filter((e) => e.level === 'warn').length;
-    const failedRequests = (raw.network ?? []).filter((e) => e.error || (typeof e.status === 'number' && e.status >= 400)).length;
+    const failedRequests = (raw.network ?? []).filter((e) => e.error || (typeof e.status === 'number' && e.status >= 400) || Boolean(e.apiError)).length;
     return {
       page: pageInfo(pageId),
       viewport: raw.viewport,
@@ -346,6 +342,9 @@ export async function executeMcpTool({
       ...(g.method && { method: g.method }),
       ...(g.status != null && { status: g.status }),
       ...(g.error && { error: g.error }),
+      ...(g.apiError && { apiError: true }),
+      ...(g.apiErrorKind && { apiErrorKind: g.apiErrorKind }),
+      ...(g.operationName && { operationName: g.operationName }),
       ...(g.latestAt && { latestAt: g.latestAt }),
     }));
     const out = { page: pageInfo(pageId), activeProblems };

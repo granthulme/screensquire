@@ -99,6 +99,15 @@ test('every widget module is served, at the root and under a base', async (t) =>
   }
 });
 
+test('the replay module is served, and its shortcut never takes over a combination in use', () => {
+  assert.ok(WIDGET_FILES['/flow.js']);
+  const combo = 'Alt+Shift+KeyY';
+  assert.equal(DEFAULT_PREFS.keys.replay, combo);
+  assert.equal(cleanPrefs({ keys: { screen: 'F8' } }).keys.replay, combo);
+  const { keys } = cleanPrefs({ keys: { clip: combo } });
+  assert.deepEqual([keys.clip, keys.replay], [combo, '']);
+});
+
 test('the modules of the widget and of the hub import each other one way only', () => {
   const importsOf = (dir, name) => [...readFileSync(path.join(dir, name), 'utf8').matchAll(/^(?:import|export)\s(?:[^'";]*?\sfrom\s*)?['"]([^'"]+)['"]/gm)].map((m) => m[1]);
   const graphOf = (dir, names) => new Map(names.map((name) => [name, importsOf(dir, name)]));
