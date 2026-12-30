@@ -68,7 +68,9 @@ const EARLY = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title
 <script type="module" src="/__screensquire/widget.js"></script>
 <script type="module">console.error('Early module boom');</script>
 </head><body><p>Early</p></body></html>`;
-const PAGES = { '/': FIXTURE, '/quirks': QUIRKS, '/early-error': EARLY };
+// The same with an error that nobody catches.
+const EARLY_THROW = EARLY.replace("console.error('Early module boom');", "throw new Error('Early uncaught boom');");
+const PAGES = { '/': FIXTURE, '/quirks': QUIRKS, '/early-error': EARLY, '/early-throw': EARLY_THROW };
 const IMAGE_COLOR = [200, 40, 160];
 let solidPng; // in that color
 const servePng = (res, headers) => {
@@ -1215,6 +1217,28 @@ test('an error from before the page has loaded is listed', { skip }, async (t) =
   await showPanel(page);
   await expandTriage(page);
   await triageRow(page, 'Early module boom').waitFor();
+});
+
+test('an error from before app.js has booted shows on the button, and the widget mounts cleanly', { skip }, async (t) => {
+  const errors = [];
+  const page = await open(t, {
+    at: '/early-throw',
+    openPanel: false,
+    setup: (p) => {
+      p.on('pageerror', (err) => errors.push(err.message));
+      const thrown = p.waitForEvent('pageerror');
+      return p.route('**/__screensquire/app.js', async (route) => {
+        await thrown; // so the error is certainly there first
+        await route.continue();
+      });
+    },
+  });
+  await expectBadge(page, '1');
+  assert.equal(await page.locator('.fab').getAttribute('aria-label'), 'Open ScreenSquire (1 runtime problem)');
+  await showPanel(page);
+  await expandTriage(page);
+  await triageRow(page, 'Early uncaught boom').waitFor();
+  assert.deepEqual(errors, ['Early uncaught boom'], 'only the error of the page itself');
 });
 
 test('problems are dismissed, come back, and only the attached ones leave after sending', { skip }, async (t) => {
@@ -2366,6 +2390,124 @@ for (const colorScheme of ['dark', 'light']) {
     await inside('left');
   });
 }
+
+// ---------- what was under way when the connection broke ----------
+// Opens a page whose messages of the kinds in `held` never reach the hub. `cut` waits for one and breaks the connection.
+async function openCuttable(t, options = {}) {
+  const held = new Set();
+  const caught = [];
+  let link = null;
+  const page = await open(t, {
+    ...options,
+    setup: (p) => p.routeWebSocket(/\/__screensquire\/ws$/, (ws) => {
+      const hubSide = ws.connectToServer();
+      hubSide.onMessage((data) => ws.send(data));
+      ws.onMessage((data) => (held.has(JSON.parse(data).t) ? caught.push(JSON.parse(data).t) : hubSide.send(data)));
+      link = () => Promise.all([ws.close(), hubSide.close()]);
+    }),
+  });
+  const cut = async (kind) => {
+    if (kind) await eventually(() => caught.includes(kind), `"${kind}" is sent`);
+    caught.length = 0;
+    held.clear();
+    await link();
+  };
+  return { page, held, cut };
+}
+
+test('a lost connection ends Prune now', { skip }, async (t) => {
+  const { page, held, cut } = await openCuttable(t);
+  await openSettings(page);
+  const prune = settingsButton(page, 'Prune now');
+  held.add('pruneCaptures');
+  await prune.click();
+  await page.locator('.settings p[role=status]', { hasText: 'Pruning…' }).waitFor();
+  assert.equal(await prune.isDisabled(), true);
+  await cut('pruneCaptures');
+  await page.locator('.settings p[role=status]', { hasText: 'Connection lost. Try again when reconnected.' }).waitFor();
+  assert.equal(await prune.isEnabled(), true);
+});
+
+test('a lost connection ends saving the speech server', { skip }, async (t) => {
+  const { page, held, cut } = await openCuttable(t);
+  await openSettings(page);
+  await page.locator('.settings').getByRole('button', { name: /^(Set up|Configure)…$/ }).click();
+  await page.locator('.sheet input[type=url]').fill('http://127.0.0.1:1/v1');
+  const save = page.locator('.sheet').getByRole('button', { name: 'Save', exact: true });
+  held.add('dictationConfig');
+  await save.click();
+  await eventually(() => save.isDisabled(), 'Save waits for the hub');
+  await cut('dictationConfig');
+  await page.locator('.sheet .error', { hasText: 'The connection was lost. Try again when reconnected.' }).waitFor();
+  assert.equal(await save.isEnabled(), true);
+});
+
+test('a lost connection ends a git action, and says to check the branch', { skip }, async (t) => {
+  const { page, held, cut } = await openCuttable(t, { site: await gitSite(t) });
+  await page.locator('.repo select[aria-label=Branch]').selectOption({ label: 'New branch…' });
+  const sheet = page.locator('form.sheet');
+  await sheet.getByLabel('New branch name').fill('feature');
+  held.add('branch');
+  await sheet.getByRole('button', { name: 'Create and switch' }).click();
+  assert.equal(await sheet.getByRole('button', { name: 'Working…' }).isDisabled(), true);
+  await cut('branch');
+  await sheet.locator('.error', { hasText: 'The connection was lost. Check the branch and log before trying again.' }).waitFor();
+  assert.equal(await sheet.getByRole('button', { name: 'Create and switch' }).isEnabled(), true);
+});
+
+test('a lost connection ends opening a hunk, saving it and reverting', { skip }, async (t) => {
+  const { page, held, cut } = await openCuttable(t, { site: await gitSite(t) });
+  const lost = 'Connection lost. Try again when reconnected.';
+  const card = await sendEdit(page);
+  await card.locator('.chg-path').click();
+
+  held.add('fileRead');
+  await cardButton(card, 'Edit').click();
+  await cut('fileRead');
+  await card.locator(':scope > .changes-err', { hasText: lost }).waitFor();
+  assert.equal(await card.locator('.chg-edit').count(), 0);
+
+  await ready(page);
+  await cardButton(card, 'Edit').click();
+  await card.locator('.chg-edit textarea').fill('mine');
+  assert.equal(await card.locator(':scope > .changes-err').count(), 0);
+  held.add('fileWrite');
+  await cardButton(card, 'Save').click();
+  await cardButton(card, 'Saving…').waitFor();
+  await cut('fileWrite');
+  await card.locator('.chg-edit .error', { hasText: lost }).waitFor();
+  await ready(page);
+  assert.equal(await cardButton(card, 'Save').isEnabled(), true);
+  assert.equal(await card.locator('.chg-edit textarea').inputValue(), 'mine');
+  await cardButton(card, 'Cancel').click();
+
+  held.add('revertTurn');
+  await cardButton(card, 'Revert').click();
+  await cardButton(card, 'Reverting…').waitFor();
+  await cut('revertTurn');
+  await card.locator(':scope > .changes-err', { hasText: lost }).waitFor();
+  await ready(page);
+  assert.equal(await cardButton(card, 'Revert').isEnabled(), true);
+});
+
+test('a lost connection ends the test of the MCP server', { skip }, async (t) => {
+  const { page, cut } = await openCuttable(t);
+  let asked = null;
+  await page.route('**/__screensquire/api/mcp/test', (route) => {
+    asked = route; // no answer yet
+  });
+  await openSettings(page);
+  await page.locator('.settings button[data-id=mcp-setup]').click();
+  const run = page.locator('.sheet').getByRole('button', { name: 'Test MCP server' });
+  await run.click();
+  await page.locator('.sheet .dict-status', { hasText: 'Testing MCP server…' }).waitFor();
+  assert.equal(await run.isDisabled(), true);
+  await eventually(() => asked, 'the test is asked for');
+  await cut();
+  await page.locator('.sheet .dict-status', { hasText: 'Connection lost. Try again when reconnected.' }).waitFor();
+  assert.equal(await run.isEnabled(), true);
+  await asked.abort();
+});
 
 describe('checking what a turn did', { skip, concurrency: 4 }, () => {
   for (const [name, run] of checks) test(name, run);

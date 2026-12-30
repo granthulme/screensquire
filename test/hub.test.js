@@ -10,7 +10,7 @@ import { readSettings } from '../src/acp.js';
 import { Chat, MAX_QUEUE, QUEUE_DRAIN_DELAY_MS } from '../src/chat.js';
 import { DEFAULT_CAPTURES, loadConfig } from '../src/config.js';
 import { MAX_TURN_FILES } from '../src/git.js';
-import { startHub } from '../src/hub.js';
+import { createHub, startHub } from '../src/hub.js';
 import { DEFAULT_PREFS, cleanPrefs, comboOf, enterCombo, isUsable, keyLabels } from '../widget/prefs.js';
 import { REDACTED, redactText, toPlain } from '../widget/redact.js';
 import { configureFakeSsh } from './git-ssh-fixture.js';
@@ -62,6 +62,16 @@ const raw = (method, url, headers) =>
     req.on('error', reject);
     req.end();
   });
+
+test('createHub and startHub return exactly their documented keys', () => {
+  const bare = createHub(options());
+  try {
+    assert.deepEqual(Object.keys(bare).sort(), ['close', 'config', 'handle', 'snapshotViteModules', 'token', 'upgrade']);
+  } finally {
+    bare.close();
+  }
+  assert.deepEqual(Object.keys(hub).sort(), ['close', 'closeSync', 'config', 'handle', 'port', 'snapshotViteModules', 'token', 'upgrade', 'url']);
+});
 
 test('a prompt with a capture reaches the agent with image, summary and saved files', async () => {
   const c = client();

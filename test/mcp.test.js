@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { createServer as createViteServer } from 'vite';
 import WebSocket from 'ws';
 import { AcpAgent, askOnce } from '../src/acp.js';
-import { loadConfig, readUserMcp, resolveEffectiveMcpConfig, validateMcpLayer, writeUserMcp } from '../src/config.js';
+import { loadConfig, readUserMcp, resolveEffectiveMcpConfig, tokenFile, validateMcpLayer, writeUserMcp } from '../src/config.js';
 import { createHub, startHub } from '../src/hub.js';
 import {
   DEFAULT_PROTOCOL,
@@ -857,6 +857,35 @@ test('ACP auto-attachment: HTTP vs stdio fallback, distinct screensquire-live na
     else process.env.SCREENSQUIRE_TOKEN = prevTok;
     if (prevTokFile === undefined) delete process.env.SCREENSQUIRE_TOKEN_FILE;
     else process.env.SCREENSQUIRE_TOKEN_FILE = prevTokFile;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ACP auto-attachment names the token file instead of the token when the hub uses the saved one', async () => {
+  const dir = makeTmp();
+  const logFile = path.join(dir, 'mcp-log.json');
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(dir, 'xdg');
+  let hub;
+  try {
+    hub = await startHub({
+      config: fakeConfig(dir, { fakeAgent: { env: { FAKE_AGENT_MCP_LOG_FILE: logFile } } }),
+      prefsFile: path.join(dir, 'cfg/preferences.json'),
+    });
+    assert.ok(tokenFile().startsWith(dir), 'the token file of the user is left alone');
+    assert.equal(readFileSync(tokenFile(), 'utf8').trim(), hub.token);
+    const c = await openWs(`${hub.url.replace('http', 'ws')}/ws`, { t: 'hello', token: hub.token });
+    await c.waitFor((m) => m.t === 'status' && m.ready === true);
+    const log = readFileSync(logFile, 'utf8');
+    const { env } = JSON.parse(log).mcpServers[0];
+    assert.deepEqual(env.filter((e) => e.name === 'SCREENSQUIRE_TOKEN_FILE'), [{ name: 'SCREENSQUIRE_TOKEN_FILE', value: tokenFile() }]);
+    assert.equal(env.some((e) => e.name === 'SCREENSQUIRE_TOKEN'), false);
+    assert.equal(log.includes(hub.token), false);
+    await c.close();
+  } finally {
+    await hub?.close();
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
     rmSync(dir, { recursive: true, force: true });
   }
 });
