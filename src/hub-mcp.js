@@ -12,7 +12,7 @@ export function createHubMcp({
   config, mcpAt, token, tokenIsFromFile, isLoopback, packageVersion,
   allSockets, socketMeta, appStates, sourceResolver,
   mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs,
-  broadcastAll, isClosed, quietly,
+  broadcastAll, isClosed, quietly, getServerErrorGroups,
 }) {
   const recentlyDisconnected = new Map(); // pageId -> { pageId, chatId, url, title, visible, visibilityState, focused, lastActiveAt, disconnectedAt, timer, waiters }
   const pendingMcpCalls = new Map(); // reqId -> { ws, pageId, resolve, reject, timer }
@@ -428,6 +428,7 @@ export function createHubMcp({
     getPolicy: () => getEffectiveMcp(),
     invokePage,
     getFallbackState: () => (Object.keys(appStates).length ? appStates : null),
+    getServerErrorGroups,
     sourceResolver,
   });
 

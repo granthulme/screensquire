@@ -51,6 +51,14 @@ Open the address it prints, `http://127.0.0.1:4747`, instead of your dev server'
 - Only servers on this computer can be targets, unless you pass `--allow-remote-target`. For an HTTPS server with its own certificate, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`; certificates are always checked.
 - For a Next.js app with its own `distDir`, add `--next-dist-dir <dir>`, so that errors are traced to your source files.
 
+Give it the command of your dev server after `--`, and it starts that too, and stops it again when you stop the proxy:
+
+```sh
+pnpm exec screensquire proxy 3000 -- npm run dev
+```
+
+You see the server's output as usual, and its errors also appear in the chat, see [Errors of your server](#errors-of-your-server).
+
 Without the proxy, run `pnpm exec screensquire` and add this to the development page only:
 
 ```html
@@ -111,7 +119,7 @@ The proxy does all of this for you.
 2. Press the float button to keep the chat above other windows.
 3. Press **Screen** and choose the window to share. Later captures reuse that choice.
 
-Bind `screensquire shot` and `screensquire clip` to keyboard shortcuts to capture without leaving the game.
+Bind `screensquire shot` and `screensquire clip` to keyboard shortcuts to capture without leaving the game. They find the running ScreenSquire of the project in the current folder, or in `--cwd <dir>`, also one started by Vite, Next.js or the proxy. `--url <url>` names one directly.
 
 A screenshot of another program carries no app state by itself. Any language can push it over HTTP:
 
@@ -192,6 +200,25 @@ Stack traces in **Details** are translated to your source files by Vite's source
 **Attach & fix** adds a screenshot, the app's state and up to 10 of the problems to your message, and writes a short request if the message box is empty. **Fix** does the same for one problem. Nothing is sent until you press Send; the problems you sent then leave the list. A dismissed problem comes back if it happens again.
 
 Warnings, cancelled requests and ScreenSquire's own requests are not listed. To hide the badge and the list, turn off **Settings → Appearance → Show runtime error badge**. Errors are then still part of the data sent with a capture.
+
+### Errors of your server
+
+When a request fails with a 500, the page only knows that it failed. ScreenSquire can also show the error in the server that caused it, with its stack trace and `file:line`, as one problem together with the request, such as `POST /api/users → 500`. With several failed requests at the same moment it cannot be sure which one belongs to it; the request is then marked **possible**, and all of them stay in the list.
+
+There are two ways to get these errors:
+
+- **Start your dev server through the proxy**: `screensquire proxy 3000 -- npm run dev`. Errors are read from what the server prints to stderr. Stack traces of Node, Next.js, Python and Go are recognized.
+- **Send them yourself**, from any server or logger, to the hub:
+
+  ```sh
+  # Under Vite and the proxy the address is <your app>/__screensquire/api/log
+  curl http://127.0.0.1:4747/api/log -H "Authorization: Bearer $(screensquire token)" \
+    -d '{"message":"Error: no such user","stack":"Error: no such user\n    at find (/app/src/users.js:12:9)","method":"POST","url":"/api/users","status":500}'
+  ```
+
+  A `message` or a `stack` is needed, the rest is optional: `level` is `error` or `warn`, and `method`, `url` and `status` name the request.
+
+Recognized secrets are removed before anything is stored, including the values of variables such as `API_KEY` in the dev server's environment. The hub keeps the last 50 errors, in memory only.
 
 ## Drawing on a screenshot
 
@@ -379,7 +406,7 @@ Project and plugin config can **only restrict** (intersect with) each developer'
   ```sh
   claude mcp add screensquire -- npx -y screensquire mcp --url http://127.0.0.1:4747/mcp
   ```
-  `screensquire mcp` reads `~/.config/screensquire/token` locally and only connects to loopback URLs unless `--allow-remote` is passed.
+  `screensquire mcp` reads `~/.config/screensquire/token` locally and only connects to loopback URLs unless `--allow-remote` is passed. Without `--url` it finds the running ScreenSquire of the project folder it is started in by itself, whether that belongs to Vite, Next.js, the proxy or `screensquire`, and finds it again after a restart on another port. The hubs of a project are listed in `.screensquire/hub.json`. That file is only a hint: a hub must prove that it has your token before the token is sent to it.
 - **Streamable HTTP**: Clients that speak MCP Streamable HTTP directly can POST to `http://127.0.0.1:4747/mcp` (or `http://<vite-origin>/__screensquire/mcp` under Vite) with `Authorization: Bearer $(screensquire token)`.
 - **Self-signed HTTPS dev servers**: Certificate verification is never disabled. Set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` in your environment before starting ScreenSquire and your MCP client/agent (covering both external clients and auto-attach).
 
@@ -414,7 +441,32 @@ The changes card of a turn you just sent also watches the page and says what the
 - **Compare.** If the message included a picked element, a page region, a screenshot or attached errors, **Compare** captures the same target again and shows Before and After, side by side or with a slider at one common scale. **Attach after** adds the new capture to the composer. The five most recent cards with a capture keep their Before image.
 - **Recapture.** Attaches a fresh capture of the same element, region or screen, without picking it again. It finds an element that hot reloading has replaced, follows scrolled panes, and puts the scroll position back afterwards.
 
-This lives in the open tab only: after a reload, older cards show just their changes.
+All of this survives a reload of the page: the result, **Compare** and **Recapture** are saved with the chat, and the newest card goes on watching. A result that no longer fits, for example because you edited a file since, is marked as outdated. If the capture has been removed by the storage limits, there is nothing left to compare with.
+
+### Running the project's own checks
+
+Name the commands that check your project in `screensquire.config.json` or the plugin options, and the changes card gets **Run checks**:
+
+```json
+{
+  "checks": {
+    "types": { "command": "pnpm", "args": ["exec", "tsc", "--noEmit"], "label": "Types", "auto": true },
+    "tests": { "command": "pnpm", "args": ["test"], "timeoutMs": 120000 }
+  }
+}
+```
+
+They run one after another in the project folder. Each shows whether it passed, and the output of one that failed. **Attach failures** adds that output to your message.
+
+| Option | |
+|---|---|
+| `command`, `args` | the program and its arguments. No shell is involved, except on Windows |
+| `label` | the name on the card, by default the name of the check |
+| `timeoutMs` | from 1000 to 600000, by default 60000 |
+| `auto` | `true` runs it after each turn that changed files, once no follow-up is waiting |
+| `env` | extra environment variables |
+
+A new message or a git action cancels checks that still run. The page can only start checks by name; it never sees or changes the commands. Recognized secrets are removed from the output.
 
 ## Branches and commits
 

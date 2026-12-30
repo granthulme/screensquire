@@ -1,6 +1,8 @@
 // Spec-compliant zero-dependency MCP JSON-RPC 2.0 server for ScreenSquire live pages.
 import { MCP_TOOLS, isMcpToolEnabled } from '../widget/prefs.js';
+import { normalizedPathname } from '../widget/stack.js';
 import { parseDataUrl } from './captures.js';
+import { MAX_SERVER_ERRORS } from './server-logs.js';
 import { RECORDER_DETAIL_CAP, originOf } from './sourcemap.js';
 
 export const MCP_CALL_BUDGET_MS = 25_000;
@@ -80,7 +82,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'get_runtime_problems',
-    description: 'Read grouped active runtime problems (console errors, exceptions, unhandled rejections, failed requests) with source-mapped stacks, and optionally recent console or network entries.',
+    description: 'Read grouped active runtime problems (console errors, exceptions, unhandled rejections, failed requests, errors of the app\'s server) with source-mapped stacks, and optionally recent console or network entries.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -499,7 +501,20 @@ function enrichItemSource(item, rawSource, resolver, opts, memo) {
   if (resolved) item.source = resolved;
 }
 
-export function enrichToolResult(tool, rawResult, { sourceResolver } = {}) {
+// The page's problems with the server errors the hub knows. What the page says about server errors is dropped, as it only
+// repeats the hub, and so is a failed request that one of them explains.
+function mergeServerErrors(problems, groups, { limit, pageUrl }) {
+  const explains = (p) => groups.some(({ correlated: c }) => c && !c.tentative && c.method === (p.method ?? 'GET') && c.status === p.status && normalizedPathname(c.path) === normalizedPathname(p.url, pageUrl));
+  const own = problems.filter((p) => p?.kind !== 'server' && !(p?.kind === 'network' && explains(p)));
+  const server = groups.map(({ summary, detail, mappedDetail, source, correlated, level, count, latestAt, mayBeResolved }) => ({
+    kind: 'server', summary, detail: mappedDetail ?? detail, count, latestAt, level,
+    ...(source && { source }), ...(correlated && { correlated }), ...(mayBeResolved && { mayBeResolved }),
+  }));
+  const at = (p) => Date.parse(p?.latestAt) || 0;
+  return [...own, ...server].sort((a, b) => Boolean(a?.mayBeResolved) - Boolean(b?.mayBeResolved) || at(b) - at(a)).slice(0, limit);
+}
+
+export function enrichToolResult(tool, rawResult, { sourceResolver, serverErrorGroups = [], limit = 20 } = {}) {
   const sanitizeText = sourceResolver?.sanitizeText ?? ((s) => s);
   const pageOrigin = originOf(rawResult?.page?.url);
   const memo = new Map();
@@ -528,9 +543,10 @@ export function enrichToolResult(tool, rawResult, { sourceResolver } = {}) {
       }
     }
   } else if (tool === 'get_runtime_problems') {
-    if (Array.isArray(out.activeProblems)) {
+    if (Array.isArray(out.activeProblems) || serverErrorGroups.length) {
+      out.activeProblems = mergeServerErrors(out.activeProblems ?? [], serverErrorGroups, { limit, pageUrl: rawResult?.page?.url });
       for (const p of out.activeProblems) {
-        if (!isPlainObject(p)) continue;
+        if (!isPlainObject(p) || p.kind === 'server') continue;
         delete p.source;
         delete p.mappedDetail;
         if (p.kind !== 'network' && p.kind !== 'resource' && typeof p.detail === 'string' && sourceResolver?.resolveStack) {
@@ -577,7 +593,7 @@ export function enrichToolResult(tool, rawResult, { sourceResolver } = {}) {
   return [{ type: 'text', text: serializeMcpJson(clean) }];
 }
 
-export function createMcpServer({ version = '0.0.0', getPolicy, invokePage, getFallbackState = () => null, sourceResolver = null }) {
+export function createMcpServer({ version = '0.0.0', getPolicy, invokePage, getFallbackState = () => null, getServerErrorGroups = () => [], sourceResolver = null }) {
   const sanitizeText = sourceResolver?.sanitizeText ?? ((s) => s);
 
   const okReply = (id, result) => ({ jsonrpc: '2.0', id, result });
@@ -644,7 +660,8 @@ export function createMcpServer({ version = '0.0.0', getPolicy, invokePage, getF
       const tier = TIER_BY_NAME.get(name) ?? 'read';
       try {
         const raw = await invokePage({ chatId, pageId: args.pageId ?? null, tool: name, args, tier, effectiveTools: policy.effectiveTools });
-        const content = enrichToolResult(name, raw, { sourceResolver });
+        const serverErrorGroups = name === 'get_runtime_problems' ? getServerErrorGroups({ limit: MAX_SERVER_ERRORS }) : [];
+        const content = enrichToolResult(name, raw, { sourceResolver, serverErrorGroups, limit: args.limit });
         return hasId ? okReply(id, { content }) : null;
       } catch (err) {
         if (name === 'get_page_context' && err?.code === 'no_page' && !args.pageId) {

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { OFF_MCP, OFF_MCP_TOOLS } from '../widget/prefs.js';
 import { Chat } from './chat.js';
 import {
+  publicChecks,
   publicDictation,
   readUserDictation,
   readUserMcp,
@@ -33,15 +34,17 @@ export const publicRepo = (repo) => repo && {
 export function createHubWs({
   config, base, prefsAt, dictationAt, mcpAt, wss, chats, allSockets, chatSockets, socketMeta, turns, installedCache,
   sourceResolver, resolveContext, attachAppStates, goodToken, allowed, getEffectiveDictation,
-  mcp, storage, openChat, deleteChat, undeleteChat, broadcastChat, broadcastAll, queueOptions,
+  mcp, storage, openChat, deleteChat, undeleteChat, broadcastChat, broadcastAll, queueOptions, checkRunner, anyChatBusy,
+  hubInstanceId, serverLogs,
 }) {
   // One git action at a time, and never while an agent is editing.
   let gitBusy = false;
   async function withGitLock(run) {
     if (gitBusy) throw new GitOpError('busy', 'Another git action is still running.');
-    if ([...chats.values()].some((c) => c.busy)) throw new GitOpError('busy', 'The agent is still working. Stop it first, or wait.');
-    gitBusy = true;
+    if (anyChatBusy()) throw new GitOpError('busy', 'The agent is still working. Stop it first, or wait.');
+    gitBusy = true; // before waiting for the checks, so that no other can start in between
     try {
+      await checkRunner.cancelAllAndWait();
       return await run();
     } finally {
       gitBusy = false;
@@ -57,6 +60,22 @@ export function createHubWs({
     } catch (err) {
       done(await sanitizeGitError(config.cwd, err));
     }
+  }
+
+  // Throws when the checks cannot start. Their progress goes to everyone in the chat; how they ended is kept with the card.
+  function startChecksForItem(chat, itemId, checkIds) {
+    findChangesItem(chat, itemId);
+    checkRunner.start({
+      chatId: chat.id, itemId, checkIds,
+      onUpdate: (checks) => {
+        const i = checks.status === 'running' ? -1 : chat.items.findIndex((x) => x?.type === 'changes' && x.id === itemId);
+        if (i >= 0) {
+          chat.putVerify(i, { checks, ...(checks.status !== 'cancelled' && { checksStale: false, checksStaleReason: null }) });
+          chat.save();
+        }
+        chat.broadcast({ t: 'checksUpdate', chatId: chat.id, itemId, checks: i >= 0 ? chat.items[i].verify.checks : checks });
+      },
+    });
   }
 
   function findChangesItem(chat, itemId) {
@@ -82,20 +101,24 @@ export function createHubWs({
   }
 
   async function writeTurnFile(chat, itemId, relPath, { content, hash }) {
-    const { i, item } = findChangesItem(chat, itemId);
-    const { fileIdx, file: oldFile } = requireEditableFile(item, relPath);
+    const { item } = findChangesItem(chat, itemId);
+    requireEditableFile(item, relPath);
     const res = await writeFileEdit(config.cwd, relPath, {
       content: String(content ?? ''),
       expectedHash: String(hash ?? ''),
       before: item.before,
       after: item.after,
     });
-    const files = item.files.slice();
-    files[fileIdx] = res.file;
-    const totalAdditions = (item.totalAdditions ?? 0) + (res.file.additions - oldFile.additions);
-    const totalDeletions = (item.totalDeletions ?? 0) + (res.file.deletions - oldFile.deletions);
-    chat.put(i, { ...item, after: res.after, files, totalAdditions, totalDeletions });
-    chat.save();
+    queueOptions.onFilesChanged?.([res.file]);
+    chat.putEdited(itemId, 'edited', (latest) => {
+      const oldFile = latest.files.find((f) => f.path === relPath) ?? res.file;
+      return {
+        after: res.after,
+        files: latest.files.map((f) => (f.path === relPath ? res.file : f)),
+        totalAdditions: (latest.totalAdditions ?? 0) + (res.file.additions - oldFile.additions),
+        totalDeletions: (latest.totalDeletions ?? 0) + (res.file.deletions - oldFile.deletions),
+      };
+    });
     const noteText = `Edited \`${relPath}\` from the diff preview.`;
     chat.note(noteText, `edit:${relPath}`);
     for (const c of chats.values()) if (c !== chat && c.items.length) c.note(noteText, `edit:${relPath}`);
@@ -104,7 +127,7 @@ export function createHubWs({
 
   // Without `wanted`, reverts every file of the turn that can be.
   async function revertTurn(chat, itemId, wanted) {
-    const { i, item } = findChangesItem(chat, itemId);
+    const { item } = findChangesItem(chat, itemId);
     if (item.shared) throw new GitOpError('unsupported', 'This turn overlapped with another chat, so revert is disabled.');
     const already = new Set(item.reverted ?? []);
     let paths;
@@ -125,8 +148,8 @@ export function createHubWs({
     if (!paths.length) throw new GitOpError('unsupported', 'There is nothing left to revert.');
     const statuses = new Map(item.files.map((f) => [f.path, f.status]));
     await revertPaths(config.cwd, { before: item.before, after: item.after, paths, statuses });
-    chat.put(i, { ...item, reverted: [...already, ...paths] });
-    chat.save();
+    queueOptions.onFilesChanged?.(paths.map((p) => ({ path: p })));
+    chat.putEdited(itemId, 'reverted', (latest) => ({ reverted: [...new Set([...(latest.reverted ?? []), ...paths])] }));
     const msg = paths.length === 1
       ? `Reverted \`${paths[0]}\` to before that turn.`
       : `Reverted ${paths.length} files to before that turn: ${paths.map((p) => `\`${p}\``).join(', ')}.`;
@@ -233,8 +256,13 @@ export function createHubWs({
           ...(meta?.pageId && { pageId: meta.pageId }),
           serverNow: Date.now(),
           mcp: mcp.publicMcpState(),
+          checks: publicChecks(config),
+          hubInstanceId,
+          serverErrors: serverLogs.recent(),
         }),
       );
+      const running = checkRunner.active();
+      if (running?.chatId === chat.id) ws.send(JSON.stringify({ t: 'checksUpdate', ...running }));
       if (!chat.busy) chat.start().catch((err) => chat.busy || chat.add({ type: 'error', text: err.message }));
     };
     const timer = setTimeout(() => {
@@ -408,7 +436,7 @@ export function createHubWs({
           if (gitBusy) throw new Error('A git action is still running. Send again when it is done.');
           const captures = (m.captures ?? []).slice(0, 10);
           attachAppStates(captures);
-          await activeChat.prompt(String(m.text ?? ''), captures);
+          await activeChat.prompt(String(m.text ?? ''), captures, { verifyMeta: m.verifyMeta });
           if (captures.length) storage.scheduleCapturePrune();
         } else if (m.t === 'queue') {
           // An answer of its own, with the id: the page then gives the message back to its writer.
@@ -416,7 +444,7 @@ export function createHubWs({
             const activeChat = requireChat();
             const captures = (m.captures ?? []).slice(0, 10);
             attachAppStates(captures);
-            activeChat.enqueue(String(m.text ?? ''), captures, { id: typeof m.id === 'string' ? m.id : undefined });
+            activeChat.enqueue(String(m.text ?? ''), captures, { id: typeof m.id === 'string' ? m.id : undefined, verifyMeta: m.verifyMeta });
           } catch (err) {
             ws.send(JSON.stringify({ t: 'queueError', id: m.id, text: err.message }));
           }
@@ -425,7 +453,16 @@ export function createHubWs({
         else if (m.t === 'queueClear') requireChat().clearQueue();
         else if (m.t === 'queueResume') requireChat().resumeQueue();
         else if (m.t === 'queueSendNow') requireChat().sendQueuedNow(m.id);
-        else if (m.t === 'cancel') requireChat().cancel();
+        else if (m.t === 'queueBaseline') requireChat().updateTurnBaseline(m.queueId, m.watchToken, m.baselineHashes);
+        else if (m.t === 'verifyUpdate') requireChat().updateHealth(m.itemId, m.watchToken, m.health);
+        else if (m.t === 'runChecks') {
+          const activeChat = requireChat();
+          if (anyChatBusy() || gitBusy) throw new Error('Wait for the current turn or git action to finish before running checks.');
+          startChecksForItem(activeChat, String(m.itemId ?? ''), m.checkIds);
+        } else if (m.t === 'cancelChecks') {
+          requireChat();
+          checkRunner.cancel(String(m.itemId ?? ''));
+        } else if (m.t === 'cancel') requireChat().cancel();
         else if (m.t === 'answer') requireChat().answer(m.id, m.option);
         else if (m.t === 'set') await requireChat().set(m.id, m.value);
         else if (m.t === 'prefs') broadcastAll({ t: 'prefs', prefs: writePrefs(prefsAt, m.prefs) });
@@ -524,5 +561,5 @@ export function createHubWs({
     return true;
   }
 
-  return { upgrade, isGitBusy: () => gitBusy };
+  return { upgrade, isGitBusy: () => gitBusy, startChecksForItem };
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ import { DEFAULTS, formatHost, hasExplicitPort, loadConfig, loadToken, projectFi
 import { startHub } from '../src/hub.js';
 import withDefault, { closeNextHub, withScreenSquire } from '../src/next.js';
 import ScriptDefault, { ScreenSquire } from '../src/next-script.js';
+import { readHubHints } from '../src/registry.js';
 import { createSourceResolver } from '../src/sourcemap.js';
 
 const DEV = 'phase-development-server';
@@ -195,6 +196,8 @@ test('a taken port: the hub of another project is not used', async (t) => {
   delete process.env.SCREENSQUIRE_NEXT_HUB_URL;
   assert.equal(urlOf(await withScreenSquire({}, { ...agent, cwd })(DEV, {})), url, 'the hub of the first process is found');
   assert.equal(globalThis[HUB_KEY].hub, null);
+  assert.deepEqual(readHubHints(cwd).map((e) => [e.url, e.mode]), [[url, 'next']]);
+  assert.equal(existsSync(path.join(cwd, '.screensquire/next-hub.json')), false);
   globalThis[HUB_KEY] = first;
   await closeNextHub();
 

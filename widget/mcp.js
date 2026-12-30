@@ -336,7 +336,8 @@ export async function executeMcpTool({
 
   if (tool === 'get_runtime_problems') {
     const limit = args.limit ?? 20;
-    const activeProblems = getTriageGroups().slice(0, limit).map((g) => ({
+    // The hub adds the errors of the server itself, and drops the failed requests they explain.
+    const activeProblems = getTriageGroups({ withSuppressed: true }).filter((g) => g.kind !== 'server').slice(0, limit).map((g) => ({
       kind: g.kind,
       summary: g.summary,
       detail: g.detail,

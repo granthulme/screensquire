@@ -2,15 +2,18 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { CONFIG_FILE, formatHost, loadConfig, loadToken } from '../src/config.js';
+import { CONFIG_FILE, formatHost, loadConfig, loadToken, projectFingerprint } from '../src/config.js';
 import { startHub } from '../src/hub.js';
-import { runMcpStdio } from '../src/mcp-stdio.js';
+import { isLoopbackUrl, runMcpStdio } from '../src/mcp-stdio.js';
 import { PROXY_BASE, startDevProxy } from '../src/proxy.js';
+import { discoverHub, discoverHubs, verifyHub } from '../src/registry.js';
 
 const HELP = `screensquire [command] [options]
 
   start            Start the hub for the project in this folder (default)
-  proxy <target>   Put ScreenSquire in front of a running dev server: a port such as 3000, or its URL
+  proxy <target> [-- <cmd> [args...]]
+                   Put ScreenSquire in front of a dev server: a port such as 3000, or its URL. With a
+                   command after \`--\`, start that dev server too and show its errors in the chat
   init             Write ${CONFIG_FILE} here
   shot             Tell the open chat to take a screenshot (bind it to a keyboard shortcut)
   clip             Start or stop a clip in the open chat
@@ -26,11 +29,17 @@ const HELP = `screensquire [command] [options]
                    Next.js \`distDir\` for \`start\` and \`proxy\`, default .next
   --allow-remote-target
                    Allow a non-loopback <target> in \`screensquire proxy\`
-  --url <url>      MCP endpoint URL for \`screensquire mcp\`
+  --url <url>      The MCP endpoint for \`mcp\`, the hub's address for \`shot\` and \`clip\`.
+                   Without it, the running hub of this project is found by itself
   --chat <id>      Optional chat ID to prefer for \`screensquire mcp\`
-  --allow-remote   Allow non-loopback --url in \`screensquire mcp\``;
+  --allow-remote   Allow a non-loopback --url`;
 
+// What follows `--` is the dev server's own command. It is taken off first, or its options would be read as ours.
+const rawArgs = process.argv.slice(2);
+const dashes = rawArgs.indexOf('--');
+const childCommand = dashes < 0 ? null : rawArgs.slice(dashes + 1);
 const { values, positionals } = parseArgs({
+  args: dashes < 0 ? rawArgs : rawArgs.slice(0, dashes),
   allowPositionals: true,
   options: {
     agent: { type: 'string' },
@@ -56,6 +65,42 @@ function stopOnSignal(running) {
   process.on('SIGINT', stop).on('SIGTERM', stop);
 }
 
+// Where to look for the hub of this project: an address given here comes first, the configured one last.
+function discoveryOptions() {
+  const cfg = load();
+  const configuredUrl = `http://${formatHost(cfg.host)}:${cfg.port}`;
+  return values.port || values.host ? { primaryUrl: configuredUrl } : { fallbackUrl: configuredUrl };
+}
+
+async function trigger(kind) {
+  const token = loadToken();
+  const post = (baseUrl) => fetch(`${baseUrl}/api/trigger`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+    redirect: 'manual',
+    body: JSON.stringify({ kind }),
+  });
+  const errorOf = async (res) => (await res.json().catch(() => null))?.error ?? `The hub answered with HTTP ${res.status}.`;
+  if (values.url) {
+    if (!URL.canParse(values.url) || !/^https?:$/.test(new URL(values.url).protocol)) throw new Error(`Invalid hub URL: "${values.url}"`);
+    if (!values['allow-remote'] && !isLoopbackUrl(values.url)) throw new Error(`Refusing non-loopback hub URL "${values.url}" without --allow-remote.`);
+    const res = await post(values.url.replace(/\/+$/, ''));
+    if (!res.ok) throw new Error(await errorOf(res));
+    return;
+  }
+  const { hubs, tlsError } = await discoverHubs(cwd, { token, ...discoveryOptions() });
+  if (!hubs.length) throw new Error(tlsError ? tlsError.message : `No running ScreenSquire hub found for ${cwd}. Start your dev server or run \`screensquire\` first.`);
+  let noChat = null;
+  for (const { url } of hubs) {
+    const res = await post(url);
+    if (res.ok) return;
+    const error = await errorOf(res);
+    if (res.status !== 409) throw new Error(error);
+    noChat ??= error; // another hub of this project may have the open chat
+  }
+  throw new Error(noChat);
+}
+
 function readBridgeToken() {
   if (process.env.SCREENSQUIRE_TOKEN) return process.env.SCREENSQUIRE_TOKEN.trim();
   if (process.env.SCREENSQUIRE_TOKEN_FILE) return readFileSync(process.env.SCREENSQUIRE_TOKEN_FILE, 'utf8').trim();
@@ -64,13 +109,25 @@ function readBridgeToken() {
 
 async function main() {
   if (values.help) return console.log(HELP);
+  if (childCommand && command !== 'proxy') throw new Error('Only `screensquire proxy <target> -- <cmd>` takes a command after `--`.');
+  if (childCommand && !childCommand[0]) throw new Error('Give the command of your dev server after `--`, such as: screensquire proxy 3000 -- npm run dev');
   if (command === 'token') return console.log(loadToken());
   if (command === 'mcp') {
-    const cfg = values.url ? null : load();
-    const url = values.url ?? `http://${formatHost(cfg.host)}:${cfg.port}/mcp`;
+    const token = readBridgeToken();
+    const discovery = () => {
+      const options = { token, ...discoveryOptions() };
+      const fingerprint = projectFingerprint(cwd);
+      return {
+        verifyUrl: (baseUrl) => verifyHub(baseUrl, { token, fingerprint }),
+        resolveUrl: async () => {
+          const { hub, tlsError } = await discoverHub(cwd, options);
+          return { baseUrl: hub?.url ?? null, mcpUrl: hub && `${hub.url}/mcp`, tlsError };
+        },
+      };
+    };
     await runMcpStdio({
-      url,
-      token: readBridgeToken(),
+      ...(values.url ? { url: values.url } : discovery()),
+      token,
       chatId: values.chat ?? null,
       allowRemote: Boolean(values['allow-remote']),
     });
@@ -84,29 +141,37 @@ async function main() {
     return console.log(`Wrote ${file}`);
   }
   if (command === 'shot' || command === 'clip') {
-    const res = await fetch(`http://127.0.0.1:${load().port}/api/trigger`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${loadToken()}` },
-      body: JSON.stringify({ kind: command === 'shot' ? 'screen' : 'clip' }),
-    });
-    if (!res.ok) throw new Error((await res.json()).error);
-    return;
+    return trigger(command === 'shot' ? 'screen' : 'clip');
   }
   if (command === 'proxy') {
     const target = positionals[1];
     if (!target) throw new Error('Usage: screensquire proxy <target>, where <target> is the port or URL of your running dev server, such as 3000 or http://localhost:3000');
-    const proxy = await startDevProxy({
+    // Before the start, or a signal during it would leave the dev server running.
+    let running = null;
+    let shuttingDown = false;
+    const shutDown = async () => {
+      await running.close();
+      process.exit(0);
+    };
+    const onSignal = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      if (running) shutDown();
+    };
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, onSignal);
+    const proxy = running = await startDevProxy({
       config: load(),
       target,
+      childCommand,
       allowRemoteTarget: Boolean(values['allow-remote-target']),
       nextDistDir: values['next-dist-dir'],
     });
-    console.log(`ScreenSquire dev proxy is running for ${cwd}
+    if (shuttingDown) return shutDown();
+    return console.log(`ScreenSquire dev proxy is running for ${cwd}
 Agent: ${describeAgent(proxy.config)}
 Open your app at: ${proxy.openUrl}
 Proxying to:      ${proxy.targetUrl}
 MCP endpoint:     ${proxy.url}${PROXY_BASE}/mcp`);
-    return stopOnSignal(proxy);
   }
   if (command !== 'start') throw new Error(`Unknown command "${command}"\n\n${HELP}`);
   const hub = await startHub({ config: load(), nextDistDir: values['next-dist-dir'] });

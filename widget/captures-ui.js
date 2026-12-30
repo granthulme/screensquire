@@ -1,21 +1,24 @@
 // Captures and what is checked with them: screenshots, regions, picked elements and clips, and the result of a turn.
 import { applyRedactionsToImage, mapRedactions } from './annotate.js';
 import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
-import { collect, componentName, focusedBox, latestProblemId, onProblem, verifyElementPath } from './context.js';
+import { INTERNAL_FETCH, collect, componentName, focusedBox, getProblems, latestProblemId, onProblem, verifyElementPath } from './context.js';
 import { h } from './dom.js';
 import { deepElementAt, isOnScreen, pickElement } from './picker.js';
-import { MAX_ATTACH_GROUPS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, problemSignature } from './triage.js';
+import { MAX_ATTACH_GROUPS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, problemSignature, triageRefsOf } from './triage.js';
 import {
-  VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, buildVerifyErrorPrompt, createSeenSignatureTracker, createVerifyStore, openCompare,
-  planElementScroll, resolveElementPath, restoreScrollPositions, scrollByOffset, scrollableAncestors, snapshotScrollPositions,
-  translateAndClampRegion, updateVerifyBar, wasBoxClipped,
+  VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, baselineHashesOf, buildCheckFailurePrompt, buildVerifyErrorPrompt, canCompare,
+  createSeenSignatureTracker, createVerifyStore, entryFromItem, extractVerifyMeta, failedChecksOf, healthOf, mergeVerify, openCompare,
+  planElementScroll, resolveElementPath, restoreScrollPositions, resumedOutcome, scrollByOffset, scrollableAncestors, signatureHash,
+  snapshotScrollPositions, translateAndClampRegion, updateVerifyBar, wasBoxClipped,
 } from './verify.js';
 
+const MAX_WATCH_TOKENS = 20;
+
 export function createCapturesUi({
-  root, host, main, fab, rec, log, clipBtn, input, companion,
-  state, triage, MAX_DRAFTS, DRAFTS_FULL,
-  getHubNow, isConnected, inOverlay, addDraft, reviewRedactions,
-  captureScaleOf, updateSendBtn, flash, setOpen,
+  BASE, root, host, main, fab, rec, log, clipBtn, input, companion,
+  state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid,
+  getHubNow, isConnected, post, getTokenValue, inOverlay, addDraft, reviewRedactions,
+  captureScaleOf, updateSendBtn, flash, setOpen, rerenderCard,
 }) {
   const seenSignatures = createSeenSignatureTracker(); // what is not new in the next turn
   const verifyStore = createVerifyStore({
@@ -147,8 +150,7 @@ export function createCapturesUi({
         images: [toImage(canvas)],
         thumb: toThumb(canvas),
         ...data,
-        // A card counts from the start of its turn, the list from the start of the session.
-        triageRefs: sent.map(({ signature, lastId, count, totalCount, globalTotalCount }) => ({ signature, lastId, count, totalCount: globalTotalCount ?? totalCount })),
+        triageRefs: triageRefsOf(sent),
       });
       if (!added) return;
       if (!input.value.trim()) input.value = prompt(sent); // fixed wording: nothing from the page may pose as the user
@@ -333,8 +335,11 @@ export function createCapturesUi({
   function syncVerifyCard(itemId) {
     const wrap = log.querySelector(`.changes[data-item-id="${CSS.escape(itemId)}"] > .verify-wrap`);
     const v = verifyStore.get(`${state.chat}:${itemId}`);
-    if (wrap && v) updateVerifyBar(wrap, v, { off: state.busy || !isConnected() });
+    if (wrap && v) updateVerifyBar(wrap, v, { off: state.busy || !isConnected(), availableChecks: state.checks });
+    return Boolean(wrap);
   }
+  // The same for a card that may have had nothing to show until now.
+  const showVerifyCard = (itemId) => syncVerifyCard(itemId) || rerenderCard(itemId);
   const focusVerifyButton = (itemId, action) =>
     log.querySelector(`.changes[data-item-id="${CSS.escape(itemId)}"] button[data-verify-action="${CSS.escape(action)}"]:not(:disabled)`)?.focus({ preventScroll: true });
 
@@ -347,68 +352,112 @@ export function createCapturesUi({
     activeWatch = null;
   }
 
-  // Counts from here on what goes wrong in the page. `attached` holds the signatures of the problems in the message.
-  // `interrupted`: the hub started this turn by itself, perhaps before the page had settled after the last one.
-  function trackTurn(target, attached, { interrupted = false } = {}) {
-    clearPendingTurn();
-    stopActiveWatch({ interrupted }); // a card that was still settling gets its result now
+  // ---------- whose card it is ----------
+  // A tab may only report on the cards of its own messages: another one can show another page. The list survives a reload.
+  let watchTokens = [];
+  try {
+    const saved = JSON.parse(load(sessionStorage, 'watchTokens') ?? '[]');
+    if (Array.isArray(saved)) watchTokens = saved.filter((x) => typeof x === 'string');
+  } catch {
+    // starts empty
+  }
+  function newWatchToken() {
+    const watchToken = makeUuid();
+    watchTokens = [...watchTokens, watchToken].slice(-MAX_WATCH_TOKENS);
+    keep(sessionStorage, 'watchTokens', JSON.stringify(watchTokens));
+    return watchToken;
+  }
+  const ownsWatchToken = (watchToken) => Boolean(watchToken) && watchTokens.includes(watchToken);
+  // For a message that is about to be sent. Null in the companion, which has no page to check.
+  const verifyMetaFor = (drafts) => (companion ? null : extractVerifyMeta(drafts, seenSignatures, { watchToken: newWatchToken() }));
+
+  // ---------- watching ----------
+  // Counts from here on what goes wrong in the page. `isKnown` and `isAttached` say of a signature whether it is an old problem,
+  // and whether it was in the message. `replayedSince`: errors of the server from before the page joined count from that time on.
+  function countProblems({ chatId, watchToken, isKnown, isAttached, replayedSince }) {
     const turn = {
-      chatId: state.chat,
-      startIndex: state.items.length,
-      sawBusy: false,
-      claimed: false,
-      target,
-      baselineSignatures: seenSignatures.snapshot(),
-      attachedSignatures: attached,
+      chatId, watchToken, isAttached, replayedSince,
+      sawEarlierReplay: false,
       newStore: createProblemStore({ maxGroups: 25 }),
       knownStore: createProblemStore({ maxGroups: 25 }),
       globalTotals: new Map(),
       onIngest: null,
       unsub: null,
     };
-    // Runs after the listener that feeds `triage`, so its totals include this problem.
-    turn.unsub = onProblem((problem, meta) => {
+    turn.ingest = (problem, meta) => {
+      if (problem.kind === 'server' && problem.replayed && problem.atMs < turn.replayedSince) {
+        if (problem.atMs >= turn.startedAt) turn.sawEarlierReplay = true;
+        return;
+      }
       const sig = problemSignature(problem);
-      if (!(turn.baselineSignatures.has(sig) ? turn.knownStore : turn.newStore).ingest(problem, meta)) return;
+      if (!(isKnown(sig) ? turn.knownStore : turn.newStore).ingest(problem, meta)) return;
       const total = triage.totalCountFor(sig);
       if (total != null) turn.globalTotals.set(sig, total);
       turn.onIngest?.();
-    });
-    pendingTurn = turn;
+    };
+    turn.unsub = onProblem(turn.ingest); // runs after the listener that feeds `triage`, so its totals include this problem
+    return turn;
   }
 
-  // Ties the pending turn to its card and watches the page until the next message.
-  function claimTurnChanges(item) {
-    const turn = pendingTurn;
-    pendingTurn = null;
-    turn.claimed = true;
-    const cardArrivedProblemId = latestProblemId();
-    const entry = {
-      chatId: turn.chatId, itemId: item.id, status: 'settling', newProblems: [], recurringAttached: [], stillOccurringKnown: [], allBeforeCard: false,
-      target: turn.target, busy: false, error: null, cleanup: null,
+  // `attached` holds the signatures of the problems in the message. `interrupted`: the hub started this turn by itself, perhaps
+  // before the page had settled after the last one.
+  function trackTurn(target, attached, { interrupted = false, watchToken = null } = {}) {
+    clearPendingTurn();
+    stopActiveWatch({ interrupted }); // a card that was still settling gets its result now
+    const baseline = seenSignatures.snapshot();
+    pendingTurn = Object.assign(
+      countProblems({ chatId: state.chat, watchToken, isKnown: (sig) => baseline.has(sig), isAttached: (sig) => attached.has(sig), replayedSince: getHubNow() }),
+      { startIndex: state.items.length, sawBusy: false, target },
+    );
+  }
+
+  // Waits for the page to settle, then keeps the card's result up to date until the next message. Problems up to `arrivedId` came
+  // before the card. `whenQuiet` says what it means that nothing is wrong: { status, send }, or null to leave the card as it is.
+  function watchCard(entry, turn, { arrivedId, whenQuiet }) {
+    let settled = false;
+    let lastSent = null;
+    let unsent = false; // there was no connection
+    let throttleTimer = null;
+    const publish = () => {
+      const health = healthOf(entry);
+      const { summaryProblems: _, ...facts } = health; // their wording can change with every occurrence
+      const key = JSON.stringify(facts);
+      if (key === lastSent || !turn.watchToken || state.chat !== entry.chatId) return;
+      unsent = !post({ t: 'verifyUpdate', itemId: entry.itemId, watchToken: turn.watchToken, health });
+      if (!unsent) lastSent = key;
     };
-    const stampGroups = (list, origin) => list.map((g) => ({ ...g, origin, globalTotalCount: turn.globalTotals.get(g.signature) ?? g.totalCount }));
-    const syncEntry = (withoutErrors = 'clean') => {
+    const globalTotal = (g) => turn.globalTotals.get(g.signature) ?? g.totalCount;
+    const stampGroups = (list, origin) => list.map((g) => ({
+      ...g, origin, globalTotalCount: globalTotal(g), ...(g.suppressed && { suppressed: g.suppressed.map((s) => ({ ...s, totalCount: globalTotal(s) })) }),
+    }));
+    const syncEntry = (quiet) => {
       const fresh = stampGroups(turn.newStore.list(), 'new');
-      const known = turn.knownStore.list().filter((g) => g.lastId > cardArrivedProblemId); // those that stopped before are fixed
-      const recurring = stampGroups(known.filter((g) => turn.attachedSignatures.has(g.signature)), 'recurring');
-      Object.assign(entry, {
-        newProblems: fresh,
-        recurringAttached: recurring,
-        stillOccurringKnown: known.filter((g) => !turn.attachedSignatures.has(g.signature)),
-        allBeforeCard: fresh.length > 0 && fresh.every((g) => g.lastId <= cardArrivedProblemId),
-        status: fresh.length || recurring.length ? 'errors' : withoutErrors,
-      });
+      const known = turn.knownStore.list().filter((g) => g.lastId > arrivedId); // those that stopped before are fixed
+      const recurring = stampGroups(known.filter((g) => turn.isAttached(g.signature)), 'recurring');
+      const outcome = fresh.length || recurring.length ? { status: 'errors', send: true } : quiet();
+      if (outcome) {
+        Object.assign(entry, {
+          live: true,
+          newProblems: fresh,
+          recurringAttached: recurring,
+          stillOccurringKnown: known.filter((g) => !turn.isAttached(g.signature)),
+          allBeforeCard: fresh.length > 0 && fresh.every((g) => g.lastId <= arrivedId),
+          status: outcome.status,
+        });
+        if (outcome.send) publish();
+      }
       syncVerifyCard(entry.itemId);
     };
-    let throttleTimer = null;
+    // Once settled, quiet means that the card stays as it is.
+    const stillQuiet = () => (entry.live ? { status: entry.status, send: false } : null);
     let settleTimer = setTimeout(() => {
       settleTimer = null;
-      syncEntry();
+      settled = true;
+      syncEntry(whenQuiet);
       turn.onIngest = () => {
         throttleTimer ??= setTimeout(() => {
           throttleTimer = null;
-          syncEntry();
+          syncEntry(stillQuiet);
         }, VERIFY_THROTTLE_MS);
       };
     }, VERIFY_SETTLE_MS);
@@ -420,11 +469,82 @@ export function createCapturesUi({
       turn.onIngest = null;
       turn.unsub?.();
       if (activeWatch === stopWatch) activeWatch = null;
-      if (finalize && (late || entry.status === 'settling')) syncEntry(interrupted && entry.status === 'settling' ? 'unchecked' : 'clean');
+      if (!finalize || (settled && !late)) return;
+      const quiet = settled ? stillQuiet : interrupted ? () => (entry.status === 'settling' ? { status: 'unchecked', send: false } : null) : whenQuiet;
+      settled = true;
+      syncEntry(quiet);
     };
     entry.cleanup = stopWatch;
+    entry.resend = () => unsent && publish();
     activeWatch = stopWatch;
+  }
+
+  const entryKey = (itemId) => `${state.chat}:${itemId}`;
+
+  // Ties the pending turn to its card and watches the page until the next message.
+  function claimTurnChanges(item) {
+    const turn = pendingTurn;
+    pendingTurn = null;
+    const kept = item.verify?.target;
+    if (turn.target && kept) Object.assign(turn.target, { beforeCaptureId: kept.beforeCaptureId, beforeImageFile: kept.beforeImageFile, annotated: kept.annotated });
+    const entry = {
+      chatId: turn.chatId, itemId: item.id, status: 'settling', newProblems: [], recurringAttached: [], stillOccurringKnown: [], allBeforeCard: false,
+      target: turn.target, busy: false, error: null, cleanup: null, live: true,
+    };
+    mergeVerify(entry, item.verify);
+    watchCard(entry, turn, { arrivedId: latestProblemId(), whenQuiet: () => ({ status: 'clean', send: true }) });
     verifyStore.set(`${turn.chatId}:${item.id}`, entry);
+  }
+
+  // Only the newest card, with nothing said since, and only by the tab that sent the message.
+  function isWatchable(item) {
+    const i = state.items.findLastIndex((x) => x.type === 'changes');
+    return !companion && state.items[i]?.id === item.id && !state.items.slice(i + 1).some((x) => x.type === 'user')
+      && Boolean(item.verify) && item.verify.healthStaleReason !== 'later-turn' && ownsWatchToken(item.verify.watchToken);
+  }
+
+  // Watches the page for a card whose turn this page has not followed: it was reloaded, or the card was edited. With `fromId`,
+  // problems up to that one are left out.
+  function resumeWatch(item, entry, { arrivedId, fromId = 0, wasEdited = false }) {
+    stopActiveWatch({ finalize: false });
+    const { watchToken, baselineHashes = [], attachedHashes = [], lastChangedAt, turnStartedAt, health } = item.verify;
+    const attached = new Set(attachedHashes);
+    const known = new Set([...baselineHashes, ...attachedHashes]);
+    const turn = countProblems({
+      chatId: state.chat, watchToken, isKnown: (sig) => known.has(signatureHash(sig)), isAttached: (sig) => attached.has(signatureHash(sig)),
+      replayedSince: lastChangedAt ?? turnStartedAt ?? 0,
+    });
+    turn.startedAt = turnStartedAt ?? 0;
+    for (const p of getProblems({ afterId: fromId })) turn.ingest(p);
+    if (!health && !entry.live) entry.status = 'settling';
+    watchCard(entry, turn, { arrivedId, whenQuiet: () => {
+      const outcome = resumedOutcome(health, { wasEdited });
+      // The server failed during the turn, before the last edit, and has not since.
+      return outcome?.status === 'clean' && outcome.send && !wasEdited && turn.sawEarlierReplay ? { status: 'resolved', send: true } : outcome;
+    } });
+  }
+
+  // Gives a card its entry from what the hub has kept, or brings the entry up to date.
+  function hydrateCard(item, { arrivedId }) {
+    const known = verifyStore.get(entryKey(item.id));
+    if (known) {
+      mergeVerify(known, item.verify);
+      known.resend?.(); // it may not have reached the hub before
+      return;
+    }
+    const entry = entryFromItem(state.chat, item, { companion, hasChecks: state.checks.length > 0 });
+    if (!entry) return;
+    verifyStore.set(entryKey(item.id), entry);
+    if (isWatchable(item)) resumeWatch(item, entry, { arrivedId, wasEdited: ['edited', 'reverted'].includes(item.verify.healthStaleReason) });
+  }
+
+  // An edit or a revert from the newest card went through: its page is checked again.
+  function resettle(itemId) {
+    const item = state.items.find((x) => x.type === 'changes' && x.id === itemId);
+    const entry = verifyStore.get(entryKey(itemId));
+    if (!item || !entry || !isWatchable(item)) return;
+    const arrivedId = latestProblemId();
+    resumeWatch(item, entry, { arrivedId, fromId: arrivedId, wasEdited: true });
   }
 
   // Captures the target of an earlier message again: { draft, note } or { error }.
@@ -510,11 +630,32 @@ export function createCapturesUi({
       if (restoreFocus) focusVerifyButton(item.id, action);
     }
   }
+  // The image as the hub has saved it. This page no longer has its own copy.
+  async function loadBeforeImage(target) {
+    const url = new URL(`api/captures/${target.beforeCaptureId}/${target.beforeImageFile}`, BASE);
+    const res = await fetch(url, { headers: { authorization: `Bearer ${getTokenValue()}` }, [INTERNAL_FETCH]: true });
+    if (res.status === 404) {
+      target.beforeCaptureId = null;
+      throw new Error('The Before capture is no longer on disk (it may have been pruned). Use Recapture to take a fresh capture.');
+    }
+    if (!res.ok) throw new Error('The Before capture could not be loaded.');
+    const blob = await res.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('The Before capture could not be read.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   // Only marks the card as busy inside attempt(): that refuses to run while another capture is going on.
   async function compareTarget(item, v) {
-    if (v.busy || !v.target?.beforeImage) return;
-    const { beforeImage, name, redactions } = v.target; // it may be dropped for newer cards in the meantime
+    if (v.busy || !canCompare(v.target)) return;
+    const { name, redactions, annotated } = v.target;
+    let { beforeImage } = v.target; // it may be dropped for newer cards in the meantime
+    const fromDisk = !beforeImage;
     await attempt(() => runCardAction(item, v, 'compare', async () => {
+      if (fromDisk) beforeImage = await loadBeforeImage(v.target);
       const { error, draft, note } = await shootTarget(v.target);
       if (error) throw new Error(error);
       if (host.ownerDocument === document && document.querySelector('dialog:modal')) {
@@ -523,7 +664,7 @@ export function createCapturesUi({
       }
       const strokes = redactions?.length ? await mapRedactions(draft.images[0], redactions) : null;
       const afterImage = strokes ? await applyRedactionsToImage(draft.images[0], strokes, { captureScale: captureScaleOf(draft) }) : draft.images[0];
-      const notes = [note, strokes && 'Mapped redactions from Before (positions may have shifted — review in Annotate before attaching)'];
+      const notes = [note, fromDisk && annotated && !redactions?.length && 'Before includes your annotations', strokes && 'Mapped redactions from Before (positions may have shifted — review in Annotate before attaching)'];
       const choice = await inOverlay(() => openCompare({ root, beforeImage, afterImage, label: name, note: notes.filter(Boolean).join(' · ') || null }));
       if (choice !== 'attach') return true;
       return !(strokes ? await reviewRedactions(draft, strokes) : addDraft(draft));
@@ -551,6 +692,23 @@ export function createCapturesUi({
       } });
       return failed || !ran;
     });
+  }
+
+  // ---------- the project's checks ----------
+  function runChecks(item, v) {
+    v.error = post({ t: 'runChecks', itemId: item.id }) ? null : 'Not connected to the ScreenSquire hub.';
+    syncVerifyCard(item.id);
+  }
+  const cancelChecks = (item) => post({ t: 'cancelChecks', itemId: item.id });
+  // Text only: there is nothing to see of a check.
+  function attachCheckFailures(item, v) {
+    const failed = failedChecksOf(v.checks);
+    if (v.busy || !failed.length) return;
+    const checkFailures = failed.map(({ id, label, status, exitCode, durationMs, summary, output }) => ({ id, label, status, exitCode, durationMs, summary, output }));
+    const name = failed.length > 1 ? `${failed.length} checks` : 'Check failed';
+    if (!addDraft({ kind: 'check failures', name, images: [], thumb: null, context: { capturedAt: new Date().toISOString(), checkFailures } })) return;
+    if (!input.value.trim()) input.value = buildCheckFailurePrompt(failed); // fixed wording, as with problems
+    updateSendBtn();
   }
 
   // Shows the frozen frame and resolves with a rectangle in its pixels, or null.
@@ -644,10 +802,39 @@ export function createCapturesUi({
   }
 
   // ---------- what the hub says about the turn ----------
-  // A card that has just come belongs to the pending turn of its chat.
-  function claimIfPending(item) {
-    if (pendingTurn?.chatId === state.chat) claimTurnChanges(item);
+  // A card that has just come belongs to the pending turn of its chat, unless another tab has sent the message.
+  function claimOrHydrateChanges(item) {
+    const token = item.verify?.watchToken;
+    if (pendingTurn?.chatId === state.chat && (!token || token === pendingTurn.watchToken)) claimTurnChanges(item);
+    else hydrateCard(item, { arrivedId: latestProblemId() });
   }
+
+  // All cards of the chat, oldest first, so that the store keeps the newest.
+  function hydrateVerifyFromChat() {
+    for (const item of state.items) if (item.type === 'changes') hydrateCard(item, { arrivedId: 0 });
+  }
+
+  // A known card has changed, by an edit or a revert.
+  function syncFromItem(item) {
+    const entry = verifyStore.get(entryKey(item.id));
+    if (entry) mergeVerify(entry, item.verify, { fromChat: false });
+  }
+
+  // `change` alters the entry of a card in this chat, which gets one if it had nothing to show.
+  function changeEntry(m, change) {
+    const item = m.chatId === state.chat && state.items.find((x) => x.type === 'changes' && x.id === m.itemId);
+    if (!item) return;
+    if (m.verify) item.verify = m.verify;
+    let entry = verifyStore.get(entryKey(item.id));
+    if (!entry) {
+      entry = entryFromItem(state.chat, item, { companion, hasChecks: true });
+      verifyStore.set(entryKey(item.id), entry);
+    }
+    change(entry);
+    showVerifyCard(item.id);
+  }
+  const applyVerifySynced = (m) => changeEntry(m, (entry) => mergeVerify(entry, m.verify, { fromChat: false }));
+  const applyChecksUpdate = (m) => changeEntry(m, (entry) => (entry.checks = m.checks));
 
   // Connected again during a turn, whose card may have come in the meantime. A queued turn may have begun as well.
   function reconcilePendingTurnOnChat(m) {
@@ -677,8 +864,9 @@ export function createCapturesUi({
     shoot, attachTriage, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
     verifyStore, getVerifyEntry: (chatId, itemId) => verifyStore.get(`${chatId}:${itemId}`), syncVerifyCard,
     seedProblems: (list) => seenSignatures.seed(list), recordProblem: (p) => seenSignatures.record(p),
-    clearPendingTurn, stopActiveWatch, trackTurn, claimIfPending, reconcilePendingTurnOnChat, onStatus,
-    compareTarget, recaptureTarget, attachVerifyErrors,
+    clearPendingTurn, stopActiveWatch, trackTurn, claimOrHydrateChanges, hydrateVerifyFromChat, reconcilePendingTurnOnChat, onStatus,
+    verifyMetaFor, baselineHashes: () => baselineHashesOf(seenSignatures), resettle, syncFromItem, applyVerifySynced, applyChecksUpdate,
+    compareTarget, recaptureTarget, attachVerifyErrors, runChecks, cancelChecks, attachCheckFailures,
     onPageHide,
   };
 }

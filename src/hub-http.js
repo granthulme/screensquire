@@ -1,9 +1,10 @@
 // The hub over HTTP: the widget's files, the companion page, the REST API and the MCP endpoint.
 import { createHmac } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { toPlain } from '../widget/redact.js';
-import { parseDataUrl } from './captures.js';
+import { CAPTURE_ID_RE, parseDataUrl, verifySafeSubdir } from './captures.js';
 import { Chat } from './chat.js';
 import { projectFingerprint, readPrefs, readUserDictation, urlOrigin, validateDictationLayer } from './config.js';
 import {
@@ -18,6 +19,7 @@ import {
   transcribeAudio,
 } from './dictation.js';
 import { MAX_MCP_BODY_BYTES, SUPPORTED_PROTOCOLS } from './mcp.js';
+import { MAX_LOG_BODY_BYTES } from './server-logs.js';
 
 const require = createRequire(import.meta.url);
 
@@ -49,10 +51,20 @@ export const WIDGET_FILES = {
 };
 const COMPANION = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScreenSquire</title><style>html{color-scheme:light dark}body{margin:0}</style><body><script type="module" src="widget.js" data-companion></script></body></html>`;
 
+const NO_LOG_TEXT = 'Give a "message" or a "stack"';
+// What is wrong with the body of POST /api/log, or null.
+function logProblem(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Body must be a JSON object';
+  for (const key of ['message', 'stack', 'method', 'url']) if (body[key] != null && typeof body[key] !== 'string') return `"${key}" must be a string`;
+  if (body.level != null && !['error', 'warn'].includes(body.level)) return '"level" must be "error" or "warn"';
+  if (body.status != null && !(Number.isInteger(body.status) && body.status >= 100 && body.status <= 599)) return '"status" must be an HTTP status';
+  return body.message?.trim() || body.stack?.trim() ? null : NO_LOG_TEXT;
+}
+
 export function createHubHttp({
   config, token, base, prefsAt, dictationAt, chats, turns, installedCache, appStates,
   maxBytes, chatIdRe, goodToken, allowed, isDirectLocal, isLocalPage,
-  getEffectiveDictation, mcp, storage, broadcastChat,
+  getEffectiveDictation, mcp, storage, broadcastChat, serverLogs,
 }) {
   // What to test: the form's values where they are not locked, else the saved ones. Throws on invalid input.
   // A stored or managed key only ever goes to the origin it belongs to.
@@ -147,6 +159,25 @@ export function createHubHttp({
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       return res.end(JSON.stringify(diagnostics));
     }
+    const saved = /^\/api\/captures\/([^/]+)\/([^/]+)$/.exec(route);
+    if (saved) {
+      if (req.method !== 'GET') return reply(405, { error: 'Use GET' });
+      if (!goodToken(/^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1])) return reply(401, { error: 'Wrong or missing token' });
+      const [, id, file] = saved;
+      const ext = /^image-(?:[1-9]|1[0-2])\.(png|jpg|webp)$/.exec(file)?.[1];
+      if (!CAPTURE_ID_RE.test(id) || !ext) return reply(400, { error: 'Invalid capture' });
+      let image = null;
+      try {
+        const { exists, safe, dir } = verifySafeSubdir(config.cwd, 'captures', id);
+        const at = exists && safe ? path.join(dir, file) : null;
+        if (at && lstatSync(at).isFile()) image = readFileSync(at);
+      } catch {
+        // pruned
+      }
+      if (!image) return reply(404, { error: 'That capture is no longer there' });
+      res.writeHead(200, { 'content-type': { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[ext], 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' });
+      return res.end(image);
+    }
     if (req.method !== 'POST') return reply(405, { error: 'Use POST' });
     if (route === '/token') {
       return isLocalPage(req) ? reply(200, { token }) : reply(403, { error: 'Pairing needed' });
@@ -157,6 +188,7 @@ export function createHubHttp({
       '/api/dictate/clean': MAX_CLEAN_BODY_BYTES,
       '/api/dictate/test': MAX_TEST_BODY_BYTES,
       '/api/mcp/test': MAX_TEST_BODY_BYTES,
+      '/api/log': MAX_LOG_BODY_BYTES,
     };
     const limit = limits[route] ?? maxBytes;
     const chunks = [];
@@ -171,6 +203,13 @@ export function createHubHttp({
       body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
     } catch {
       return reply(400, { error: 'Body must be JSON' });
+    }
+    if (route === '/api/log') {
+      const problem = logProblem(body);
+      if (problem) return reply(400, { error: problem });
+      const { message, stack, level, method, url, status } = body;
+      const entry = serverLogs.ingest({ message, stack, level, method, url, status });
+      return entry ? reply(200, { ok: true, id: entry.serverId }) : reply(400, { error: NO_LOG_TEXT });
     }
     const app = String(body.app ?? 'app');
     const plain = () => toPlain(body.state ?? {});

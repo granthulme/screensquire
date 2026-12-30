@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { redactText } from '../widget/redact.js';
 import { AcpAgent } from './acp.js';
 import { getInstalledAgents } from './agents.js';
 import { dataDir, parseDataUrl, saveCapture } from './captures.js';
@@ -17,12 +18,151 @@ export const QUEUE_DRAIN_DELAY_MS = 1000; // longer than the widget's VERIFY_SET
 
 const thumbsOf = (captures) => captures.map((c) => c.thumb).filter((t) => /^data:image\//.test(t ?? ''));
 
+// ---------- what is kept with a card about checking its result ----------
+export const MAX_VERIFY_PERSIST_BYTES = 16 * 1024;
+export const MAX_BASELINE_HASHES = 200;
+const MAX_ATTACHED_HASHES = 10;
+const TARGET_KINDS = ['picked element', 'screenshot of a selected region', 'screenshot'];
+const WATCH_TOKEN = /^[0-9a-f-]{36}$/i;
+const HASH = /^[0-9a-f]{16}$/;
+const HEALTH_STATES = ['clean', 'errors', 'resolved', 'unchecked'];
+const STORAGE_CUT = '\n… [truncated for storage]';
+
+const cleanHashes = (raw, max) => (Array.isArray(raw) ? [...new Set(raw.filter((x) => typeof x === 'string' && HASH.test(x)))].slice(-max) : []);
+const cleanToken = (raw) => (typeof raw === 'string' && WATCH_TOKEN.test(raw) ? raw : null);
+const isText = (v, max) => typeof v === 'string' && v.trim() !== '' && v.length <= max;
+const areNumbers = (...list) => list.every((v) => typeof v === 'number' && Number.isFinite(v));
+const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+// What to capture again, or null if anything about it is out of bounds. The Before image is looked up here: the page says only
+// which of its captures it is.
+function cleanTarget(raw, savedCaptures) {
+  if (!isObject(raw) || !TARGET_KINDS.includes(raw.kind)) return null;
+  if (typeof raw.name !== 'string' || raw.name.trim().length > 40) return null;
+  if (!Number.isInteger(raw.captureIndex) || raw.captureIndex < 0 || raw.captureIndex >= savedCaptures.length) return null;
+  const capture = savedCaptures[raw.captureIndex];
+  const out = { kind: raw.kind, name: raw.name.trim(), annotated: raw.annotated === true };
+  const optional = (key, isValid, copy = (v) => v) => {
+    if (raw[key] == null) return true;
+    if (!isValid(raw[key])) return false;
+    out[key] = copy(raw[key]);
+    return true;
+  };
+  const isRect = (r) => isObject(r) && areNumbers(r.x, r.y, r.width, r.height);
+  let ok = true;
+  if (raw.kind === 'picked element') {
+    ok = optional('selectorSteps', (v) => Array.isArray(v) && v.length >= 1 && v.length <= 12 && v.every((s) => isText(s, 300)), (v) => [...v])
+      && optional('tag', (v) => isText(v, 32))
+      && optional('savedBox', (v) => Array.isArray(v) && v.length === 4 && areNumbers(...v), (v) => [...v])
+      && optional('savedViewport', (v) => isObject(v) && areNumbers(v.width, v.height) && v.width > 0 && v.height > 0, ({ width, height }) => ({ width, height }));
+  } else if (raw.kind === 'screenshot of a selected region') {
+    ok = isRect(raw.region) && raw.region.width > 0 && raw.region.height > 0
+      && optional('region', isRect, ({ x, y, width, height }) => ({ x, y, width, height }))
+      && ['scrollX', 'scrollY', 'viewportWidth', 'viewportHeight'].every((key) => optional(key, (v) => areNumbers(v)));
+  }
+  const isFraction = (v) => areNumbers(v) && v >= 0 && v <= 1;
+  ok &&= optional('redactions',
+    (v) => Array.isArray(v) && v.length <= 50 && v.every((r) => isObject(r) && ['solid', 'blur'].includes(r.style) && [r.x, r.y, r.width, r.height].every(isFraction)),
+    (v) => v.map(({ style, x, y, width, height }) => ({ style, x, y, width, height })));
+  // Without the places of its redactions, a new capture would be attached with what the user had hidden.
+  if (!ok || (capture.context?.annotations?.tools?.redact > 0 && !out.redactions?.length)) return null;
+  const file = capture.images?.[0]?.file;
+  return { ...out, beforeCaptureId: file ? capture.id : null, beforeImageFile: file ? path.posix.basename(file) : null };
+}
+
+const EMPTY_VERIFY = {
+  target: null, turnStartedAt: null, lastChangedAt: null, watchToken: null, hasBaseline: false, baselineHashes: [], attachedHashes: [],
+  health: null, checks: null, healthStale: false, healthStaleReason: null, checksStale: false, checksStaleReason: null,
+};
+
+export function sanitizeVerifyMeta(raw, savedCaptures = [], { turnStartedAt = Date.now() } = {}) {
+  return {
+    ...EMPTY_VERIFY,
+    target: cleanTarget(raw?.target, savedCaptures),
+    turnStartedAt,
+    lastChangedAt: turnStartedAt,
+    watchToken: cleanToken(raw?.watchToken),
+    hasBaseline: Array.isArray(raw?.baselineHashes),
+    baselineHashes: cleanHashes(raw?.baselineHashes, MAX_BASELINE_HASHES),
+    attachedHashes: cleanHashes(raw?.attachedHashes, MAX_ATTACHED_HASHES),
+  };
+}
+
+// The result of watching the page, as the page reports it. Null when it makes no sense.
+export function sanitizeHealth(raw) {
+  if (!isObject(raw) || !HEALTH_STATES.includes(raw.status)) return null;
+  const out = { status: raw.status };
+  for (const key of ['newCount', 'recurringCount', 'knownCount']) {
+    const n = raw[key] ?? 0;
+    if (!Number.isInteger(n) || n < 0 || n > 100) return null;
+    out[key] = n;
+  }
+  out.allBeforeCard = raw.allBeforeCard === true;
+  out.hasBaseline = raw.hasBaseline === true;
+  if (raw.summaryProblems !== undefined) {
+    if (!Array.isArray(raw.summaryProblems) || raw.summaryProblems.length > 10) return null;
+    out.summaryProblems = raw.summaryProblems.filter((s) => typeof s === 'string').map((s) => redactText(s).slice(0, 200));
+  }
+  return out;
+}
+
+const sizeOf = (verify) => Buffer.byteLength(JSON.stringify(verify), 'utf8');
+
+function fitVerify(given) {
+  let verify = given;
+  const over = () => sizeOf(verify) - MAX_VERIFY_PERSIST_BYTES;
+  const results = () => verify.checks?.results ?? [];
+  const cutOutputs = (share) => {
+    const cut = (output) => {
+      const text = output.endsWith(STORAGE_CUT) ? output.slice(0, -STORAGE_CUT.length) : output;
+      const keep = Math.max(0, Math.floor(text.length * share) - STORAGE_CUT.length);
+      return (keep ? text.slice(-keep) : '') + STORAGE_CUT;
+    };
+    verify = { ...verify, checks: { ...verify.checks, results: results().map((r) => (r.output ? { ...r, output: cut(r.output) } : r)) } };
+  };
+  // Several rounds, as how many bytes a character takes differs.
+  for (let round = 0; round < 12 && over() > 0 && results().some((r) => r.output); round++) {
+    const total = results().reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r.output ?? ''), 'utf8'), 0);
+    cutOutputs(Math.max(0, Math.min(0.95, 1 - over() / total)));
+  }
+  while (over() > 0 && verify.health?.summaryProblems?.length) verify = { ...verify, health: { ...verify.health, summaryProblems: verify.health.summaryProblems.slice(0, -1) } };
+  while (over() > 0 && verify.baselineHashes?.length) verify = { ...verify, baselineHashes: verify.baselineHashes.slice(Math.ceil(verify.baselineHashes.length / 4)) };
+  if (over() > 0) verify = { ...verify, target: null };
+  return verify;
+}
+
+// Runs with every change to a card's `verify`. Returns the indexes of the cards it has changed.
+export function enforceVerifyStorageBudget(items) {
+  const cards = items.flatMap((x, i) => (x?.type === 'changes' && x.verify ? [i] : []));
+  const newest = items.findLastIndex((x) => x?.type === 'changes');
+  const newestChecked = cards.findLast((i) => items[i].verify.checks);
+  const changed = [];
+  for (const i of cards) {
+    let { verify } = items[i];
+    if (i !== newest && (verify.baselineHashes?.length || verify.attachedHashes?.length)) verify = { ...verify, baselineHashes: [], attachedHashes: [] };
+    const keepsOutput = (r) => i === newestChecked && ['failed', 'timeout', 'error'].includes(r.status);
+    if (verify.checks?.results?.some((r) => r.output && !keepsOutput(r))) {
+      const results = verify.checks.results.map((r) => {
+        const { output, ...rest } = r;
+        return keepsOutput(r) ? r : rest;
+      });
+      verify = { ...verify, checks: { ...verify.checks, results } };
+    }
+    if (sizeOf(verify) > MAX_VERIFY_PERSIST_BYTES) verify = fitVerify(verify);
+    if (verify === items[i].verify) continue;
+    items[i] = { ...items[i], verify };
+    changed.push(i);
+  }
+  return changed;
+}
+
 export class Chat {
   constructor(config, {
     id = randomUUID(), agent = config.agent, items = [], sessionId = null, chosen = {}, at = Date.now(), turns = null, installedCache = {}, resolveContext = null, getMcpServers = null,
-    canDrain = () => true, onCapturesSaved = null, queueDrainDelayMs = QUEUE_DRAIN_DELAY_MS,
+    canDrain = () => true, onCapturesSaved = null, onFilesChanged = null, beforeTurn = null, afterTurn = null, queueDrainDelayMs = QUEUE_DRAIN_DELAY_MS,
   } = {}) {
-    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext, getMcpServers, canDrain, onCapturesSaved, queueDrainDelayMs }); // at: when the user last wrote
+    Object.assign(this, { config, id, agent, items, sessionId, chosen, at, turns, installedCache, resolveContext, getMcpServers, canDrain, onCapturesSaved, onFilesChanged, beforeTurn, afterTurn, queueDrainDelayMs }); // at: when the user last wrote
+    this.turnVerify = null; // { queueId, verify } of the turn under way
     this.queue = []; // follow-ups written during a turn; in memory only
     this.queuePaused = false;
     this.queuePauseReason = null; // null, 'stopped', 'error', 'git' or 'stop_reason'
@@ -262,7 +402,7 @@ export class Chat {
   }
 
   // `queueId`, `queuedDuringTurn` and `preResolved` are for messages from the queue. `onRecorded` runs once the message is in the transcript.
-  async prompt(text, rawCaptures, { preResolved = false, queuedDuringTurn = false, queueId = null, onRecorded = null } = {}) {
+  async prompt(text, rawCaptures, { preResolved = false, queuedDuringTurn = false, queueId = null, onRecorded = null, verifyMeta = null } = {}) {
     if (this.busy) throw new Error('The agent is still working. Stop it first, or wait.');
     this.clearDrainTimer();
     this.busy = true;
@@ -274,9 +414,13 @@ export class Chat {
     let turnFailed = false;
     let stopReason = 'end_turn';
     let userItemAdded = false;
+    let changesItem = null;
+    const turnStartedAt = Date.now();
+    this.turnVerify = null;
     try {
       const captures = rawCaptures.map((c) => saveCapture(this.config.cwd, preResolved ? c : this.withSources(c)));
       if (queuedDuringTurn) for (const c of captures) c.queuedDuringTurn = true;
+      this.turnVerify = { queueId, verify: sanitizeVerifyMeta(verifyMeta, captures, { turnStartedAt }) };
       const captureIds = captures.map((c) => c.id);
       this.add({ type: 'user', text, thumbs: thumbsOf(rawCaptures), ...(captureIds.length && { captureIds }), ...(queueId && { queueId }) });
       userItemAdded = true;
@@ -285,6 +429,7 @@ export class Chat {
       this.onCapturesSaved?.(captures.length);
       this.status();
       turn = this.turns?.start(this.id) ?? null;
+      await this.beforeTurn?.(this); // nothing else may still be writing to the project
       before = await snapshotTree(this.config.cwd).catch(() => null);
       if (!this.cancelled) {
         await this.start();
@@ -312,7 +457,8 @@ export class Chat {
           const diff = after ? await diffTrees(before.root, before.tree, after.tree) : null;
           if (diff?.files.length) {
             const shared = turn ? this.turns.isShared(turn) : false;
-            this.add({
+            this.onFilesChanged?.(diff.files, before.root);
+            changesItem = {
               type: 'changes',
               id: randomUUID(),
               before: before.tree,
@@ -320,7 +466,10 @@ export class Chat {
               ...diff,
               reverted: [],
               ...(shared && { shared: true }),
-            });
+              verify: { ...(this.turnVerify?.verify ?? sanitizeVerifyMeta(null, [], { turnStartedAt })), lastChangedAt: Date.now() },
+            };
+            this.add(changesItem);
+            this.#supersedeCards();
           }
         }
       } catch {
@@ -328,6 +477,7 @@ export class Chat {
       } finally {
         if (turn) this.turns.end(turn);
         this.busy = false;
+        this.turnVerify = null;
         this.cancelPermissions();
         this.lastUsed = Date.now();
         try {
@@ -338,9 +488,85 @@ export class Chat {
         }
         this.#settleQueue(turnFailed, stopReason);
         this.status(); // last: whoever hears that the turn ended already knows whether the queue goes on
+        const drainPending = Boolean(this.drainTimer) || (this.queue.length > 0 && !this.queuePaused);
+        this.afterTurn?.(this, { changesItem, turnFailed, cancelled: this.cancelled, stopReason, drainPending });
       }
     }
     return { userItemAdded, failed: turnFailed };
+  }
+
+  // ---------- checking a turn's result ----------
+  broadcastVerify(indexes) {
+    for (const i of new Set(indexes)) {
+      const { id, verify } = this.items[i];
+      this.broadcast({ t: 'verifySynced', chatId: this.id, itemId: id, verify });
+    }
+  }
+
+  // Changes what is known about a card's result. The clients update the card in place, so open editors survive.
+  putVerify(i, change) {
+    this.items[i] = { ...this.items[i], verify: { ...EMPTY_VERIFY, ...this.items[i].verify, ...change } };
+    this.broadcastVerify([i, ...enforceVerifyStorageBudget(this.items)]);
+  }
+
+  // A new card has come: what was found out about the earlier ones is no longer about the current files.
+  #supersedeCards() {
+    const newest = this.items.length - 1;
+    const changed = [];
+    this.items.forEach((it, i) => {
+      if (it.type !== 'changes' || i === newest || !(it.verify?.health || it.verify?.checks)) return;
+      const { health, checks } = it.verify;
+      this.items[i] = { ...it, verify: {
+        ...it.verify,
+        ...(health && { healthStale: true, healthStaleReason: 'later-turn' }),
+        ...(checks && { checksStale: true, checksStaleReason: 'later-turn' }),
+      } };
+      changed.push(i);
+    });
+    this.broadcastVerify([...changed, ...enforceVerifyStorageBudget(this.items)]);
+  }
+
+  // After an edit or a revert from the card. `fields` are what that changed about the card itself. The item is read here, after
+  // the disk was written, as its `verify` may have changed in the meantime.
+  putEdited(itemId, reason, fieldsOf) {
+    const i = this.items.findIndex((x) => x?.type === 'changes' && x.id === itemId);
+    if (i < 0) return;
+    const latest = this.items[i];
+    const { verify } = latest;
+    const next = { ...latest, ...fieldsOf(latest) };
+    if (verify) {
+      next.verify = {
+        ...verify,
+        lastChangedAt: Date.now(),
+        ...((verify.health || verify.watchToken) && verify.healthStaleReason !== 'later-turn' && { healthStale: true, healthStaleReason: reason }),
+        ...(verify.checks && verify.checksStaleReason !== 'later-turn' && { checksStale: true, checksStaleReason: reason }),
+      };
+    }
+    this.items[i] = next;
+    const others = enforceVerifyStorageBudget(this.items);
+    this.put(i, this.items[i]);
+    this.broadcastVerify(others.filter((j) => j !== i));
+    this.save();
+  }
+
+  // Only for the newest card, with nothing said since. Anything else comes too late and is ignored.
+  updateHealth(itemId, watchToken, rawHealth) {
+    const i = this.items.findLastIndex((x) => x?.type === 'changes');
+    const item = this.items[i];
+    if (!item || item.id !== itemId || this.items.slice(i + 1).some((x) => x.type === 'user')) return false;
+    if (item.verify?.watchToken && item.verify.watchToken !== watchToken) return false;
+    const health = sanitizeHealth(rawHealth);
+    if (!health) return false;
+    this.putVerify(i, { health, healthStale: false, healthStaleReason: null });
+    this.save();
+    return true;
+  }
+
+  // A queued message has begun: what its page has seen go wrong while it waited is not new.
+  updateTurnBaseline(queueId, watchToken, rawHashes) {
+    const turn = this.turnVerify;
+    if (!turn || !queueId || turn.queueId !== queueId || !turn.verify.watchToken || turn.verify.watchToken !== watchToken || !Array.isArray(rawHashes)) return;
+    Object.assign(turn.verify, { baselineHashes: cleanHashes(rawHashes, MAX_BASELINE_HASHES), hasBaseline: true });
   }
 
   // ---------- follow-up queue ----------
@@ -392,7 +618,7 @@ export class Chat {
   }
 
   // Everything that can be wrong with a message is found here, while its writer still has it.
-  enqueue(text, rawCaptures = [], { id } = {}) {
+  enqueue(text, rawCaptures = [], { id, verifyMeta = null } = {}) {
     if (this.deleted) throw new Error('This chat was deleted.');
     if (!text.trim() && !rawCaptures.length) throw new Error('Write a message or attach something first.');
     if (this.queue.length >= MAX_QUEUE) throw new Error(`Queue is full (up to ${MAX_QUEUE} follow-up messages).`);
@@ -405,7 +631,7 @@ export class Chat {
       if (video) parseDataUrl(video);
     }
     const captures = rawCaptures.map((c) => this.withSources(c));
-    const item = { id: id ?? randomUUID(), text, rawCaptures: captures, thumbs: thumbsOf(captures), captureCount: captures.length, queuedDuringTurn: Boolean(this.busy), createdAt: Date.now() };
+    const item = { id: id ?? randomUUID(), text, rawCaptures: captures, thumbs: thumbsOf(captures), captureCount: captures.length, queuedDuringTurn: Boolean(this.busy), createdAt: Date.now(), verifyMeta };
     const hadPausedItems = this.queuePaused && this.queue.length > 0;
     this.queue.push(item);
     if (this.busy) this.#setPause();
@@ -488,7 +714,7 @@ export class Chat {
     let failure = null;
     try {
       const { userItemAdded, failed } = await this.prompt(item.text, item.rawCaptures, {
-        preResolved: true, queuedDuringTurn: item.queuedDuringTurn, queueId: item.id, onRecorded: () => (recorded = true),
+        preResolved: true, queuedDuringTurn: item.queuedDuringTurn, queueId: item.id, onRecorded: () => (recorded = true), verifyMeta: item.verifyMeta,
       });
       if (userItemAdded || !failed) return;
     } catch (err) {

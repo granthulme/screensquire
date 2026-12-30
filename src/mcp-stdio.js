@@ -26,8 +26,16 @@ function errorReplyFor(parsed, message) {
   return null;
 }
 
+const NO_HUB = 'No running ScreenSquire hub found for this project. Start your dev server or run `screensquire` / `screensquire proxy`, or pass --url.';
+// Nothing was sent yet, so sending it again cannot repeat an action.
+const PRE_CONNECT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
+const isPreConnectError = (err) => PRE_CONNECT_CODES.has(err?.code) || PRE_CONNECT_CODES.has(err?.cause?.code);
+
+// Either `url`, or `resolveUrl` and `verifyUrl` to find the hub of the project and to check it before each message.
 export async function runMcpStdio({
   url,
+  resolveUrl = null,
+  verifyUrl = null,
   token,
   chatId = null,
   allowRemote = false,
@@ -38,17 +46,20 @@ export async function runMcpStdio({
   fetchImpl = fetch,
   registerSignals = true,
 } = {}) {
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(url);
-  } catch {
-    throw new Error(`Invalid MCP hub URL: "${url}"`);
-  }
-  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    throw new Error(`MCP hub URL must use http:// or https:// (got "${parsedUrl.protocol}")`);
-  }
-  if (!allowRemote && !isLoopbackUrl(url)) {
-    throw new Error(`Refusing non-loopback MCP hub URL "${url}" without --allow-remote.`);
+  const discovery = url === undefined && Boolean(resolveUrl && verifyUrl);
+  if (!discovery) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      throw new Error(`Invalid MCP hub URL: "${url}"`);
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`MCP hub URL must use http:// or https:// (got "${parsedUrl.protocol}")`);
+    }
+    if (!allowRemote && !isLoopbackUrl(url)) {
+      throw new Error(`Refusing non-loopback MCP hub URL "${url}" without --allow-remote.`);
+    }
   }
   if (!token) {
     throw new Error('Missing ScreenSquire token. Run `screensquire token` or set SCREENSQUIRE_TOKEN.');
@@ -61,6 +72,32 @@ export async function runMcpStdio({
   const writeLine = (msg) => {
     if (msg === null || msg === undefined) return;
     stdout.write(JSON.stringify(msg) + '\n');
+  };
+
+  let activeBaseUrl = null;
+  let activeMcpUrl = null;
+  let loggedUrl = null;
+  let targeting = null;
+  const forget = (mcpUrl) => {
+    if (activeMcpUrl === mcpUrl) activeBaseUrl = activeMcpUrl = null;
+  };
+  async function findTarget() {
+    if (activeBaseUrl && !(await verifyUrl(activeBaseUrl)).ok) activeBaseUrl = activeMcpUrl = null;
+    if (!activeBaseUrl) {
+      const found = await resolveUrl();
+      if (!found?.mcpUrl || !isLoopbackUrl(found.mcpUrl)) throw Object.assign(new Error(found?.tlsError?.message ?? NO_HUB), { noHub: true });
+      activeBaseUrl = found.baseUrl;
+      activeMcpUrl = found.mcpUrl;
+      if (loggedUrl !== activeMcpUrl) stderr.write(`[screensquire mcp] Connected to ${activeMcpUrl}\n`);
+      loggedUrl = activeMcpUrl;
+    }
+    return activeMcpUrl;
+  }
+  // Checked again for every message, as another process may have taken the port. Messages that arrive together share one check.
+  const currentTarget = () => {
+    if (!discovery) return url;
+    targeting ??= findTarget().finally(() => (targeting = null));
+    return targeting;
   };
 
   const forward = async (rawLine) => {
@@ -76,6 +113,7 @@ export async function runMcpStdio({
 
     const ac = new AbortController();
     controllers.add(ac);
+    let target = url;
     try {
       const headers = {
         'content-type': 'application/json',
@@ -84,13 +122,23 @@ export async function runMcpStdio({
         ...(chatId ? { 'x-screensquire-chat': chatId } : {}),
         ...(protocolVersion ? { 'mcp-protocol-version': protocolVersion } : {}),
       };
-      const res = await fetchImpl(url, {
+      const send = () => fetchImpl(target, {
         method: 'POST',
         headers,
         body: trimmed,
         redirect: 'manual',
         signal: ac.signal,
       });
+      target = await currentTarget();
+      let res;
+      try {
+        res = await send();
+      } catch (err) {
+        if (!discovery || ac.signal.aborted || !isPreConnectError(err)) throw err;
+        forget(target);
+        target = await currentTarget();
+        res = await send();
+      }
       if (res.status >= 300 && res.status < 400) {
         const reply = errorReplyFor(parsed, `MCP hub returned redirect (${res.status}); redirects are not followed with auth headers.`);
         writeLine(reply);
@@ -116,9 +164,14 @@ export async function runMcpStdio({
     } catch (err) {
       if (ac.signal.aborted) return;
       const tls = classifyTlsError(err);
-      const message = tls.isTls
-        ? tls.message
-        : `Could not reach ScreenSquire MCP hub at ${url} (${err?.cause?.code ?? err?.code ?? err?.message}). Start your Vite dev server or run \`screensquire\` first.`;
+      const code = err?.cause?.code ?? err?.code ?? err?.message;
+      let message;
+      if (err?.noHub) message = err.message;
+      else if (tls.isTls) message = tls.message;
+      else if (discovery && !isPreConnectError(err)) {
+        message = `Connection to ScreenSquire MCP hub dropped after sending the request (${code}); the action may have already run — inspect the page before retrying.`;
+      } else message = `Could not reach ScreenSquire MCP hub at ${target} (${code}). Start your Vite dev server or run \`screensquire\` first.`;
+      if (discovery) forget(target);
       stderr.write(`[screensquire mcp] ${message}\n`);
       writeLine(errorReplyFor(parsed, message));
     } finally {

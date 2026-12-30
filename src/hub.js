@@ -1,15 +1,18 @@
-import { timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { Chat } from './chat.js';
-import { dictationFile, loadConfig, loadToken, mcpFile, prefsFile, resolveEffectiveDictation } from './config.js';
+import { createCheckRunner } from './checks.js';
+import { dictationFile, loadConfig, loadToken, mcpFile, prefsFile, publicChecks, resolveEffectiveDictation } from './config.js';
 import { createHubHttp } from './hub-http.js';
 import { createHubMcp } from './hub-mcp.js';
 import { createHubStorage } from './hub-storage.js';
 import { createHubWs } from './hub-ws.js';
 import { MCP_CALL_BUDGET_MS } from './mcp.js';
+import { registerHub } from './registry.js';
+import { createServerLogStore } from './server-logs.js';
 import { createSourceResolver } from './sourcemap.js';
 
 const MAX_BYTES = 80 * 1024 * 1024;
@@ -35,7 +38,7 @@ export function formatHostForUrl(addr) {
   return raw === '0.0.0.0' || !raw ? '127.0.0.1' : raw;
 }
 
-// Returns { handle, upgrade, close, snapshotViteModules } so it can run alone or inside another dev server under `base`.
+// Returns { handle, upgrade, close, serverLogs, snapshotViteModules } so it can run alone or inside another dev server under `base`.
 export function createHub(options = {}) {
   const config = options.config ?? loadConfig(options.cwd ?? process.cwd());
   const token = options.token ?? loadToken();
@@ -54,8 +57,16 @@ export function createHub(options = {}) {
   const installedCache = options.installedCache ?? {}; // { ttlMs, now }: how long the list of installed agents is kept
   const getEffectiveDictation = () => resolveEffectiveDictation(config, dictationAt);
   const sourceResolver = createSourceResolver({ cwd: config.cwd, viteServer: options.viteServer ?? null, nextDistDir: options.nextDistDir ?? '.next' });
-  const resolveContext = options.resolveContext ?? ((context) => sourceResolver.resolveContext(context));
+  const hubInstanceId = randomUUID();
+  const serverLogs = createServerLogStore({
+    hubInstanceId, sourceResolver,
+    onError: (error, { updated }) => broadcastChat({ t: 'serverError', hubInstanceId, error, updated }),
+  });
+  const resolveContext = options.resolveContext ?? ((context) => sourceResolver.resolveContext(context, { lookupServerError: serverLogs.getById }));
+  const checkRunner = createCheckRunner({ cwd: config.cwd, checks: config.checks ?? {}, sourceResolver });
+  const autoCheckIds = publicChecks(config).filter((c) => c.auto).map((c) => c.id);
   const chats = new Map();
+  const anyChatBusy = () => [...chats.values()].some((c) => c.busy);
   const deleted = new Map(); // kept in memory only, so a delete can be undone until the hub stops
   const allSockets = new Set(); // every authenticated WS (chat + presence-only)
   const chatSockets = new Set(); // ONLY sockets that have joined a chat
@@ -130,9 +141,24 @@ export function createHub(options = {}) {
     return live.length;
   };
 
+  // When the project was last changed from here. A server error last seen before that may be fixed. The time is that of the
+  // files and not of the turn's end, or errors from after the last edit would count as older. `root`: what the paths start from.
+  let latestChangedMtimeMs = 0;
+  function noteChangedFiles(files, root = config.cwd) {
+    for (const f of files) {
+      let mtimeMs;
+      try {
+        ({ mtimeMs } = statSync(path.join(root, f.path)));
+      } catch {
+        mtimeMs = Date.now(); // deleted
+      }
+      latestChangedMtimeMs = Math.max(latestChangedMtimeMs, mtimeMs);
+    }
+  }
+
   // First of the parts, as its clean-up starts at once. What it asks of the MCP part it asks later.
   const storage = createHubStorage({
-    config, chats, deleted, installedCache, packageVersion: PACKAGE_VERSION, chatIdRe: CHAT_ID,
+    config, chats, deleted, installedCache, packageVersion: PACKAGE_VERSION, chatIdRe: CHAT_ID, hubInstanceId,
     getEffectiveDictation, getEffectiveMcp: () => mcp.getEffectiveMcp(), countLiveMcpPages: () => mcp.countLiveMcpPages(), mcpEndpointUrl,
     isClosed, quietly,
   });
@@ -142,11 +168,19 @@ export function createHub(options = {}) {
     allSockets, socketMeta, appStates, sourceResolver,
     mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs,
     broadcastAll, isClosed, quietly,
+    getServerErrorGroups: (opts) => serverLogs.groupedRecent({ ...opts, resolvedBeforeMs: latestChangedMtimeMs }),
   });
 
   const queueOptions = {
     canDrain: () => !closed && !wsLayer.isGitBusy(), // so a turn that is still ending when the hub closes starts no other
     onCapturesSaved: (n) => n > 0 && storage.scheduleCapturePrune(),
+    onFilesChanged: noteChangedFiles,
+    beforeTurn: () => checkRunner.cancelAllAndWait(), // a check can write to the project, which the turn would be blamed for
+    afterTurn: (chat, { changesItem, turnFailed, cancelled, stopReason, drainPending }) => {
+      if (!autoCheckIds.length || !changesItem || turnFailed || cancelled || stopReason !== 'end_turn' || drainPending) return;
+      if (closed || anyChatBusy() || wsLayer.isGitBusy()) return;
+      quietly(() => wsLayer.startChecksForItem(chat, changesItem.id, autoCheckIds));
+    },
   };
   function openChat(id, agent) {
     let chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, mcp.buildAcpMcpServers, queueOptions);
@@ -168,6 +202,7 @@ export function createHub(options = {}) {
     const chat = chats.get(id) ?? Chat.restore(config, id, turns, installedCache, resolveContext, mcp.buildAcpMcpServers, queueOptions);
     if (!chat) return;
     if (chat.busy) throw new Error('The agent is still working in that chat. Stop it first.');
+    checkRunner.cancelChat(id);
     chat.deletedAt = Date.now();
     storage.noteDeleted(chat); // before the chat's file goes, or a crash in between would lose track of its captures
     chat.delete();
@@ -189,13 +224,14 @@ export function createHub(options = {}) {
   const httpLayer = createHubHttp({
     config, token, base, prefsAt, dictationAt, chats, turns, installedCache, appStates,
     maxBytes: MAX_BYTES, chatIdRe: CHAT_ID, goodToken, allowed, isDirectLocal, isLocalPage,
-    getEffectiveDictation, mcp, storage, broadcastChat,
+    getEffectiveDictation, mcp, storage, broadcastChat, serverLogs,
   });
 
   const wsLayer = createHubWs({
     config, base, prefsAt, dictationAt, mcpAt, wss, chats, allSockets, chatSockets, socketMeta, turns, installedCache,
     sourceResolver, resolveContext, attachAppStates, goodToken, allowed, getEffectiveDictation,
-    mcp, storage, openChat, deleteChat, undeleteChat, broadcastChat, broadcastAll, queueOptions,
+    mcp, storage, openChat, deleteChat, undeleteChat, broadcastChat, broadcastAll, queueOptions, checkRunner, anyChatBusy,
+    hubInstanceId, serverLogs,
   });
 
   function close() {
@@ -205,6 +241,8 @@ export function createHub(options = {}) {
     storage.stopTimers();
     mcp.close();
     storage.removeLiveInstance();
+    checkRunner.cancelAll();
+    serverLogs.close();
     chats.forEach((c) => c.stop());
     allSockets.forEach((ws) => ws.terminate());
     wss.close();
@@ -212,9 +250,10 @@ export function createHub(options = {}) {
     deleted.clear();
   }
 
-  return { config, token, handle: httpLayer.handle, upgrade: wsLayer.upgrade, close, snapshotViteModules: sourceResolver.snapshotViteModules };
+  return { config, token, handle: httpLayer.handle, upgrade: wsLayer.upgrade, close, serverLogs, snapshotViteModules: sourceResolver.snapshotViteModules };
 }
 
+// `mode`, and `register: false`, are about the entry in .screensquire/hub.json, through which other processes find this hub.
 export async function startHub(options = {}) {
   let hubUrl = null;
   const hub = createHub({ ...options, getHubUrl: options.getHubUrl ?? (() => hubUrl) });
@@ -231,7 +270,9 @@ export async function startHub(options = {}) {
     throw err;
   }
   if (options.unref) server.unref();
+  let reg = null;
   const closeSync = () => {
+    reg?.unregister();
     hub.close();
     server.closeAllConnections();
     server.close();
@@ -239,12 +280,14 @@ export async function startHub(options = {}) {
   const addr = server.address();
   const port = addr.port;
   hubUrl = `http://${formatHostForUrl(addr)}:${port}`;
+  if (options.register !== false) reg = registerHub(hub.config.cwd, { url: hubUrl, mode: options.mode ?? 'standalone' });
   return {
     ...hub,
     port,
     url: hubUrl,
     closeSync, // for exit handlers
     close: () => {
+      reg?.unregister();
       hub.close();
       server.closeAllConnections();
       return new Promise((r) => server.close(r));

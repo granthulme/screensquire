@@ -7,7 +7,7 @@ ScreenSquire is an in-app AI coding assistant that lets a developer capture scre
 Zero-build pure ESM (`"type": "module"`), targeting **Node >= 22** with minimal dependencies (`ws`, `modern-screenshot`, optional peers `vite`, `next` and `react`).
 
 ```
-bin/cli.js          CLI entrypoint (`start`, `proxy <target>`, `init`, `shot`, `clip`, `token`, `mcp`; `--next-dist-dir` for `start` and `proxy`)
+bin/cli.js          CLI entrypoint (`start`, `proxy <target> [-- <cmd>]`, `init`, `shot`, `clip`, `token`, `mcp`; `--next-dist-dir` for `start` and `proxy`)
 src/
   hub.js            Hub coordinator: shared state, host/origin/token guards, chat lifecycle, teardown order (`createHub`, `startHub`). The `hub-*.js` parts get what they need as arguments and never import `hub.js` or each other
   hub-storage.js    Deleted-chat lease records, capture pruning, diagnostics (`createHubStorage`)
@@ -16,9 +16,14 @@ src/
   hub-ws.js         WebSocket handshake and dispatch, git turn lock, file edits, branch and commit actions (`createHubWs`, `publicRepo`)
   mcp.js            Zero-dependency MCP JSON-RPC 2.0 Streamable HTTP protocol engine, validation, enrichment & 64 KB serialization
   mcp-stdio.js      Concurrent stdio-to-Streamable-HTTP bridge (`screensquire mcp`) with loopback guard and TLS error classification
+  registry.js       Finding the running hubs of a project: `.screensquire/hub.json` with lock, HMAC check (`registerHub`, `verifyHub`, `discoverHubs`)
+  checks.js         Runs the project's configured checks after a turn, one at a time, with timeout and cancel (`createCheckRunner`)
+  server-logs.js    Errors of the app's server from stderr or `POST /api/log`, matched with failed requests (`createServerLogStore`, `splitErrors`)
+  log-redact.js     Secret redaction for program output (`redactLogText`, `collectEnvSecretValues`, `stripAnsi`)
+  process-group.js  Signals for a child process and all it has started (`signalGroup`, `groupGone`)
   vite.js           Vite dev-only plugin (mounts hub at `/__screensquire`, injects widget)
   vite.d.ts         Type declarations for `screensquire/vite`
-  proxy.js          Dev proxy for any dev server: hub at `/__screensquire`, byte-preserving streaming HTML injection, CSP relaxation, header rewriting, upgrade tunnels (`startDevProxy`)
+  proxy.js          Dev proxy for any dev server: hub at `/__screensquire`, byte-preserving streaming HTML injection, CSP relaxation, header rewriting, upgrade tunnels, the dev server as a child process (`startDevProxy`)
   next.js           Next.js 15/16 config wrapper, dev only (`withScreenSquire`, `closeNextHub`): one hub for all processes of `next dev`
   next.d.ts         Type declarations for `screensquire/next`
   next-script.js    `<ScreenSquire />` for server and client bundles; no Node imports, literal `process.env.*` expressions
@@ -47,7 +52,7 @@ widget/
   layout.js         Floating/docked panel layout, resize handles and size limits (`attachPanelLayout`, `effectiveDimensions`)
   verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
-  stack.js          Pure stack trace parser for Chromium, Firefox and Safari, shared with `src/sourcemap.js` (`parseStackLine`, `parseStackFrames`)
+  stack.js          Pure stack trace parser for Chromium, Firefox, Safari and Python, and text and path normalizing for grouping, shared with the hub (`parseStackLine`, `parseStackFrames`, `normalizeText`, `normalizedPathname`)
   mcp.js            Browser-side live-page MCP tool executor (8 read/interactive tools, same-origin + hub-base guards, open shadow DOM walker)
   picker.js         Element picker: numbered pins with notes, one or many per pick, wheel scrolling through its shield (`pickElement`, `deepElementAt`, `isOnScreen`)
   prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
@@ -82,6 +87,12 @@ test/
   - `GET <base>/api/identify` proves with an HMAC over nonce and project fingerprint that a hub has the user's token and serves that project. `src/next.js` uses it to probe a taken port and never sends the Bearer token there.
   - `withScreenSquire` acts in `phase-development-server` only. `SCREENSQUIRE_NEXT_HUB_URL` counts only with a matching `SCREENSQUIRE_NEXT_HUB_PROJECT` and a loopback URL. Both, and `NEXT_PUBLIC_SCREENSQUIRE_URL`, are removed from the environment of agents in `src/acp.js`.
   - Files in Next.js's `distDir` are read for their source maps only and never reported as source files. `turbopack:///[project]/` is also looked up from the folders above `cwd`, but only files inside `cwd` count.
+  - Hub discovery (`src/registry.js`): `.screensquire/hub.json` is an untrusted hint. Only loopback URLs count, and the Bearer token is sent to a hub only after `verifyHub`. `screensquire mcp` checks this before every message, and repeats a request only if it certainly never arrived.
+  - Checks (`src/checks.js`): the page names check ids only and never sees `command`, `args` or `env` (`publicChecks`). `NESTED_VARS` and `SECRET_VARS` are stripped. No check may still run when a turn's snapshot is taken or a git action starts.
+  - Program output (`src/log-redact.js`) is redacted on whole lines and **before** it is cut, then goes through `sanitizeText`.
+  - Server errors (`src/server-logs.js`): `trustLocalLines` is only for text the hub has read itself. A `server` problem from the page is replaced by the hub's own record, found by `(hubInstanceId, serverId)`, or else treated as any browser text. `serverError` goes to joined chats only (`broadcastChat`).
+  - `screensquire proxy -- <cmd>`: the child leads its own process group. Signal handlers are installed before it starts, and closing the proxy ends the whole group.
+- **Kept verification** (`item.verify` in `src/chat.js`): at most 16 KB per card, never `baseImage`. `verifyUpdate` counts only for the newest card and with its `watchToken`. `healthStale` and `checksStale` are cleared separately, each by its own new result.
 - **Follow-up queue** (`src/chat.js`): the hub owns it, in memory only. At the end of a turn the order is `save()`, pause decision, `queue` broadcast, `status` broadcast, because the page decides on `status` whether the next message is about to start. It goes on by itself only after `end_turn` and while `canDrain()` (hub open, no git action). A new message never lifts the pause of an idle chat. A message that did not reach the transcript goes back to the front. The page keeps a copy (`pendingEnqueues`) until the hub has confirmed the id.
 - **Closed panel**: the approval popover (`widget/fab.js`) never takes the focus, offers **Allow** only for one short line that is fully visible, and ignores clicks on it for 350 ms. A tab with the panel closed joins its chat (which starts an agent) only if `needsChat()` (`widget/app.js`).
 - **Git safety**: Turn snapshots, diffs, and reverts use temporary `GIT_INDEX_FILE` indexes so the user's real git staging area is never disturbed.

@@ -53,6 +53,20 @@ function emitProblem(fields) {
   return entry;
 }
 
+// A problem the page was told of: an error of its server. Keeps the time given with it. With `updated`, changes the problem
+// `existingId`, whose summary stays. Returns the problem, or undefined if that one is no longer kept.
+export function emitExternalProblem(fields, { updated = false, existingId = null } = {}) {
+  if (!updated) {
+    const { at = now(), atMs = null, hubInstanceId = null, serverId = null, correlated = null } = fields;
+    return emitProblem({ ...fields, at, atMs, hubInstanceId, serverId, correlated });
+  }
+  const entry = problems.find((p) => p.id === existingId);
+  if (!entry) return undefined;
+  Object.assign(entry, { detail: fields.detail, correlated: fields.correlated ?? null });
+  notify(entry, { updated: true });
+  return entry;
+}
+
 // Firefox and Safari leave `Name: message` out of the stack.
 export function errorText(err) {
   const name = err?.name ? String(err.name) : 'Error';

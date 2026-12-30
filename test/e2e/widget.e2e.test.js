@@ -1636,7 +1636,7 @@ test('settings sits in the title bar, mic is icon-only next to send, right-click
 const checks = [];
 const check = (name, run) => checks.push([name, run]);
 // A project with git, because only there a turn that edits files gets a `changes` card. Returns its address.
-const gitSite = async (t) => (await startGitSite(t, { fixture: FIXTURE, token: TOKEN })).url;
+const gitSite = async (t, more = {}) => (await startGitSite(t, { fixture: FIXTURE, token: TOKEN, ...more })).url;
 
 const BLUE = [30, 100, 220];
 const RED = [210, 30, 30];
@@ -1742,7 +1742,8 @@ check('the changes card tells new problems from old ones, and attaches them safe
   await logErrors(page, hostile);
   await expectStatus(third, '1 new runtime problem during this turn');
   assert.equal(await third.locator('.verify-status.bad').count(), 1);
-  await expectStatus(second, 'No new runtime errors (1 earlier problem still occurring)'); // no longer watched
+  await expectStatus(second, 'No new runtime errors (1 earlier problem still occurring) (outdated — files superseded)'); // no longer watched
+  assert.equal(await second.locator('.verify-status.dim').count(), 1);
 
   const users = await page.locator('.user').count();
   await cardButton(third, 'Attach errors').click();
@@ -2041,7 +2042,7 @@ check('a region follows the window and the panes it was captured in', async (t) 
   }
 });
 
-check('a card keeps its bar through a lost connection, waits while the agent works, and is plain after a reload', async (t) => {
+check('a card keeps its bar through a lost connection, waits while the agent works, and is there after a reload', async (t) => {
   let cutAfterPrompt = false;
   const page = await open(t, {
     site: await gitSite(t),
@@ -2090,7 +2091,245 @@ check('a card keeps its bar through a lost connection, waits while the agent wor
   await page.reload();
   await page.locator('button.send[aria-label=Send]:not(:disabled)').waitFor();
   await page.locator('.changes').waitFor();
-  assert.equal(await page.locator('.verify-wrap').count(), 0);
+  await expectStatus(first, 'No new runtime errors');
+  for (const name of ['Compare', 'Recapture']) assert.equal(await cardButton(first, name).isVisible(), true, name);
+});
+
+// ---------- after a reload ----------
+const latestCard = (page) => page.locator('.changes').last();
+async function reload(page) {
+  await page.reload();
+  await page.locator('button.send:not(:disabled), .stop-btn:not([hidden])').first().waitFor();
+}
+// The app logs what is in its localStorage under "boom" whenever it has loaded.
+const boomOnLoad = (p) => p.addInitScript(() => addEventListener('load', () => setTimeout(() => localStorage.boom && console.error(localStorage.boom), 100)));
+const setBoom = (page, text) => page.evaluate((value) => (value ? (localStorage.boom = value) : localStorage.removeItem('boom')), text);
+const SETTLED_MS = 1200; // longer than the page is given to settle
+async function saveHunk(page, card, text) {
+  if (!(await card.locator('.chg-file').first().evaluate((el) => el.open))) await card.locator('.chg-file > summary').first().click();
+  await card.locator('button[data-changes-action=edit-hunk]').first().click();
+  await card.locator('textarea[data-edit-path]').fill(text);
+  await card.locator('button[data-changes-action=save-hunk]').click();
+  await card.locator('.chg-tag.ok', { hasText: 'Saved' }).waitFor();
+}
+
+check('after a reload, Compare takes the picture from the hub, and redactions are still reviewed', async (t) => {
+  let pruned = false;
+  const page = await open(t, {
+    site: await gitSite(t),
+    setup: (p) => p.route('**/api/captures/**', (route) => (pruned ? route.fulfill({ status: 404, body: '' }) : route.continue())),
+  });
+  await pick(page, page.locator('#target'));
+  await sendEdit(page);
+  await reload(page);
+  await expectStatus(latestCard(page), 'No new runtime errors');
+  await replaceTarget(page, BLUE);
+  await openCompare(page, latestCard(page));
+  assert.doesNotMatch((await page.locator('.compare-meta').allTextContents()).join(), /annotations/);
+  const [before, after] = await compared(page);
+  assertColor(before.center, GREEN, 'before', 4);
+  assertColor(after.center, BLUE, 'after', 4);
+  await closeCompare(page);
+  assertColor((await recapture(page, latestCard(page))).center, BLUE, 'recaptured');
+
+  await pick(page, page.locator('#target'));
+  await annotateChip(page);
+  await editorButton(page, 'Box').click();
+  await dragOnImage(page, [0.25, 0.3], [0.75, 0.7]);
+  await finishEditor(page);
+  await sendEdit(page);
+  await reload(page);
+  await openCompare(page, latestCard(page));
+  assert.match(await page.locator('.compare-meta').textContent(), /Before includes your annotations/);
+  await closeCompare(page);
+
+  await pick(page, page.locator('#target'));
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.25, 0.3], [0.75, 0.7]);
+  await finishEditor(page);
+  await sendEdit(page);
+  await reload(page);
+  await openCompare(page, latestCard(page));
+  assert.match(await page.locator('.compare-meta').textContent(), /Mapped redactions from Before/);
+  const [masked, mapped] = await compared(page);
+  assertColor(masked.center, MASK, 'before', 4);
+  assertColor(mapped.center, MASK, 'after', 4);
+  await page.locator('.compare').getByRole('button', { name: 'Attach after' }).click();
+  await page.locator('.annotate-notice', { hasText: 'Review and adjust redaction positions' }).waitFor();
+  assert.equal(await page.locator('.chip').count(), 0);
+  await page.keyboard.press('Escape');
+  await editor(page).waitFor({ state: 'detached' });
+
+  pruned = true;
+  await cardButton(latestCard(page), 'Compare').click();
+  await latestCard(page).locator('.verify-wrap .changes-err', { hasText: 'The Before capture is no longer on disk (it may have been pruned). Use Recapture to take a fresh capture.' }).waitFor();
+  assert.deepEqual([await cardButton(latestCard(page), 'Compare').isVisible(), await cardButton(latestCard(page), 'Recapture').isEnabled()], [false, true]);
+});
+
+check('a page reloaded while the agent works, or while a follow-up waits, still checks the card', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await pick(page, page.locator('#target'));
+  await message(page).fill(`edit-wait:${JSON.stringify({ path: 'app.txt', content: 'while reloading\n' })}`);
+  await page.locator('button.send').click();
+  await page.locator('.stop-btn').waitFor();
+  await page.locator('.log .user').waitFor();
+  await reload(page);
+  await page.locator('.stop-btn').click();
+  await latestCard(page).waitFor();
+  await expectStatus(latestCard(page), 'No new runtime errors');
+  for (const name of ['Compare', 'Recapture']) assert.equal(await cardButton(latestCard(page), name).isVisible(), true, name);
+  await logErrors(page, 'After the card');
+  await expectStatus(latestCard(page), '1 new runtime problem during this turn');
+  assert.equal(await cardButton(latestCard(page), 'Attach errors').isVisible(), true);
+
+  await say(page, 'ask');
+  await page.locator('.log .ask:not(.done)').waitFor();
+  await pick(page, page.locator('#target'));
+  await sayQueued(page, editText());
+  await reload(page);
+  await allow(page);
+  await eventually(async () => (await page.locator('.changes').count()) === 2, 'the queued turn has a card');
+  await expectStatus(latestCard(page), 'No new runtime errors');
+  assert.equal(await cardButton(latestCard(page), 'Recapture').isVisible(), true);
+  await page.locator('button.send[aria-label=Send]:not(:disabled)').waitFor();
+  await openCompare(page, latestCard(page));
+  assertColor((await compared(page))[0].center, GREEN, 'before', 4);
+});
+
+check('an error that comes with a later reload turns the card red, and stays', async (t) => {
+  const page = await open(t, { site: await gitSite(t), setup: boomOnLoad });
+  const card = await sendEdit(page);
+  await expectStatus(card, 'No new runtime errors');
+  await setBoom(page, 'The rebuild broke it');
+  await reload(page);
+  const red = '1 new runtime problem during this turn';
+  await expectStatus(latestCard(page), red);
+  await setBoom(page, null);
+  await reload(page);
+  await pause(page, SETTLED_MS);
+  await expectStatus(latestCard(page), red);
+  assert.equal(await latestCard(page).locator('.verify-status.bad').count(), 1);
+  assert.equal(await cardButton(latestCard(page), 'Attach errors').isVisible(), false, 'the problem itself is gone');
+});
+
+check('errors from during the turn only are settled by a clean reload, those that came back are not', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  const first = await sendEdit(page, { during: 'Half-written module' });
+  await expectStatus(first, '1 new runtime problem during this turn (last seen before turn finished — may already be resolved)');
+  await reload(page);
+  await expectStatus(latestCard(page), 'Errors during the turn, not seen since reload');
+  assert.equal(await latestCard(page).locator('.verify-status.dim').count(), 1);
+
+  await logErrors(page, 'The old problem');
+  await attachAll(page);
+  await page.locator('.chip').waitFor();
+  const second = await sendEdit(page, { during: 'Another half' });
+  await logErrors(page, 'The old problem');
+  const both = '1 new runtime problem during this turn · 1 attached problem still occurring';
+  await expectStatus(second, both);
+  await reload(page);
+  await pause(page, SETTLED_MS);
+  await expectStatus(latestCard(page), both);
+});
+
+check('an error of every page load is not called new after a reload', async (t) => {
+  const page = await open(t, { site: await gitSite(t), setup: boomOnLoad });
+  await setBoom(page, 'Always there');
+  await reload(page);
+  await expectBadge(page, '1');
+  await expectStatus(await sendEdit(page), 'No new runtime errors');
+  await reload(page);
+  await expectStatus(latestCard(page), 'No new runtime errors (1 earlier problem still occurring)');
+});
+
+check('an edit from the card outdates its result until the page has been checked again, with or without a reload', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await sendEdit(page);
+  const seen = [];
+  await page.exposeFunction('__status', (text) => seen.push(text));
+  await page.evaluate(() => {
+    const { shadowRoot } = document.querySelector('[data-screensquire]');
+    new MutationObserver(() => window.__status(shadowRoot.querySelector('.verify-status').textContent)).observe(shadowRoot.querySelector('.log'), { childList: true, subtree: true, characterData: true });
+  });
+  await saveHunk(page, latestCard(page), 'by hand');
+  await eventually(() => seen.includes('No new runtime errors (outdated — files edited)'), 'the result is outdated');
+  await expectStatus(latestCard(page), 'No new runtime errors');
+
+  await saveHunk(page, latestCard(page), 'by hand again');
+  await reload(page);
+  await expectStatus(latestCard(page), 'No new runtime errors');
+});
+
+// ---------- the project's checks ----------
+const CHECKS = {
+  types: { command: process.execPath, args: ['-e', ''], label: 'Types' },
+  lint: { command: process.execPath, args: ['-e', "console.log('\\x1b[31mapp.txt:1 error: <img src=x> is wrong\\x1b[0m\\nDB_PASSWORD=hunter2hunter2 used in ' + process.cwd() + '/app.txt'); process.exit(2)"], label: 'Lint' },
+};
+const pillTexts = async (card) => (await card.locator('.verify-pill').allTextContents()).map((s) => s.replace(/\d+\.\ds$/, 'N s'));
+
+for (const colorScheme of ['dark', 'light']) {
+  check(`the project's checks run from the card, and what failed goes to the agent, in the ${colorScheme} theme`, async (t) => {
+    const page = await open(t, { site: await gitSite(t, { checks: CHECKS }), colorScheme });
+    await page.locator(`.root[data-theme=${colorScheme}]`).waitFor({ state: 'attached' });
+    const card = await sendEdit(page);
+    assert.deepEqual(await pillTexts(card), ['○ Types', '○ Lint']);
+    assert.equal(await cardButton(card, 'Attach failures').isVisible(), false);
+    await cardButton(card, 'Run checks').click();
+    await eventually(async () => (await pillTexts(card)).join() === '✓ Types N s,✕ Lint N s', 'both checks have ended');
+    await expectStatus(card, 'No new runtime errors');
+    const colours = await card.locator('.verify-pill').evaluateAll((pills) => pills.map((p) => getComputedStyle(p).color));
+    assert.notEqual(colours[0], colours[1]);
+
+    const out = card.locator('.verify-out');
+    assert.equal(await out.count(), 1, 'only the check that failed has something to say');
+    await out.locator('summary').click();
+    assert.equal(await out.locator('pre').textContent(), 'app.txt:1 error: <img src=x> is wrong\nDB_PASSWORD=[redacted] used in app.txt');
+    assert.ok(await out.evaluate((el) => el.getBoundingClientRect().right <= el.closest('.changes').getBoundingClientRect().right));
+
+    await cardButton(card, 'Attach failures').click();
+    const chip = page.locator('.chip');
+    await chip.waitFor();
+    assert.deepEqual([await chip.locator('.chip-icon').count(), await chip.locator('img').count()], [1, 0]);
+    assert.equal(await message(page).inputValue(), 'Fix the failing project check in the attached check output.');
+    await page.locator('button.send').click(); // the agent answers with what it was sent
+    const answer = page.locator('.log .agent', { hasText: 'Failed project checks (1)' });
+    await answer.waitFor();
+    const text = await answer.textContent();
+    assert.match(text, /Lint: failed, exit code 2/);
+    assert.match(text, /DB_PASSWORD=\[redacted\] used in app\.txt/);
+    assert.doesNotMatch(text, /hunter2/);
+  });
+}
+
+check('checks can be cancelled, and stay outdated after an edit until they have run again', async (t) => {
+  const slow = { command: process.execPath, args: ['-e', "if (!require('fs').existsSync('.git/fast')) setInterval(() => {}, 1000)"], label: 'Slow' };
+  const { url, cwd } = await startGitSite(t, { fixture: FIXTURE, token: TOKEN, checks: { slow } });
+  const page = await open(t, { site: url });
+  await sendEdit(page);
+  await cardButton(latestCard(page), 'Run checks').click();
+  await cardButton(latestCard(page), 'Cancel checks').waitFor();
+  await reload(page); // the run goes on, and the page finds it again
+  await cardButton(latestCard(page), 'Cancel checks').click();
+  await latestCard(page).locator('.verify-pill', { hasText: '○ Slow cancelled' }).waitFor();
+
+  writeFileSync(path.join(cwd, '.git/fast'), '');
+  const passes = async () => {
+    await cardButton(latestCard(page), 'Run checks').click();
+    await latestCard(page).locator('.verify-pill.ok', { hasText: '✓ Slow' }).waitFor();
+  };
+  await passes();
+  const stale = latestCard(page).locator('.verify-checks-stale');
+  assert.equal(await stale.isVisible(), false);
+  await saveHunk(page, latestCard(page), 'by hand');
+  await stale.filter({ hasText: 'Checks outdated — files edited' }).waitFor();
+  await expectStatus(latestCard(page), 'No new runtime errors');
+  await reload(page);
+  await expectStatus(latestCard(page), 'No new runtime errors');
+  await pause(page, SETTLED_MS);
+  assert.equal(await stale.textContent(), 'Checks outdated — files edited');
+  await passes();
+  await stale.waitFor({ state: 'hidden' });
 });
 
 // ---------- follow-ups, and the closed panel ----------

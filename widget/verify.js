@@ -1,13 +1,15 @@
 // Checks in the running app what a turn's edits did: the status bar on a `changes` card, finding the captured target again,
-// and comparing it before and after. Everything here lives in memory only.
+// and comparing it before and after. The hub keeps a small summary with the card (`item.verify`), so a reload does not lose it.
 import { h, icon, plural } from './dom.js';
-import { problemSignature } from './triage.js';
+import { attachedSignatures, problemSignature } from './triage.js';
 
 export const VERIFY_SETTLE_MS = 800;
 export const VERIFY_THROTTLE_MS = 100;
 export const MAX_VERIFY_ENTRIES = 30;
 export const MAX_VERIFY_IMAGES = 5; // full-size images kept in the tab of the user's app
 export const MAX_SEEN_SIGNATURES = 500;
+export const MAX_BASELINE_HASHES = 200; // as in the hub
+const MAX_ATTACHED_HASHES = 10;
 
 // ---------- problems seen in this session ----------
 export function createSeenSignatureTracker({ maxSignatures = MAX_SEEN_SIGNATURES } = {}) {
@@ -79,6 +81,81 @@ export function pickPrimaryTarget(drafts) {
   }
   return null;
 }
+
+// ---------- what the hub keeps ----------
+// Stands for a signature without holding any text of the page: two 32-bit FNV-1a hashes, one of them read backwards.
+export function signatureHash(sig) {
+  const s = String(sig);
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    a = Math.imul(a ^ s.charCodeAt(i), 0x01000193);
+    b = Math.imul(b ^ s.charCodeAt(s.length - 1 - i), 0x01000193);
+  }
+  return [a, b].map((n) => (n >>> 0).toString(16).padStart(8, '0')).join('');
+}
+export const baselineHashesOf = (seenSignatures) => [...seenSignatures.snapshot()].slice(-MAX_BASELINE_HASHES).map(signatureHash);
+
+const TARGET_FIELDS = ['kind', 'selectorSteps', 'tag', 'savedBox', 'savedViewport', 'region', 'scrollX', 'scrollY', 'viewportWidth', 'viewportHeight', 'redactions'];
+// What goes with a message so that its card can be checked after a reload. No images: the hub has those of the message.
+export function extractVerifyMeta(drafts, seenSignatures, { companion = false, watchToken = null } = {}) {
+  if (companion) return null;
+  const captureIndex = drafts.findLastIndex((d) => pickPrimaryTarget([d]));
+  const found = captureIndex < 0 ? null : pickPrimaryTarget([drafts[captureIndex]]);
+  const target = found && {
+    captureIndex,
+    name: String(found.name ?? '').trim().slice(0, 40),
+    annotated: Boolean(drafts[captureIndex].annotations?.some((s) => s.tool !== 'redact')),
+    ...Object.fromEntries(TARGET_FIELDS.filter((key) => found[key] != null).map((key) => [key, found[key]])),
+  };
+  const attached = attachedSignatures(drafts.flatMap((d) => d.triageRefs ?? [])).map((sig) => signatureHash(sig));
+  return { target, watchToken, baselineHashes: baselineHashesOf(seenSignatures), attachedHashes: [...new Set(attached)].slice(0, MAX_ATTACHED_HASHES) };
+}
+
+export const canCompare = (target) => Boolean(target?.beforeImage || (target?.beforeCaptureId && target?.beforeImageFile));
+
+// An entry for the store from what the hub has kept, or null when the card has nothing to show.
+export function entryFromItem(chatId, item, { companion = false, hasChecks = false } = {}) {
+  const { verify } = item;
+  const target = !companion && verify?.target ? { ...verify.target, elementRef: null, beforeImage: null, beforeThumb: null } : null;
+  if (!target && !verify?.health && !verify?.checks && !hasChecks && (companion || !verify?.watchToken)) return null;
+  const entry = {
+    chatId, itemId: item.id, status: 'idle', newProblems: [], recurringAttached: [], stillOccurringKnown: [], allBeforeCard: false,
+    target, busy: false, error: null, cleanup: null, live: false,
+  };
+  mergeVerify(entry, verify);
+  return entry;
+}
+
+// Takes over what the hub says. A page that has watched the card itself knows more about its problems than that summary.
+export function mergeVerify(entry, verify, { fromChat = true } = {}) {
+  if (!verify) return;
+  const { healthStale, healthStaleReason, checks, checksStale, checksStaleReason, health } = verify;
+  Object.assign(entry, { healthStale, healthStaleReason, checksStale, checksStaleReason });
+  if (fromChat || entry.checks?.status !== 'running') entry.checks = checks ?? null; // the kept ones are older than a run under way
+  if (entry.live) return;
+  entry.hasBaseline = verify.hasBaseline;
+  entry.health = health ?? null;
+  if (health) Object.assign(entry, { status: health.status, allBeforeCard: health.allBeforeCard });
+}
+
+// What it means that a page was watched again, after a reload or an edit, and nothing went wrong: the new status, and whether
+// the hub should hear of it. Null: what was known before still stands.
+export function resumedOutcome(health, { wasEdited = false } = {}) {
+  if (wasEdited) return { status: 'clean', send: true };
+  if (health?.status === 'errors') return health.allBeforeCard && !health.recurringCount ? { status: 'resolved', send: true } : null;
+  return { status: 'clean', send: !health || health.status === 'unchecked' };
+}
+
+export const healthOf = (entry) => ({
+  status: entry.status,
+  newCount: Math.min(100, entry.newProblems.length),
+  recurringCount: Math.min(100, entry.recurringAttached.length),
+  knownCount: Math.min(100, entry.stillOccurringKnown.length),
+  allBeforeCard: entry.allBeforeCard,
+  hasBaseline: entry.hasBaseline !== false,
+  summaryProblems: [...entry.newProblems, ...entry.recurringAttached].slice(0, 10).map((g) => String(g.summary ?? '').slice(0, 200)),
+});
 
 // Follows the selectors of verifyElementPath(). Anything but a single match is no match, so a wrong element is never captured.
 export function resolveElementPath(steps, { doc = document, expectedTag = null } = {}) {
@@ -208,15 +285,55 @@ export function buildVerifyErrorPrompt(sent) {
   return `Fix the ${n} runtime problems in the attached triage data: ${n - recurring} new during this turn and ${recurring} still occurring after the last edit.`;
 }
 
-// What the bar shows. `off` means the agent is working or the hub is gone.
-export function computeVerifyBarState(entry, { off = false } = {}) {
-  const n = entry.newProblems.length;
-  const r = entry.recurringAttached.length;
-  const k = entry.stillOccurringKnown.length;
+export function buildCheckFailurePrompt(failedResults) {
+  const n = failedResults.length;
+  if (!n) return '';
+  return n === 1 ? 'Fix the failing project check in the attached check output.' : `Fix the ${n} failing project checks in the attached check output.`;
+}
+
+const STALE_WORD = { edited: 'edited', reverted: 'reverted', 'later-turn': 'superseded' };
+const isFailedCheck = (r) => ['failed', 'timeout', 'error'].includes(r.status);
+export const failedChecksOf = (checks) => (checks?.results ?? []).filter(isFailedCheck);
+const CHECK_SIGN = { passed: '✓', failed: '✕', timeout: '✕', error: '✕', running: '…' };
+const CHECK_NOTE = { timeout: 'timed out', error: 'did not run', cancelled: 'cancelled' };
+
+function checksState(entry, availableChecks, off) {
+  const { checks } = entry;
+  const running = checks?.status === 'running';
+  const done = new Map((checks?.results ?? []).map((r) => [r.id, r]));
+  const list = [...availableChecks.map((c) => done.get(c.id) ?? { id: c.id, label: c.label, status: 'pending' }), ...[...done.values()].filter((r) => !availableChecks.some((c) => c.id === r.id))];
+  return {
+    showChecks: availableChecks.length > 0 || Boolean(checks),
+    showRun: availableChecks.length > 0,
+    checksRunning: running,
+    runDisabled: Boolean(off),
+    showAttachChecks: !running && failedChecksOf(checks).length > 0,
+    checksStaleText: checks && !running && entry.checksStale ? `Checks outdated — files ${STALE_WORD[entry.checksStaleReason] ?? 'edited'}` : '',
+    pills: list.map((r) => ({
+      id: r.id,
+      tone: r.status === 'passed' ? 'ok' : isFailedCheck(r) ? 'bad' : '',
+      text: [CHECK_SIGN[r.status] ?? '○', r.label, CHECK_NOTE[r.status] ?? (r.durationMs != null ? `${(r.durationMs / 1000).toFixed(1)}s` : null)].filter(Boolean).join(' '),
+    })),
+    outputs: list.filter((r) => isFailedCheck(r) && (r.output || r.summary)).map((r) => ({ id: r.id, label: r.label, text: r.output || r.summary })),
+  };
+}
+
+// What the bar shows. `off` means the agent is working or the hub is gone. After a reload the numbers come from the summary the
+// hub has kept (`entry.health`), as the problems themselves are gone.
+export function computeVerifyBarState(entry, { off = false, availableChecks = [] } = {}) {
+  const kept = !entry.live && entry.health ? entry.health : null;
+  const n = kept ? kept.newCount : entry.newProblems.length;
+  const r = kept ? kept.recurringCount : entry.recurringAttached.length;
+  const k = kept ? kept.knownCount : entry.stillOccurringKnown.length;
   const settling = entry.status === 'settling';
+  const idle = entry.status === 'idle';
+  const resolved = entry.status === 'resolved';
   let text;
   const unchecked = entry.status === 'unchecked'; // the next turn began before the page had settled
   if (settling) text = 'Checking page…';
+  else if (idle) text = 'Ready to verify';
+  else if (resolved) text = 'Errors during the turn, not seen since reload';
+  else if (entry.hasBaseline === false && n) text = `${plural(n, 'runtime problem')} observed after this turn`;
   else if (unchecked) text = `Not checked (next turn started${k ? ` · ${plural(k, 'earlier problem')} still occurring` : ''})`;
   else if (n) {
     text = `${plural(n, 'new runtime problem')} during this turn`;
@@ -227,22 +344,28 @@ export function computeVerifyBarState(entry, { off = false } = {}) {
     text = `${r === 1 ? 'The attached problem is' : `${r} attached problems are`} still occurring`;
     if (k) text += ` · ${plural(k, 'other earlier problem')} still occurring`;
   } else text = k ? `No new runtime errors (${plural(k, 'earlier problem')} still occurring)` : 'No new runtime errors';
+  const quiet = unchecked || idle || resolved;
+  const stale = Boolean(entry.healthStale) && !settling && !idle;
+  if (stale) text += ` (outdated — files ${STALE_WORD[entry.healthStaleReason] ?? 'edited'})`;
   return {
-    tone: settling ? 'settling' : unchecked ? 'dim' : n || r ? 'bad' : 'ok',
+    tone: settling ? 'settling' : quiet ? 'dim' : n || r ? 'bad' : stale ? 'dim' : 'ok',
     text,
-    showAttach: !settling && !unchecked && Boolean(n || r),
-    showCompare: Boolean(entry.target?.beforeImage),
+    title: kept?.summaryProblems?.join('\n') ?? '',
+    showAttach: !settling && !quiet && Boolean(entry.newProblems.length || entry.recurringAttached.length),
+    showCompare: canCompare(entry.target),
     showRecapture: Boolean(entry.target),
     attachDisabled: Boolean(entry.busy),
     targetDisabled: Boolean(off || entry.busy),
     errorText: entry.error ?? '',
+    ...checksState(entry, availableChecks, off),
   };
 }
 
 // ---------- store ----------
 // `${chatId}:${itemId}` -> what is known about that card:
-// { chatId, itemId, status: 'settling' | 'clean' | 'errors' | 'unchecked', newProblems, recurringAttached, stillOccurringKnown, allBeforeCard,
-//   target, busy, error, cleanup }
+// { chatId, itemId, status: 'idle' | 'settling' | 'clean' | 'errors' | 'resolved' | 'unchecked', newProblems, recurringAttached,
+//   stillOccurringKnown, allBeforeCard, target, busy, error, cleanup, live: whether this page has watched the card itself,
+//   and from the hub: health, hasBaseline, healthStale, healthStaleReason, checks, checksStale, checksStaleReason }
 export function createVerifyStore({ maxEntries = MAX_VERIFY_ENTRIES, maxImages = MAX_VERIFY_IMAGES, onPruneImage = null } = {}) {
   const entries = new Map(); // oldest first
   const remove = (key) => {
@@ -279,6 +402,13 @@ export const VERIFY_CSS = `
 .verify-status.ok{color:var(--add)}.verify-status.bad{color:var(--bad);font-weight:600}
 .verify-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .verify-actions .btn{padding:2px 7px;font-size:11.5px;display:inline-flex;align-items:center;gap:4px}.verify-actions .btn svg{width:14px;height:14px}
+.verify-checks{display:flex;flex-direction:column;gap:6px;padding:6px 9px;border-bottom:1px solid var(--line);background:var(--bg);font-size:12px}
+.verify-checks-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}.verify-checks-head .verify-actions{margin-left:auto}
+.verify-pill{padding:1px 8px;border:1px solid var(--line);border-radius:999px;color:var(--dim);font-size:11.5px;overflow-wrap:anywhere}
+.verify-pill.ok{color:var(--add)}.verify-pill.bad{color:var(--bad);font-weight:600}
+.verify-checks-stale{color:var(--dim);font-style:italic}
+.verify-out summary{cursor:pointer;color:var(--dim)}
+.verify-out pre{margin:4px 0 0;max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--deep);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:11.5px/1.45 ui-monospace,monospace}
 .compare{position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;background:var(--deep);color:var(--text);outline:0}
 .compare-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;padding:8px;background:var(--bg);border-bottom:1px solid var(--line)}
 .compare-meta{font-size:12px;color:var(--dim)}
@@ -300,7 +430,7 @@ export const VERIFY_CSS = `
 const TONE_ICON = { ok: 'check', bad: 'alert' };
 const views = new WeakMap(); // .verify-wrap -> { its nodes, `shown`: the state on screen }
 
-export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture }, { off = false } = {}) {
+export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture, onRunChecks, onCancelChecks, onAttachChecks }, { off = false, availableChecks = [] } = {}) {
   const action = (name, id, label, title, run) => h('button', { type: 'button', className: 'btn', title, 'data-verify-action': id, onclick: run }, icon(name), label);
   const ico = h('span', { className: 'verify-ico' });
   const text = h('span');
@@ -311,16 +441,44 @@ export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture 
   const error = h('div', { className: 'changes-err', role: 'alert', hidden: true });
   const wrap = h('div', { className: 'verify-wrap' },
     h('div', { className: 'verify-bar' }, status, h('div', { className: 'verify-actions' }, attach, compare, recapture)), error);
-  views.set(wrap, { ico, text, status, attach, compare, recapture, error, shown: {} });
-  updateVerifyBar(wrap, entry, { off });
+  const run = action('play', 'run-checks', 'Run checks', 'Run the checks of this project', () => (views.get(wrap).shown.checksRunning ? onCancelChecks : onRunChecks)());
+  const attachChecks = action('alert', 'attach-checks', 'Attach failures', 'Attach the output of the failed checks to your message', onAttachChecks);
+  const pills = h('span', { className: 'verify-checks-head', role: 'status' });
+  const stale = h('span', { className: 'verify-checks-stale', hidden: true });
+  const outputs = h('div', { className: 'verify-outs' });
+  const checks = h('div', { className: 'verify-checks', role: 'group', 'aria-label': 'Project checks', hidden: true },
+    h('div', { className: 'verify-checks-head' }, pills, stale, h('div', { className: 'verify-actions' }, attachChecks, run)), outputs);
+  wrap.append(checks);
+  views.set(wrap, { ico, text, status, attach, compare, recapture, error, run, attachChecks, pills, stale, outputs, checks, outputEls: new Map(), shown: {} });
+  updateVerifyBar(wrap, entry, { off, availableChecks });
   return wrap;
 }
 
+// Rows stay as long as their check has output, so one that was opened stays open.
+function renderOutputs({ outputs, outputEls }, list) {
+  for (const [id, { row }] of outputEls) {
+    if (list.some((o) => o.id === id)) continue;
+    row.remove();
+    outputEls.delete(id);
+  }
+  for (const { id, label, text } of list) {
+    let el = outputEls.get(id);
+    if (!el) {
+      const pre = h('pre', { tabIndex: 0 });
+      el = { pre, row: h('details', { className: 'verify-out' }, h('summary', { textContent: `${label} output` }), pre) };
+      outputEls.set(id, el);
+      outputs.append(el.row);
+    }
+    if (el.pre.textContent !== text) el.pre.textContent = text;
+  }
+}
+
 // Touches only what differs from the screen, so a repeating error neither disturbs clicks nor is announced again.
-export function updateVerifyBar(wrapEl, entry, { off = false } = {}) {
+export function updateVerifyBar(wrapEl, entry, { off = false, availableChecks = [] } = {}) {
   const view = views.get(wrapEl);
   if (!view) return;
-  const next = computeVerifyBarState(entry, { off });
+  const next = computeVerifyBarState(entry, { off, availableChecks });
+  const changed = (key) => JSON.stringify(next[key]) !== JSON.stringify(view.shown[key]);
   const { shown } = view;
   const when = (key, apply) => next[key] !== shown[key] && apply(next[key]);
   when('tone', (tone) => {
@@ -338,6 +496,23 @@ export function updateVerifyBar(wrapEl, entry, { off = false } = {}) {
     view.error.textContent = text;
     view.error.hidden = !text;
   });
+  when('title', (title) => (view.status.title = title));
+  when('showChecks', (show) => (view.checks.hidden = !show));
+  when('showRun', (show) => (view.run.hidden = !show));
+  when('checksRunning', (running) => {
+    view.run.lastChild.data = running ? 'Cancel checks' : 'Run checks';
+    view.run.firstChild.replaceWith(icon(running ? 'stop' : 'play'));
+    view.run.title = running ? 'Stop the checks' : 'Run the checks of this project';
+  });
+  when('runDisabled', (disabled) => (view.run.disabled = disabled));
+  when('showAttachChecks', (show) => (view.attachChecks.hidden = !show));
+  when('attachDisabled', (disabled) => (view.attachChecks.disabled = disabled));
+  when('checksStaleText', (text) => {
+    view.stale.textContent = text;
+    view.stale.hidden = !text;
+  });
+  if (changed('pills')) view.pills.replaceChildren(...next.pills.map((p) => h('span', { className: `verify-pill ${p.tone}`, 'data-check': p.id, textContent: p.text })));
+  if (changed('outputs')) renderOutputs(view, next.outputs);
   view.shown = next;
 }
 

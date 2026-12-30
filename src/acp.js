@@ -6,9 +6,9 @@ const live = new Set();
 process.on('exit', () => live.forEach((a) => a.kill()));
 
 // Set by a surrounding Claude Code session; they make a child Claude refuse to start or misreport itself.
-const NESTED_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_SESSION_ID'];
+export const NESTED_VARS = ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_SESSION_ID'];
 // Never expose STT or ScreenSquire hub auth secrets to child agent processes, nor bind a `next dev` they start to this hub.
-const SECRET_VARS = [
+export const SECRET_VARS = [
   'SCREENSQUIRE_STT_API_KEY', 'SCREENSQUIRE_TOKEN', 'SCREENSQUIRE_TOKEN_FILE',
   'SCREENSQUIRE_NEXT_HUB_URL', 'SCREENSQUIRE_NEXT_HUB_PROJECT', 'NEXT_PUBLIC_SCREENSQUIRE_URL',
 ];

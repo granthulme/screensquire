@@ -14,10 +14,14 @@ const line = (v, max = 300) => {
 function formatMappedStack(mappedText, { maxFrames = 5 } = {}) {
   const lines = mappedText.split(/\r?\n/);
   const at = lines.findIndex((l) => parseStackLine(l));
-  const message = (at < 0 ? lines : lines.slice(0, at)).filter((l) => l.trim()).join(' ');
+  // Python puts the message below the frames, and the failing call last.
+  const python = at >= 0 && parseStackLine(lines[at]).lang === 'python';
+  const message = python
+    ? lines.slice(at).findLast((l) => /^\S/.test(l)) ?? ''
+    : (at < 0 ? lines : lines.slice(0, at)).filter((l) => l.trim()).join(' ');
   const frames = (at < 0 ? [] : lines.slice(at)).map((text) => ({ text, file: parseStackLine(text)?.file })).filter((f) => f.file);
   const ours = frames.filter(({ file }) => !file.includes('://') && !/^(?:\/|[A-Za-z]:[\\/])/.test(file) && !/(^|\/)node_modules(\/|$)/.test(file));
-  return { message: line(message, 300), frames: (ours.length ? ours : frames).slice(0, maxFrames).map((f) => line(f.text.trim(), 200)) };
+  return { message: line(message, 300), frames: (ours.length ? ours : frames).slice(...(python ? [-maxFrames] : [0, maxFrames])).map((f) => line(f.text.trim(), 200)) };
 }
 
 const KEY_STYLES = ['display', 'position', 'width', 'height', 'margin', 'padding', 'color', 'backgroundColor', 'fontSize', 'fontWeight', 'borderRadius'];
@@ -52,6 +56,15 @@ function annotationLine({ count, tools, callouts }) {
   return [`Annotations: ${said.join(' ')}`, ...labels.map((c) => `- Callout #${Number(c.number)}: "${line(c.label.trim(), 120)}"`)].join('\n');
 }
 
+const MAX_CHECK_SUMMARY_CHARS = 3000; // the context file has all of it
+// The end says most, as that is where tools sum up.
+function cutMiddle(text, max) {
+  if (text.length <= max) return text;
+  const marker = '\n… [more in the context file] …\n';
+  const room = max - marker.length;
+  return text.slice(0, Math.floor(room * 0.25)) + marker + text.slice(-Math.floor(room * 0.75));
+}
+
 export function summarise(c) {
   const out = [];
   if (c.app) out.push(`App: ${line(c.app)}`);
@@ -65,11 +78,24 @@ export function summarise(c) {
       const times = p.count > 1 ? ` (${p.count}x)` : '';
       out.push(`- [${line(p.kind, 20)}] ${line(p.summary, 200)}${times}`);
       if (p.source?.file) out.push(`  Source: ${line(formatSourceLocation(p.source), 240)}`);
+      if (p.correlated) out.push(`  ${p.correlated.tentative ? 'Possible correlated request' : 'Correlated request'}: ${line(p.correlated.method, 16)} ${line(p.correlated.path, 200)} -> ${line(p.correlated.status, 10)}`);
       if (p.mappedDetail) {
         const { message, frames } = formatMappedStack(p.mappedDetail);
         if (message && message !== p.summary) out.push(`  Detail: ${message}`);
         if (frames.length) out.push('  Stack:', ...frames.map((f) => `    ${f}`));
       } else if (p.detail && p.detail !== p.summary) out.push(`  Detail: ${line(p.detail, 300)}`);
+    }
+  }
+  if (Array.isArray(c.checkFailures) && c.checkFailures.length) {
+    out.push(`Failed project checks (${c.checkFailures.length}):`);
+    for (const f of c.checkFailures.slice(0, 10)) {
+      const facts = [
+        line(f?.status, 20),
+        Number.isInteger(f?.exitCode) && `exit code ${f.exitCode}`,
+        Number.isFinite(f?.durationMs) && `${(f.durationMs / 1000).toFixed(1)} s`,
+      ].filter(Boolean);
+      out.push(`- ${line(f?.label ?? f?.id, 48)}: ${facts.join(', ')}${f?.summary ? `: ${line(f.summary, 200)}` : ''}`);
+      if (typeof f?.output === 'string' && f.output) out.push('  Output:', ...cutMiddle(f.output, MAX_CHECK_SUMMARY_CHARS).split(/\r?\n/).map((l) => `    ${l}`));
     }
   }
   if (c.annotations?.count > 0) out.push(annotationLine(c.annotations));

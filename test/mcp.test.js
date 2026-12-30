@@ -488,6 +488,69 @@ test('presence-only socket spawns zero agents and stays isolated from /api/trigg
   }
 });
 
+test('get_runtime_problems adds the errors of the server: grouped, once, and those from before the last change at the end', async () => {
+  const dir = makeTmp();
+  const cwd = path.join(dir, 'app');
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+  git('init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.email', 'test@example.com'], ['user.name', 'Test'], ['commit.gpgsign', 'false']]) git('config', key, value);
+  writeFileSync(path.join(cwd, 'api.js'), 'one\ntwo\nthree\n');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  let hub;
+  try {
+    hub = await startHub({ config: fakeConfig(cwd), token: 'tok', prefsFile: path.join(dir, 'cfg/preferences.json') });
+    const problems = [
+      { kind: 'console', summary: 'Error: in the page', detail: 'x', count: 1, latestAt: '2020-01-01T00:00:00.000Z' },
+      { kind: 'network', summary: 'POST /api/users?x=1 -> 500', method: 'POST', url: 'http://127.0.0.1/api/users?x=1', status: 500, count: 20, latestAt: '2020-01-01T00:00:00.000Z' },
+      { kind: 'network', summary: 'GET /other -> 500', method: 'GET', url: 'http://127.0.0.1/other', status: 500, count: 1, latestAt: '2020-01-01T00:00:00.000Z' },
+      { kind: 'server', summary: 'Error: made up by the page', detail: 'x', count: 1 },
+    ];
+    const autoReply = () => ({ ok: true, result: { page: { url: 'http://127.0.0.1/' }, activeProblems: problems } });
+    const page = (pageId) => ({ pageId, url: 'http://127.0.0.1/', title: 'App', visible: true, mcp: 1 });
+    const connect = (pageId, more = {}) => openWs(`${hub.url.replace('http', 'ws')}/ws`, { t: 'hello', token: 'tok', page: page(pageId), ...more }, { autoReply });
+    const read = async (pageId, args = {}) => {
+      const { json } = await postMcp(`${hub.url}/mcp`, 'tok', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_runtime_problems', arguments: { pageId, ...args } } });
+      assert.ok(!json.result.isError, JSON.stringify(json));
+      return JSON.parse(json.result.content[0].text).activeProblems;
+    };
+    const present = await connect('present', { join: false });
+    await present.waitFor((m) => m.t === 'presence');
+    const joined = await connect('joined');
+    await joined.waitFor((m) => m.t === 'chat');
+
+    for (let i = 0; i < 20; i++) hub.serverLogs.ingest({ stack: `Error: db down\n    at save (${cwd}/api.js:2:1)`, method: 'POST', url: '/api/users', status: 500 });
+    for (const pageId of ['joined', 'present']) {
+      const found = await read(pageId);
+      assert.deepEqual(found.map((p) => [p.kind, p.summary, p.count]), [['server', 'Error: db down', 20], ['console', 'Error: in the page', 1], ['network', 'GET /other -> 500', 1]], pageId);
+      assert.deepEqual([found[0].source.file, found[0].source.line, found[0].correlated.path, found[0].mayBeResolved], ['api.js', 2, '/api/users', undefined]);
+    }
+
+    // Still during the turn, but after its edit.
+    await new Promise((r) => setTimeout(r, 30));
+    joined.send({ t: 'prompt', text: `edit-wait:${JSON.stringify({ path: 'api.js', content: 'changed\n' })}`, captures: [] });
+    for (let i = 0; i < 200 && readFileSync(path.join(cwd, 'api.js'), 'utf8') !== 'changed\n'; i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 30));
+    hub.serverLogs.ingest({ message: 'Error: after the edit' });
+    joined.send({ t: 'cancel' });
+    await joined.waitFor((m) => m.t === 'item' && m.item.type === 'changes', 8000);
+    const later = await read('present');
+    assert.deepEqual(later.map((p) => [p.summary, p.mayBeResolved]), [
+      ['Error: after the edit', undefined], ['Error: in the page', undefined], ['GET /other -> 500', undefined], ['Error: db down', true],
+    ]);
+    assert.deepEqual((await read('present', { limit: 3 })).map((p) => p.summary), ['Error: after the edit', 'Error: in the page', 'GET /other -> 500']);
+
+    assert.ok(joined.inbox.some((m) => m.t === 'serverError'));
+    assert.equal(present.inbox.some((m) => m.t === 'serverError'), false);
+    await present.close();
+    await joined.close();
+  } finally {
+    await hub?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pageId collision uses WS protocol ping without killing live tab, and buffers joinChat during handshake', async () => {
   const dir = makeTmp();
   const prefsPath = path.join(dir, 'cfg/preferences.json');

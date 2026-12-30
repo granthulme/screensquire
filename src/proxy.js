@@ -1,14 +1,21 @@
 // Reverse proxy in front of any local dev server. It serves the hub under /__screensquire on the same origin and adds the
 // widget to HTML pages, so that the app itself needs no change.
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
 import { Transform, pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { SECRET_VARS } from './acp.js';
 import { loadConfig } from './config.js';
 import { createHub, formatHostForUrl, hostname, isLoopback } from './hub.js';
+import { collectEnvSecretValues } from './log-redact.js';
 import { classifyTlsError } from './mcp.js';
 import { isLoopbackUrl } from './mcp-stdio.js';
+import { groupGone, signalGroup } from './process-group.js';
+import { registerHub } from './registry.js';
 
 export const PROXY_BASE = '/__screensquire';
 export const MAX_HEAD_SCAN_BYTES = 64 * 1024;
@@ -382,6 +389,7 @@ export function createDevProxy({ target, config = loadConfig(process.cwd()), tok
     req.pipe(upReq);
 
     function respond(upRes) {
+      if (upRes.statusCode >= 500) hub.serverLogs.noteHttp5xx({ method: req.method, path: pathname, status: upRes.statusCode });
       const out = withoutHopByHop(upRes.headers);
       if (out.location) out.location = rewriteLocationHeader(out.location, { targetUrl });
       if (out['set-cookie']) out['set-cookie'] = rewriteSetCookieHeaders(out['set-cookie'], { targetUrl, proxyHostname, targetProtocol: targetUrl.protocol, clientProtocol });
@@ -471,17 +479,75 @@ export function createDevProxy({ target, config = loadConfig(process.cwd()), tok
   return { hub, config, target: targetUrl, handle, upgrade, close };
 }
 
+// ---------- the dev server ----------
+const STOP_AFTER_MS = 3000;
+const liveProxyChildren = new Set(); // killers of dev servers that still run
+process.on('exit', () => liveProxyChildren.forEach((killNow) => killNow()));
+
+// Starts the dev server and passes on what it prints. Its errors also go to the hub. Rejects when it cannot be started.
+async function runDevServer([command, ...args], { cwd, serverLogs, stdout = process.stdout, stderr = process.stderr }) {
+  const env = { ...process.env };
+  for (const k of SECRET_VARS) delete env[k];
+  const extraSecretValues = collectEnvSecretValues(env);
+  const isWindows = process.platform === 'win32';
+  const child = spawn(command, args, { cwd, env, stdio: ['inherit', 'pipe', 'pipe'], detached: !isWindows, windowsHide: true, shell: isWindows });
+  const killNow = () => signalGroup(child, 'SIGKILL');
+  liveProxyChildren.add(killNow);
+
+  // Everything it has started ends with it, or a leftover server would keep the port.
+  let ending = null;
+  const endGroup = () => (ending ??= (async () => {
+    const goneWithin = (ms) => {
+      const end = Date.now() + ms;
+      return groupGone(child, () => Date.now() > end);
+    };
+    signalGroup(child, 'SIGTERM');
+    await goneWithin(STOP_AFTER_MS);
+    if (killNow()) await goneWithin(1000);
+    liveProxyChildren.delete(killNow);
+  })());
+
+  let stopping = false;
+  child.once('exit', (code, signal) => {
+    if (!stopping && code !== 0) serverLogs.ingest({ message: signal ? `Dev server process was ended by ${signal}` : `Dev server process exited with code ${code}` });
+    endGroup();
+  });
+  const decoder = new StringDecoder('utf8'); // a character can be cut in two
+  child.stdout.pipe(stdout, { end: false });
+  child.stderr.pipe(stderr, { end: false });
+  child.stderr.on('data', (chunk) => serverLogs.ingestStderr(decoder.write(chunk), { extraSecretValues }));
+  try {
+    await once(child, 'spawn'); // rejects on 'error'
+  } catch (err) {
+    liveProxyChildren.delete(killNow);
+    const why = { ENOENT: 'it is not installed or not on PATH', EACCES: 'it may not be executed' }[err.code] ?? err.message;
+    throw new Error(`Could not start "${command}": ${why}.`, { cause: err });
+  }
+  child.on('error', () => {}); // a signal that could not be sent
+  return {
+    stop() {
+      stopping = true;
+      return endGroup();
+    },
+  };
+}
+
+// With `childCommand`, an array, the dev server is started too, and ends with the proxy.
 export async function startDevProxy(options = {}) {
   let url = null;
+  let reg = null;
+  let devServer = null;
+  let closing = null;
   const proxy = createDevProxy({ ...options, config: options.config ?? loadConfig(options.cwd ?? process.cwd()), getProxyUrl: () => url });
   const { config, target } = proxy;
   const server = http.createServer(proxy.handle);
   server.on('upgrade', proxy.upgrade);
-  const close = () => {
+  const close = () => (closing ??= (async () => {
+    reg?.unregister();
     proxy.close();
     server.closeAllConnections();
-    return new Promise((resolve) => server.close(resolve));
-  };
+    await Promise.all([devServer?.stop(), new Promise((resolve) => server.close(resolve))]);
+  })());
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -497,6 +563,15 @@ export async function startDevProxy(options = {}) {
     throw new Error(`The proxy target ${target.origin} is the proxy's own port. Point it at your dev server, or pick another port with --port.`);
   }
   url = `http://${formatHostForUrl(server.address())}:${port}`;
+  if (options.register !== false) reg = registerHub(config.cwd, { url: `${url}${PROXY_BASE}`, mode: 'proxy' });
+  if (options.childCommand?.length) { // only now that the proxy has its port
+    try {
+      devServer = await runDevServer(options.childCommand, { cwd: config.cwd, serverLogs: proxy.hub.serverLogs, stdout: options.stdout, stderr: options.stderr });
+    } catch (err) {
+      await close();
+      throw err;
+    }
+  }
   const startPath = (target.pathname || '/') + target.search;
   return { ...proxy, port, url, startPath, openUrl: startPath === '/' ? url : `${url}${startPath}`, targetUrl: target.origin, close };
 }

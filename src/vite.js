@@ -1,5 +1,6 @@
 import { isPluginEnabled, loadConfig, mergeLocalEnv, readLocalEnv } from './config.js';
 import { createHub, formatHostForUrl } from './hub.js';
+import { registerHub } from './registry.js';
 
 export { mergeLocalEnv as mergeViteEnv };
 
@@ -46,6 +47,16 @@ export default function screensquire({ optIn = false, ...overrides } = {}) {
       server.middlewares.use(hub.handle);
       server.httpServer?.on('upgrade', hub.upgrade);
       server.httpServer?.on('close', hub.close);
+      let reg = null;
+      const register = () => {
+        reg = registerHub(config.cwd, { url: getHubUrl(), mode: 'vite' });
+      };
+      if (server.httpServer?.listening) register();
+      else server.httpServer?.once('listening', register);
+      server.httpServer?.on('close', () => {
+        server.httpServer.removeListener('listening', register);
+        reg?.unregister();
+      });
       // Before Vite's own listeners, which drop the source maps of the changed modules.
       const onFsEvent = (file) => hub.snapshotViteModules(file);
       const events = ['change', 'add', 'unlink'];

@@ -1,59 +1,19 @@
 // Next.js 15 and 16: starts the hub with `next dev`. Builds and production servers are untouched.
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { dataDir, verifySafeSubdir } from './captures.js';
 import { formatHost, hasExplicitPort, isPluginEnabled, loadConfig, loadToken, mergeLocalEnv, projectFingerprint, readLocalEnv } from './config.js';
 import { startHub } from './hub.js';
 import { isLoopbackUrl } from './mcp-stdio.js';
+import { discoverHub, verifyHub } from './registry.js';
 
 const PHASE_DEVELOPMENT_SERVER = 'phase-development-server';
 // The hub of this process. On globalThis, because Next.js can load its config, and this module with it, more than once.
 const NEXT_HUB_KEY = Symbol.for('screensquire.nextHub');
 
-// Whether the hub at that address has the user's token and serves this project. The token itself is never sent, as anything
-// could be listening there.
-async function probeExistingHub(candidateUrl, token, expectedFingerprint) {
-  const nonce = randomBytes(16).toString('hex');
-  try {
-    const res = await fetch(`${candidateUrl}/api/identify?nonce=${nonce}`, { redirect: 'manual', signal: AbortSignal.timeout(1500) });
-    if (res.status !== 200) return false;
-    const data = await res.json();
-    if (data?.service !== 'screensquire' || typeof data.proof !== 'string' || !/^[0-9a-f]{64}$/i.test(data.proof)) return false;
-    const expected = createHmac('sha256', token).update(`${nonce}:${expectedFingerprint}`).digest();
-    return timingSafeEqual(Buffer.from(data.proof, 'hex'), expected);
-  } catch {
-    return false;
-  }
-}
-
-// Next 15 starts its server with the environment from before the config was loaded, so that process does not learn from it which
-// port was used instead of a taken one. It finds the address here. Only a hint: the hub there still has to prove itself.
-const hintFile = (projectDir) => (verifySafeSubdir(projectDir).safe ? path.join(dataDir(projectDir), 'next-hub.json') : null);
-function noteHub(projectDir, url) {
-  try {
-    const file = hintFile(projectDir);
-    if (!file) return;
-    rmSync(file, { force: true });
-    writeFileSync(file, JSON.stringify({ url }), { flag: 'wx' });
-  } catch {
-    // then each process has a hub of its own
-  }
-}
-function notedHub(projectDir) {
-  try {
-    const { url } = JSON.parse(readFileSync(hintFile(projectDir), 'utf8'));
-    return isLoopbackUrl(url) ? new URL(url).origin : null;
-  } catch {
-    return null;
-  }
-}
-
 // { url, hub }: `hub` only if it was started here, `url` null if there is none to use.
 async function openHub({ projectDir, fingerprint, overrides, port, nextDistDir }) {
   const config = loadConfig(projectDir, overrides, { env: mergeLocalEnv(projectDir) });
   const start = async (cfg) => {
-    const hub = await startHub({ config: cfg, nextDistDir, unref: true });
+    const hub = await startHub({ config: cfg, nextDistDir, unref: true, mode: 'next' });
     return { url: hub.url, hub };
   };
   try {
@@ -62,15 +22,17 @@ async function openHub({ projectDir, fingerprint, overrides, port, nextDistDir }
     if (err.code !== 'EADDRINUSE') throw err;
   }
   const candidateUrl = `http://${formatHost(config.host)}:${config.port}`;
-  if (await probeExistingHub(candidateUrl, loadToken(), fingerprint)) return { url: candidateUrl, hub: null };
+  const token = loadToken();
+  if ((await verifyHub(candidateUrl, { token, fingerprint })).ok) return { url: candidateUrl, hub: null };
   if (hasExplicitPort(projectDir, port)) {
     console.warn(`[screensquire] Port ${config.port} is already in use by another process; ScreenSquire was not started. Set a different port in withScreenSquire({ port }) or screensquire.config.json.`);
     return { url: null, hub: null };
   }
-  const noted = notedHub(projectDir);
-  if (noted && (await probeExistingHub(noted, loadToken(), fingerprint))) return { url: noted, hub: null };
+  // Next 15 starts its server with the environment from before the config was loaded, so that process does not learn from it
+  // which port was used instead of a taken one. It finds the address in .screensquire/hub.json.
+  const { hub: found } = await discoverHub(projectDir, { token, modes: ['next'] });
+  if (found) return { url: found.url, hub: null };
   const opened = await start({ ...config, port: 0 });
-  noteHub(projectDir, opened.url);
   console.log(`[screensquire] Port ${config.port} is in use; ScreenSquire hub started on ${opened.url}`);
   return opened;
 }

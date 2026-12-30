@@ -43,11 +43,10 @@ const captureIdsOf = (items) => (Array.isArray(items) ? items.flatMap((it) => (i
 
 // Starts the timers at once. The MCP getters are only called later: the MCP part of the hub is made after this one.
 export function createHubStorage({
-  config, chats, deleted, installedCache, packageVersion, chatIdRe,
+  config, chats, deleted, installedCache, packageVersion, chatIdRe, hubInstanceId,
   getEffectiveDictation, getEffectiveMcp, countLiveMcpPages, mcpEndpointUrl,
   isClosed, quietly,
 }) {
-  const hubInstanceId = randomUUID();
   const chatCaptureCache = new Map(); // file -> { mtimeMs, size, captureIds }, so only changed chats are read again
   let pruneDebounceTimer = null;
 

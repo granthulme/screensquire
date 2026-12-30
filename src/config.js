@@ -36,7 +36,9 @@ export const DEFAULTS = {
   dictation: { ...DEFAULT_DICTATION },
   captures: { ...DEFAULT_CAPTURES }, // how much of .screensquire/captures/ is kept
   mcp: null, // live-page MCP server: a project can only restrict what the user allows
+  checks: {}, // commands that check the project after a turn: { id: { command, args, label, timeoutMs, auto, env } }
 };
+export const MAX_CHECKS = 10;
 
 const LANG_RE = /^[A-Za-z0-9-]{2,16}$/;
 const TRUE_RE = /^(1|true|yes|on)$/i;
@@ -163,6 +165,39 @@ export function validateCapturesConfig(raw, sourceLabel) {
   }
   return out;
 }
+
+// The checks of one layer, complete with their defaults. Throws on anything invalid, naming where it came from.
+export function validateChecksConfig(raw, sourceLabel) {
+  if (raw === undefined || raw === null) return {};
+  const invalid = (what, rule) => new Error(`Invalid ${what} in ${sourceLabel}: must be ${rule}`);
+  if (!isPlainObject(raw)) throw invalid('checks', 'an object of check names to commands');
+  if (Object.keys(raw).length > MAX_CHECKS) throw invalid('checks', `at most ${MAX_CHECKS} checks`);
+  const out = {};
+  for (const [id, spec] of Object.entries(raw)) {
+    const at = `checks.${id}`;
+    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(id)) throw invalid(`check name "${id}"`, '1-32 letters, digits, hyphens or underscores');
+    if (!isPlainObject(spec)) throw invalid(at, 'an object with a command');
+    const { command, args = [], label = id, timeoutMs = 60_000, auto = false, env = {} } = spec;
+    if (typeof command !== 'string' || !command.trim() || command.length > 256 || /[\0\r\n]/.test(command)) {
+      throw invalid(`${at}.command`, 'a non-empty string (<= 256 chars) on one line');
+    }
+    if (!Array.isArray(args) || args.length > 64 || !args.every((a) => typeof a === 'string' && a.length <= 1024 && !a.includes('\0'))) {
+      throw invalid(`${at}.args`, 'an array of at most 64 strings (<= 1024 chars)');
+    }
+    if (typeof label !== 'string' || !label.trim() || label.length > 48) throw invalid(`${at}.label`, 'a non-empty string (<= 48 chars)');
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 600_000) throw invalid(`${at}.timeoutMs`, 'an integer between 1000 and 600000');
+    if (typeof auto !== 'boolean') throw invalid(`${at}.auto`, 'a boolean');
+    const isEnvEntry = ([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && k.length <= 128 && typeof v === 'string' && v.length <= 4096 && !v.includes('\0');
+    if (!isPlainObject(env) || Object.keys(env).length > 32 || !Object.entries(env).every(isEnvEntry)) {
+      throw invalid(`${at}.env`, 'an object of at most 32 variable names to strings (<= 4096 chars)');
+    }
+    out[id] = { command: command.trim(), args: [...args], label: label.trim(), timeoutMs, auto, env: { ...env } };
+  }
+  return out;
+}
+
+// What the page may know: never what is run, or with which variables.
+export const publicChecks = (config) => Object.entries(config.checks ?? {}).map(([id, spec]) => ({ id, label: spec.label, auto: Boolean(spec.auto) }));
 
 function parseEnvDictation(env) {
   const out = {};
@@ -332,6 +367,8 @@ export function loadConfig(cwd, overrides = {}, { env = process.env } = {}) {
 
   const config = { ...DEFAULTS, ...fromFile, ...given, cwd, env };
   config.captures = { ...DEFAULT_CAPTURES, ...projectCaptures, ...overrideCaptures };
+  config.checks = { ...validateChecksConfig(fromFile.checks, CONFIG_FILE), ...validateChecksConfig(given.checks, 'plugin/options') };
+  if (Object.keys(config.checks).length > MAX_CHECKS) throw new Error(`Invalid checks in ${CONFIG_FILE} and plugin/options: must be at most ${MAX_CHECKS} checks`);
   config.dictationLayers = dictationLayers;
   config.mcpLayers = mcpLayers;
   config.dictation = resolveDictationConfig({

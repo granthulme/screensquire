@@ -472,6 +472,7 @@ export function createSettingsUi({
 
     const setupHelp = helpTip('Client configuration', [
       [h('strong', { textContent: 'Stdio (recommended): ' }), 'Runs ', h('code', { textContent: 'screensquire mcp' }), ' locally and reads your token from ', h('code', { textContent: '~/.config/screensquire/token' }), ', so no secrets ever go into ', h('code', { textContent: '.mcp.json' }), '. Use server name ', h('code', { textContent: 'screensquire' }), ' (built-in auto-attach uses ', h('code', { textContent: 'screensquire-live' }), ' to avoid collisions).'],
+      [h('strong', { textContent: 'Without --url: ' }), h('code', { textContent: 'npx -y screensquire mcp' }), ' finds the running Vite, Next.js, proxy or standalone hub of the project folder it is started in.'],
       [h('strong', { textContent: 'Streamable HTTP: ' }), 'Connect directly to the endpoint URL with ', h('code', { textContent: 'Authorization: Bearer <token>' }), ' (run ', h('code', { textContent: 'screensquire token' }), ' to print it).'],
       [h('strong', { textContent: 'Self-signed HTTPS: ' }), 'Set ', h('code', { textContent: 'NODE_EXTRA_CA_CERTS=/path/to/ca.pem' }), ' in the environment before starting ScreenSquire and your MCP client/agent.'],
       [h('strong', { textContent: 'Panel-closed presence: ' }), 'When MCP is enabled, open app tabs stay reachable to external MCP clients even while the chat panel is closed.'],

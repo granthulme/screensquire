@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, test } from 'node:test';
 import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -508,6 +509,113 @@ test('screensquire proxy on the command line', async (t) => {
   assert.deepEqual(await once(child, 'exit'), [0, null]);
   assert.throws(() => execFileSync(process.execPath, [cli, 'proxy'], { stdio: 'pipe' }), /Usage: screensquire proxy <target>/);
 });
+
+// ---------- with the dev server's command ----------
+const devServer = path.join(tmp, 'dev-server.js');
+// Prints its arguments, starts a process of its own that ignores SIGTERM if told to, and fails on /boom.
+writeFileSync(devServer, `
+const http = require('node:http');
+const { spawn } = require('node:child_process');
+function boom() { throw new TypeError('boom happened'); }
+const stubborn = process.argv.includes('--stubborn') ? "process.on('SIGTERM', () => {});" : '';
+const helper = spawn(process.execPath, ['-e', stubborn + "setInterval(() => {}, 1000); console.log('helper up')"], { stdio: ['ignore', 'pipe', 'inherit'] });
+helper.stdout.once('data', () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/exit') process.exit(7);
+    try { if (req.url.startsWith('/boom')) boom(); res.end('fine'); } catch (err) { console.error(err); res.writeHead(500).end('no'); }
+  });
+  server.listen(Number(process.argv[2]), '127.0.0.1', () => console.log(JSON.stringify({ up: process.pid, helper: helper.pid, args: process.argv.slice(3), token: process.env.SCREENSQUIRE_TOKEN ?? null, cwd: process.cwd() })));
+});
+`);
+const alive = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+async function until(fn, ms = 6000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) {
+    const value = fn();
+    if (value) return value;
+  }
+  throw new Error('until timed out');
+}
+async function freePort() {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+const collectStream = () => {
+  const stream = new PassThrough();
+  stream.text = '';
+  stream.on('data', (d) => (stream.text += d));
+  return stream;
+};
+const startedLine = (text) => JSON.parse(/^\{"up".*\}$/m.exec(text)?.[0] ?? 'null');
+
+test('the proxy starts the dev server, passes on its output, and finds the error behind a failed request', async (t) => {
+  const port = await freePort();
+  const [stdout, stderr] = [collectStream(), collectStream()];
+  const saved = process.env.SCREENSQUIRE_TOKEN;
+  process.env.SCREENSQUIRE_TOKEN = 'hub-secret';
+  t.after(() => (saved === undefined ? delete process.env.SCREENSQUIRE_TOKEN : (process.env.SCREENSQUIRE_TOKEN = saved)));
+  const proxy = await proxyTo(t, port, { token: 'secret', childCommand: [process.execPath, devServer, String(port)], stdout, stderr });
+  const up = await until(() => startedLine(stdout.text));
+  assert.deepEqual([up.token, realpathSync(up.cwd)], [null, realpathSync(tmp)]);
+
+  assert.equal((await request(proxy, '/boom?token=abc')).status, 500);
+  const [error] = await until(() => proxy.hub.serverLogs.recent().length && proxy.hub.serverLogs.recent());
+  assert.match(stderr.text, /TypeError: boom happened\n\s+at boom/);
+  assert.equal(error.summary, 'TypeError: boom happened');
+  assert.deepEqual([error.source.file, error.source.line], ['dev-server.js', 4]);
+  assert.deepEqual(error.correlated, { method: 'GET', path: '/boom', status: 500, tentative: false });
+
+  await request(proxy, '/exit').catch(() => {});
+  await until(() => proxy.hub.serverLogs.recent().some((e) => e.summary === 'Dev server process exited with code 7'));
+  await until(() => !alive(up.helper)); // or it could keep the port
+  assert.equal((await request(proxy, '/')).status, 502, 'the proxy stays');
+});
+
+test('closing the proxy ends the dev server with all it started, also what ignores SIGTERM', async (t) => {
+  const port = await freePort();
+  const stdout = collectStream();
+  const proxy = await proxyTo(t, port, { childCommand: [process.execPath, devServer, String(port), '--stubborn'], stdout, stderr: collectStream() });
+  const up = await until(() => startedLine(stdout.text));
+  assert.ok(alive(up.up) && alive(up.helper));
+  await proxy.close();
+  await until(() => !alive(up.up) && !alive(up.helper), 500);
+  assert.deepEqual(proxy.hub.serverLogs.recent(), [], 'its end was wanted');
+});
+
+test('a dev server that cannot be started ends the proxy with a reason', async () => {
+  const port = await freePort();
+  await assert.rejects(startDevProxy({ target: String(await freePort()), config: configFor({ port }), childCommand: ['screensquire-no-such-command'] }), /Could not start "screensquire-no-such-command": it is not installed or not on PATH/);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`), 'the proxy has let go of its port');
+  const run = (...args) => () => execFileSync(process.execPath, [cli, ...args], { stdio: 'pipe', timeout: 10_000 });
+  assert.throws(run('proxy', '3000', '--port', '0', '--cwd', tmp, '--', 'screensquire-no-such-command'), /Could not start/);
+  assert.throws(run('proxy', '3000', '--'), /Give the command of your dev server/);
+  assert.throws(run('token', '--', 'ls'), /takes a command after/);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  test(`on ${signal} the command line leaves no process behind, and the dev server gets its own options`, async (t) => {
+    const port = await freePort();
+    const child = spawn(process.execPath, [cli, 'proxy', String(port), '--port', '0', '--cwd', tmp, '--', process.execPath, devServer, String(port), '--port', '5', '--turbopack', '--', '-h'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    t.after(() => child.kill('SIGKILL'));
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    const up = await until(() => out.includes('/mcp\n') && startedLine(out));
+    assert.deepEqual(up.args, ['--port', '5', '--turbopack', '--', '-h']);
+    assert.ok(alive(up.up) && alive(up.helper));
+    child.kill(signal);
+    assert.deepEqual(await once(child, 'exit'), [0, null]);
+    await until(() => !alive(up.up) && !alive(up.helper), 500);
+  });
+}
 
 test('scheme-relative // request targets return 400 and HTTPS :443 Host rewrites Origin cleanly', async (t) => {
   let seen = null;

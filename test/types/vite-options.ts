@@ -1,4 +1,4 @@
-import screensquire, { type McpMode, type McpOptions, type McpToolName, type ScreenSquireOptions } from '../../src/vite.js';
+import screensquire, { type CheckOptions, type McpMode, type McpOptions, type McpToolName, type ScreenSquireOptions } from '../../src/vite.js';
 
 const mode: McpMode = 'read-only';
 const tool: McpToolName = 'get_page_context';
@@ -36,4 +36,13 @@ const badToolVal: McpOptions = { mode: 'custom', tools: { get_page_context: 'yes
 // @ts-expect-error non-boolean autoAttach
 const badAutoAttach: McpOptions = { autoAttach: 'always' };
 
-void [badMode, badTool, badToolVal, badAutoAttach];
+const typeCheck: CheckOptions = { command: 'pnpm', args: ['tsc', '--noEmit'], label: 'Types', timeoutMs: 120_000, auto: true, env: { CI: '1' } };
+screensquire({ checks: { types: typeCheck, test: { command: 'pnpm' } } });
+
+// @ts-expect-error a check needs a command
+const noCommand: CheckOptions = { args: ['test'] };
+
+// @ts-expect-error environment variables are strings
+const badEnv: CheckOptions = { command: 'x', env: { CI: 1 } };
+
+void [badMode, badTool, badToolVal, badAutoAttach, noCommand, badEnv];

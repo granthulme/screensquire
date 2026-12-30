@@ -1,6 +1,6 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
 import { createCapturesUi } from './captures-ui.js';
-import { formatSourceHint, getProblems, onNavigation, onProblem, startRecording } from './context.js';
+import { emitExternalProblem, formatSourceHint, getProblems, onNavigation, onProblem, startRecording } from './context.js';
 import { createDictationUi } from './dictation.js';
 import { copyControl, h, icon, wordmark } from './dom.js';
 import { createFabController } from './fab.js';
@@ -12,7 +12,7 @@ import { ACTIONS, cleanPrefs, comboOf, enterCombo, keyLabels } from './prefs.js'
 import { redactText, scrubRedactedContext } from './redact.js';
 import { createSettingsUi } from './settings.js';
 import { formatSourceLocation } from './stack.js';
-import { TRIAGE_CSS, createTriage } from './triage.js';
+import { TRIAGE_CSS, attachedSignatures, createTriage, serverKey } from './triage.js';
 import { VERIFY_CSS, pickPrimaryTarget } from './verify.js';
 
 const script = document.querySelector('script[src*="widget.js"][type=module]');
@@ -127,6 +127,7 @@ footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:
 .chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}
 .chip{position:relative;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .chip>button:first-child{display:block;border-radius:0}.chip img{height:52px;min-width:52px;max-width:130px;object-fit:cover;display:block}
+.chip-icon{height:52px;min-width:64px;display:grid;place-items:center;background:var(--soft);color:var(--bad)}
 .chip span{display:block;font-size:11px;color:var(--dim);padding:2px 20px 2px 6px}
 .chip .x{position:absolute;right:0;bottom:0;width:20px;height:20px;display:grid;place-items:center}.chip .x svg{width:12px;height:12px}
 .chip .x.mark{right:20px}.chip.can-mark span{padding-right:42px}.chip.can-mark img{min-width:100%}
@@ -268,11 +269,11 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px
 .mcp-step-ok{color:var(--add)}.mcp-step-bad{color:var(--bad)}.mcp-step-dim{color:var(--dim)}
 `;
 
-const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null, mcp: null, queue: [], queuePaused: false, queuePauseReason: null, queuePauseDetail: null };
+const state = { chat: load(sessionStorage, 'chat'), items: [], settings: [], agents: [], agent: null, ready: false, busy: false, drafts: [], repo: null, dictation: null, diagnostics: null, mcp: null, queue: [], queuePaused: false, queuePauseReason: null, queuePauseDetail: null, checks: [], hubInstanceId: null };
 const MAX_QUEUE = 5; // as in the hub
 const RESTORE_MS = 15_000; // how long a follow-up without an answer waits for the hub to come back
 const pendingEnqueues = new Map(); // id -> { id, text, drafts, target, triageRefs, timer, socket }: sent, and the hub has not said that it has them
-const queuedVerifyMeta = new Map(); // id -> { target, triageRefs }: what the card of a queued turn needs
+const queuedVerifyMeta = new Map(); // id -> { target, triageRefs, watchToken }: what the card of a queued turn needs
 const hadActiveChatOnBoot = !companion && load(sessionStorage, 'activeChat') === '1'; // something was going on when the page was reloaded
 let hasReceivedChatSnapshot = false;
 let awaitingBootToast = hadActiveChatOnBoot;
@@ -374,6 +375,7 @@ const triage = createTriage({
     const answer = await resolveSourceViaHub({ stacks: [{ id, text }] });
     return answer ? { ok: true, ...answer.stacks?.[0] } : { ok: false };
   },
+  onServerHandled: (handled) => ackServerErrors(handled),
 });
 fab.append(triage.badge);
 const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => captures.stopClip() });
@@ -571,8 +573,9 @@ function renderHistory() {
 // ---------- the parts ----------
 // None of them calls what it is given while it is being built. What is defined further down is passed as an arrow function.
 const captures = createCapturesUi({
-  root, host, main, fab, rec, log, clipBtn, input, companion,
-  state, triage, MAX_DRAFTS, DRAFTS_FULL, getHubNow, isConnected, captureScaleOf, flash,
+  BASE, root, host, main, fab, rec, log, clipBtn, input, companion,
+  state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid, getHubNow, isConnected, post, getTokenValue, captureScaleOf, flash,
+  rerenderCard: (itemId) => gitUi.rerenderChangeCard(itemId),
   inOverlay: (run) => inOverlay(run),
   addDraft: (d) => addDraft(d),
   reviewRedactions: (d, strokes) => reviewRedactions(d, strokes),
@@ -609,6 +612,9 @@ const gitUi = createGitUi({
   onVerifyAttachErrors: captures.attachVerifyErrors,
   onVerifyCompare: captures.compareTarget,
   onVerifyRecapture: captures.recaptureTarget,
+  onRunChecks: captures.runChecks,
+  onCancelChecks: captures.cancelChecks,
+  onAttachChecks: captures.attachCheckFailures,
 });
 const fabCtrl = createFabController({
   root, shadow, fab, main, log, host, companion, MAC, state,
@@ -811,6 +817,43 @@ function settleSourceReq(reqId, answer) {
   req.resolve(answer);
 }
 
+// ---------- errors of the app's server ----------
+// The hub tells the recent ones again after each reload. What was dismissed or sent in this tab before must not come back.
+const serverErrorIds = new Map(); // serverKey() -> id of the problem here
+const cleanAck = (a) => ({ dismissedAllMaxId: Number(a?.dismissedAllMaxId) || 0, handledIds: Array.isArray(a?.handledIds) ? a.handledIds : [] });
+function serverAckOf(hubInstanceId) {
+  try {
+    return cleanAck(JSON.parse(load(sessionStorage, `serverAck:${hubInstanceId}`)));
+  } catch {
+    return cleanAck(null);
+  }
+}
+function ackServerErrors({ keys = [], upToId = 0 }) {
+  const { hubInstanceId } = state;
+  if (!hubInstanceId) return;
+  const own = `${hubInstanceId}:`; // those of a hub that has gone are never told again
+  const idsOf = (list) => list.filter((key) => key.startsWith(own)).map((key) => Number(key.slice(own.length)));
+  const ack = serverAckOf(hubInstanceId);
+  const dismissed = idsOf([...serverErrorIds].filter(([, id]) => id <= upToId).map(([key]) => key));
+  ack.dismissedAllMaxId = Math.max(ack.dismissedAllMaxId, ...dismissed);
+  ack.handledIds = [...new Set([...ack.handledIds, ...idsOf(keys)])].filter((id) => id > ack.dismissedAllMaxId).slice(-200);
+  keep(sessionStorage, `serverAck:${hubInstanceId}`, JSON.stringify(ack));
+}
+// `replayed`: it came with the chat, so it may be older than this page.
+function takeServerErrors(hubInstanceId, errors, { replayed = false } = {}) {
+  if (companion || !hubInstanceId) return;
+  const ack = serverAckOf(hubInstanceId);
+  for (const { serverId, at, atMs, summary, detail, mappedDetail, source, correlated } of errors) {
+    const key = serverKey(hubInstanceId, serverId);
+    const fields = { kind: 'server', hubInstanceId, serverId, at, atMs, summary, detail, mappedDetail, source, correlated, replayed };
+    if (serverErrorIds.has(key)) emitExternalProblem(fields, { updated: true, existingId: serverErrorIds.get(key) });
+    else if (serverId > ack.dismissedAllMaxId && !ack.handledIds.includes(serverId)) {
+      serverErrorIds.set(key, emitExternalProblem(fields).id);
+      if (serverErrorIds.size > 100) serverErrorIds.delete(serverErrorIds.keys().next().value);
+    }
+  }
+}
+
 function receive(m) {
   retry = 0;
   if (m.t === 'presence') {
@@ -856,7 +899,7 @@ function receive(m) {
       isCancelled: () => cancelledMcpReqs.has(m.reqId),
       effectiveTools: m.effectiveTools,
       getPolicy: () => state.mcp,
-      getTriageGroups: () => triage.list(),
+      getTriageGroups: (options) => triage.list(options),
       isOverlayActive: () => modalActive,
       enqueueMcpCapture: captures.enqueueMcpCapture,
       hide: captures.hide,
@@ -887,6 +930,8 @@ function receive(m) {
       ...queueOf(m),
       ...(m.dictation !== undefined && { dictation: m.dictation }),
       ...(m.mcp !== undefined && { mcp: m.mcp }),
+      checks: m.checks ?? [],
+      hubInstanceId: m.hubInstanceId ?? null,
     });
     if (switched) {
       dictation.cancelDictation();
@@ -894,7 +939,9 @@ function receive(m) {
       captures.clearPendingTurn();
       captures.stopActiveWatch();
     } else captures.reconcilePendingTurnOnChat(m);
+    captures.hydrateVerifyFromChat(); // before the cards are drawn, so they get their bar
     reconcileFollowUps(m, switched);
+    takeServerErrors(m.hubInstanceId, m.serverErrors ?? [], { replayed: true }); // once the cards are watched again
     keep(sessionStorage, 'chat', m.id);
     renderLog();
     if (awaitingBootToast) {
@@ -926,7 +973,7 @@ function receive(m) {
   } else if (m.t === 'item') {
     const isNew = m.i >= state.items.length;
     state.items[m.i] = m.item;
-    if (isNew && m.item?.type === 'changes') captures.claimIfPending(m.item); // first, so the card gets its bar
+    if (m.item?.type === 'changes') (isNew ? captures.claimOrHydrateChanges : captures.syncFromItem)(m.item); // first, so the card gets its bar
     if (isNew && state.items.length === 1) log.replaceChildren();
     if (m.item?.type === 'changes' && log.children[m.i]) {
       stick(() => gitUi.replaceItemPreservingFocus(m.i, m.item));
@@ -936,7 +983,11 @@ function receive(m) {
     }
   } else if (['fileData', 'fileSaved', 'revertDone', 'fileError'].includes(m.t)) {
     gitUi.handleFileMessage(m);
-  } else if (m.t === 'append') {
+    if (m.t === 'fileSaved' || m.t === 'revertDone') captures.resettle(m.itemId);
+  } else if (m.t === 'verifySynced') captures.applyVerifySynced(m);
+  else if (m.t === 'checksUpdate') captures.applyChecksUpdate(m);
+  else if (m.t === 'serverError') takeServerErrors(m.hubInstanceId, [m.error]);
+  else if (m.t === 'append') {
     state.items[m.i].text += m.text;
     stick(() => log.children[m.i]?.replaceWith(renderItem(state.items[m.i], log.children[m.i])));
   } else if (m.t === 'status') {
@@ -955,7 +1006,14 @@ function receive(m) {
     const meta = queuedVerifyMeta.get(m.id);
     queuedVerifyMeta.delete(m.id);
     if (editingQueued?.id === m.id) flash('That message was sent before the edit was saved.');
-    if (!companion) captures.trackTurn(meta?.target ?? null, new Set((meta?.triageRefs ?? []).map((r) => r.signature)), { interrupted: true });
+    if (meta && !companion) {
+      captures.trackTurn(meta.target ?? null, new Set(attachedSignatures(meta.triageRefs ?? [])), { interrupted: true, watchToken: meta.watchToken });
+      post({ t: 'queueBaseline', queueId: m.id, watchToken: meta.watchToken, baselineHashes: captures.baselineHashes() }); // what went wrong while it waited is not new
+    } else {
+      // Queued before a reload, or by another tab: the card will bring what it needs.
+      captures.clearPendingTurn();
+      captures.stopActiveWatch({ interrupted: true });
+    }
   } else if (m.t === 'queueError') {
     const p = pendingEnqueues.get(m.id);
     if (p) restoreFollowUps([p], m.text);
@@ -1115,7 +1173,7 @@ function renderChips() {
     const note = d.context?.pickedElement?.note;
     return h('div', { className: mark ? 'chip can-mark' : 'chip' },
       h('button', { type: 'button', title: note ? `Note: ${note}` : 'See the data sent with this', onclick: () => preview(d) },
-        h('img', { src: d.thumb ?? '', alt: '' }),
+        d.thumb ? h('img', { src: d.thumb, alt: '' }) : h('i', { className: 'chip-icon' }, icon('alert')),
         h('span', { textContent: d.name }),
         d.annotations?.length ? h('span', { className: 'marked', textContent: markedAs(d.annotations) }) : null,
         note ? h('span', { className: 'noted', textContent: 'Note' }) : null),
@@ -1290,8 +1348,9 @@ function queueFollowUp() {
   const target = companion ? null : pickPrimaryTarget(drafts);
   const triageRefs = drafts.flatMap((d) => d.triageRefs ?? []);
   pendingEnqueues.set(id, { id, text, drafts, target, triageRefs, timer: null, socket: ws });
-  queuedVerifyMeta.set(id, { target, triageRefs });
-  if (!post({ t: 'queue', id, text, captures: capturesOf(drafts) })) {
+  const verifyMeta = captures.verifyMetaFor(drafts);
+  queuedVerifyMeta.set(id, { target, triageRefs, watchToken: verifyMeta?.watchToken ?? null });
+  if (!post({ t: 'queue', id, text, captures: capturesOf(drafts), verifyMeta })) {
     pendingEnqueues.delete(id);
     queuedVerifyMeta.delete(id);
     return flash('Not connected to the hub.');
@@ -1400,8 +1459,11 @@ function send() {
   const text = input.value.trim();
   if (state.busy || (!text && !state.drafts.length)) return;
   const triageRefs = state.drafts.flatMap((d) => d.triageRefs ?? []);
-  if (!post({ t: 'prompt', text, captures: capturesOf(state.drafts) })) return flash('Not connected to the hub.');
-  if (!companion) captures.trackTurn(pickPrimaryTarget(state.drafts), new Set(triageRefs.map((r) => r.signature)));
+  if (!isConnected()) return flash('Not connected to the hub.');
+  captures.stopActiveWatch(); // first: the hub takes no result for a card once a new message has come
+  const verifyMeta = captures.verifyMetaFor(state.drafts);
+  post({ t: 'prompt', text, captures: capturesOf(state.drafts), verifyMeta });
+  if (!companion) captures.trackTurn(pickPrimaryTarget(state.drafts), new Set(attachedSignatures(triageRefs)), { watchToken: verifyMeta.watchToken });
   triage.markSent(triageRefs);
   dictation.clearLastInsertion();
   input.value = '';

@@ -9,7 +9,7 @@ import { createHub } from '../../src/hub.js';
 
 // `setup` runs before the hub starts, for remotes, queued commits and changed files. `dir` holds the repository `cwd`
 // and has room for others. `fixture` is the HTML served at `/`.
-export async function gitSite(t, { fixture, token = 'e2e-test-token', setup } = {}) {
+export async function gitSite(t, { fixture, token = 'e2e-test-token', setup, checks } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-e2e-git-'));
   let hub;
   let server;
@@ -35,7 +35,7 @@ export async function gitSite(t, { fixture, token = 'e2e-test-token', setup } = 
 
   const fake = { label: 'Fake', command: process.execPath, args: [path.join(import.meta.dirname, '../fake-agent.js')] };
   hub = createHub({
-    config: loadConfig(cwd, { agent: 'fake', agents: { fake } }), base: '/__screensquire', token,
+    config: loadConfig(cwd, { agent: 'fake', agents: { fake }, checks }), base: '/__screensquire', token,
     prefsFile: path.join(cwd, '.git/preferences.json'), dictationFile: path.join(cwd, '.git/dictation.json'),
   });
   server = http.createServer((req, res) => hub.handle(req, res, () => {

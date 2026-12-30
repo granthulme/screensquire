@@ -44,6 +44,7 @@ export const ICONS = {
   compare: 'M4 5h16v14H4zM12 3v18M7 12h2M15 12h2',
   recapture: 'M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5',
   check: 'M5 12.5l4.5 4.5L19 7.5',
+  play: 'M8 5l11 7-11 7z',
   copy: 'M9 9h11v11H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
   clear: 'M9 19l-5-5L14 4l6 6-9 9zM8.5 9.5l6 6M9 19h11',
 };

@@ -1,4 +1,4 @@
-// Reads stack traces of Chromium, Firefox and Safari. Pure, and used by both the widget and the hub.
+// Reads stack traces of Chromium, Firefox, Safari, Node and Python. Pure, and used by both the widget and the hub.
 const MAX_LINE = 1000;
 const PSEUDO = new Set(['<anonymous>', 'native code', '[native code]', 'eval', 'about:blank']);
 
@@ -28,10 +28,35 @@ export function parseLocationToken(token) {
 const isLocation = (text) => !/\s/.test(text) || /^(?:[a-z][a-z0-9+.-]*:)?[\\/]/i.test(text);
 const parseBare = (text) => (isLocation(text) ? parseLocationToken(text) : null);
 
+// `File "app/main.py", line 3, in main`, as in a Python traceback. `<string>` and `<frozen ...>` are no files.
+const PYTHON_FRAME = /^File "([^"<][^"]*)", line (\d+)(?:, in (.+))?$/;
+
+// Leaves out what differs between two occurrences of the same problem.
+export function normalizeText(s, max = 140) {
+  const line = String(s ?? '').split('\n').find((l) => l.trim()) ?? '';
+  return line
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, '<ts>')
+    .replace(/\b(?:0x)?[0-9a-f]{8,}\b/gi, '<hex>')
+    .replace(/\b\d{4,}\b/g, '<n>')
+    .slice(0, max);
+}
+
+// The path of a request, the same whether the page or the server names it. `base` is the page's address.
+export function normalizedPathname(url, base) {
+  const raw = String(url ?? '');
+  for (const at of [base, 'http://x/']) if (at && URL.canParse(raw, at)) return normalizeText(new URL(raw, at).pathname);
+  return normalizeText(raw.split(/[?#]/)[0]);
+}
+
 export function parseStackLine(rawLine) {
   if (typeof rawLine !== 'string' || rawLine.length > MAX_LINE) return null; // cut, its line number could be wrong
   const indent = rawLine.slice(0, rawLine.length - rawLine.trimStart().length);
   const trimmed = rawLine.trim();
+  const python = PYTHON_FRAME.exec(trimmed);
+  if (python) return positive(Number(python[2])) ? { fn: python[3] ?? '', file: python[1], line: Number(python[2]), column: null, indent, lang: 'python' } : null;
   let fn = '';
   let at = null;
   if (trimmed.startsWith('at ')) {
@@ -62,8 +87,8 @@ export function parseStackFrames(stack, { maxLines = 40, transformFile = null } 
   stack.split(/\r?\n/, maxLines).forEach((rawLine, lineIndex) => {
     const frame = parseStackLine(rawLine);
     if (!frame) return;
-    const { fn, file, line, column } = frame;
-    frames.push({ fn, file: transformFile ? transformFile(file) : file, line, column, rawLine, lineIndex });
+    const { fn, file, line, column, lang } = frame;
+    frames.push({ fn, file: transformFile ? transformFile(file) : file, line, column, rawLine, lineIndex, ...(lang && { lang }) });
   });
   return frames;
 }

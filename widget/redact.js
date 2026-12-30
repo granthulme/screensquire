@@ -1,6 +1,6 @@
 // Shared by the widget (before anything leaves the page) and the hub (for state pushed by native apps).
 export const SECRET_KEY = /pass(word|wd|phrase)?$|secret|token|jwt|api[-_]?key|private[-_]?key|authorization|cookie|credential|session[-_]?id|^sid$|csrf|xsrf|otp|cvv|cvc|card[-_]?number|^ssn$/i;
-const SECRET_VALUE = /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|\b(?:sk|pk|rk|whsec|ghp|gho|ghs|github_pat|xox[abpsr]|AKIA|AIza)[-_]?[A-Za-z0-9_-]{16,}|\bBearer\s+[\w.~+/-]{8,}=*/g;
+export const SECRET_VALUE = /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|\b(?:sk|pk|rk|whsec|ghp|gho|ghs|github_pat|xox[abpsr]|AKIA|AIza)[-_]?[A-Za-z0-9_-]{16,}|\bBearer\s+[\w.~+/-]{8,}=*/g;
 export const REDACTED = '[redacted]';
 
 export function redactText(text) {

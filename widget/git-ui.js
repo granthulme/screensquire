@@ -7,7 +7,7 @@ export function createGitUi({
   state, shadow, log, chatBox, repoBar,
   isConnected, post, button, pick, flash, renderItem,
   getVerifyEntry, syncVerifyCard,
-  onVerifyAttachErrors, onVerifyCompare, onVerifyRecapture,
+  onVerifyAttachErrors, onVerifyCompare, onVerifyRecapture, onRunChecks, onCancelChecks, onAttachChecks,
 }) {
   const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
   const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
@@ -446,7 +446,10 @@ export function createGitUi({
         onAttachErrors: () => onVerifyAttachErrors(item, v),
         onCompare: () => onVerifyCompare(item, v),
         onRecapture: () => onVerifyRecapture(item, v),
-      }, { off }) : null,
+        onRunChecks: () => onRunChecks(item, v),
+        onCancelChecks: () => onCancelChecks(item),
+        onAttachChecks: () => onAttachChecks(item, v),
+      }, { off, availableChecks: state.checks }) : null,
       item.shared ? h('div', { className: 'changes-note', textContent: 'Includes changes from another chat — revert disabled.' }) : null,
       u.cardError ? h('div', { className: 'changes-err', role: 'alert', textContent: u.cardError }) : null,
       ...fileRows,

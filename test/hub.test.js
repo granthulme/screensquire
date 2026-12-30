@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import WebSocket from 'ws';
 import { readSettings } from '../src/acp.js';
-import { Chat, MAX_QUEUE, QUEUE_DRAIN_DELAY_MS } from '../src/chat.js';
+import { Chat, MAX_QUEUE, MAX_VERIFY_PERSIST_BYTES, QUEUE_DRAIN_DELAY_MS, enforceVerifyStorageBudget, sanitizeHealth, sanitizeVerifyMeta } from '../src/chat.js';
 import { DEFAULT_CAPTURES, loadConfig } from '../src/config.js';
 import { MAX_TURN_FILES } from '../src/git.js';
 import { WIDGET_FILES } from '../src/hub-http.js';
@@ -67,11 +67,11 @@ const raw = (method, url, headers) =>
 test('createHub and startHub return exactly their documented keys', () => {
   const bare = createHub(options());
   try {
-    assert.deepEqual(Object.keys(bare).sort(), ['close', 'config', 'handle', 'snapshotViteModules', 'token', 'upgrade']);
+    assert.deepEqual(Object.keys(bare).sort(), ['close', 'config', 'handle', 'serverLogs', 'snapshotViteModules', 'token', 'upgrade']);
   } finally {
     bare.close();
   }
-  assert.deepEqual(Object.keys(hub).sort(), ['close', 'closeSync', 'config', 'handle', 'port', 'snapshotViteModules', 'token', 'upgrade', 'url']);
+  assert.deepEqual(Object.keys(hub).sort(), ['close', 'closeSync', 'config', 'handle', 'port', 'serverLogs', 'snapshotViteModules', 'token', 'upgrade', 'url']);
 });
 
 const widgetDir = path.join(import.meta.dirname, '../widget');
@@ -1051,6 +1051,174 @@ test('a hub closed in the middle of a turn closes once and starts no timer after
   }
   assert.equal(delays.includes(60_000), false);
   assert.equal(s.captures().length, 3);
+});
+
+// ---------- the result of a turn ----------
+const watchToken = (n) => `22222222-2222-4222-8222-${String(n).padStart(12, '0')}`;
+const hashes = (n, from = 0) => Array.from({ length: n }, (_, i) => (from + i).toString(16).padStart(16, '0'));
+const goodHealth = { status: 'clean', newCount: 0, recurringCount: 0, knownCount: 0, allBeforeCard: false, hasBaseline: true };
+const pickedMeta = (more = {}) => ({
+  captureIndex: 0, kind: 'picked element', name: ' Buy ', annotated: true, selectorSteps: ['#card', 'button'], tag: 'button',
+  savedBox: [1, 2, 3, 4], savedViewport: { width: 100, height: 50 }, ...more,
+});
+
+test('GET /api/captures serves the images of a capture, and nothing else', async (t) => {
+  const s = storage(t);
+  const one = await s.start();
+  const { c, capture } = await capturedChat(one);
+  const headers = { authorization: 'Bearer secret' };
+  const status = async (route, init = { headers }) => (await fetch(`${one.url}/api/captures/${route}`, init)).status;
+  const res = await fetch(`${one.url}/api/captures/${capture}/image-1.png`, { headers });
+  assert.equal(res.status, 200);
+  assert.deepEqual(['content-type', 'cache-control', 'x-content-type-options'].map((h) => res.headers.get(h)), ['image/png', 'private, no-store', 'nosniff']);
+  assert.equal(Buffer.from(await res.arrayBuffer()).toString('base64'), PNG.split(',')[1]);
+
+  assert.equal(await status(`${capture}/image-1.png`, {}), 401);
+  assert.equal(await status(`${capture}/image-1.png`, { headers: { authorization: 'Bearer wrong' } }), 401);
+  assert.equal(await status(`${capture}/image-1.png`, { method: 'POST', headers }), 405);
+  for (const file of ['context.json', 'image-0.png', 'image-13.png', 'image-1.svg', '..%2Fcontext.json']) assert.equal(await status(`${capture}/${file}`), 400, file);
+  assert.equal(await status('nope/image-1.png'), 400);
+  assert.equal(await status(`${capture}/image-2.png`), 404);
+  assert.equal(await status(`${captureId(77)}/image-1.png`), 404, 'pruned');
+
+  writeFileSync(path.join(s.dir, 'secret.png'), 'secret');
+  symlinkSync(path.join(s.dir, 'secret.png'), s.at('captures', capture, 'image-3.png'));
+  assert.equal(await status(`${capture}/image-3.png`), 404, 'a link to a file');
+  symlinkSync(s.at('captures', capture), s.at('captures', captureId(78)));
+  assert.equal(await status(`${captureId(78)}/image-1.png`), 404, 'a link to a folder');
+  c.ws.close();
+});
+
+test('what the page says about a target is only kept within its limits', () => {
+  const captures = [{ id: 'one', images: [{ file: '.screensquire/captures/one/image-1.png' }], context: {} }, { id: 'none', images: [], context: {} }];
+  const target = (raw, saved = captures) => sanitizeVerifyMeta({ target: raw }, saved).target;
+  assert.deepEqual(target(pickedMeta({ beforeCaptureId: 'forged', extra: 1 })), {
+    kind: 'picked element', name: 'Buy', annotated: true, selectorSteps: ['#card', 'button'], tag: 'button', savedBox: [1, 2, 3, 4],
+    savedViewport: { width: 100, height: 50 }, beforeCaptureId: 'one', beforeImageFile: 'image-1.png',
+  });
+  const redaction = { style: 'solid', x: 0, y: 0, width: 1, height: 0.5 };
+  assert.deepEqual(target(pickedMeta({ redactions: [redaction] })).redactions, [redaction]);
+  const bad = {
+    'another capture': { captureIndex: 2 },
+    'no whole number': { captureIndex: 0.5 },
+    'another kind': { kind: 'clip' },
+    'a long name': { name: 'x'.repeat(41) },
+    '13 steps': { selectorSteps: Array(13).fill('a') },
+    'no steps': { selectorSteps: [] },
+    'an empty step': { selectorSteps: [' '] },
+    'a long step': { selectorSteps: ['x'.repeat(301)] },
+    'a long tag': { tag: 'x'.repeat(33) },
+    'a short box': { savedBox: [1, 2, 3] },
+    'an endless box': { savedBox: [1, 2, 3, null] },
+    'an empty window': { savedViewport: { width: 0, height: 5 } },
+    '51 redactions': { redactions: Array(51).fill(redaction) },
+    'a redaction outside': { redactions: [{ ...redaction, x: 1.1 }] },
+    'another style': { redactions: [{ ...redaction, style: 'none' }] },
+  };
+  for (const [name, change] of Object.entries(bad)) assert.equal(target(pickedMeta(change)), null, name);
+  const region = { captureIndex: 0, kind: 'screenshot of a selected region', name: 'Region', region: { x: 1, y: 2, width: 3, height: 4 }, scrollX: 0, scrollY: 9 };
+  assert.deepEqual([target(region).region, target(region).scrollY], [region.region, 9]);
+  assert.equal(target({ ...region, region: { ...region.region, width: 0 } }), null);
+  assert.equal(target({ ...region, region: undefined }), null);
+  assert.equal(target(pickedMeta(), [{ ...captures[0], context: { annotations: { tools: { redact: 1 } } } }]), null, 'redacted, but not where');
+
+  const meta = sanitizeVerifyMeta({ watchToken: 'nope', baselineHashes: [...hashes(250), 'x', 5], attachedHashes: hashes(12) });
+  assert.deepEqual([meta.watchToken, meta.hasBaseline, meta.baselineHashes.length, meta.attachedHashes.length], [null, true, 200, 10]);
+  assert.deepEqual([sanitizeVerifyMeta(null).hasBaseline, sanitizeVerifyMeta({ watchToken: watchToken(1) }).watchToken], [false, watchToken(1)]);
+});
+
+test('a reported result is checked and holds no secrets', () => {
+  assert.deepEqual(sanitizeHealth({ ...goodHealth, summaryProblems: ['Bearer abcdefghijklmnop failed', 'x'.repeat(300)], more: 1 }), { ...goodHealth, summaryProblems: [`${REDACTED} failed`, 'x'.repeat(200)] });
+  for (const change of [{ status: 'great' }, { newCount: 101 }, { newCount: -1 }, { knownCount: 1.5 }, { summaryProblems: Array(11).fill('x') }]) {
+    assert.equal(sanitizeHealth({ ...goodHealth, ...change }), null, JSON.stringify(change));
+  }
+  assert.equal(sanitizeHealth(null), null);
+});
+
+test('what is kept with the cards stays small', () => {
+  const failing = (n, chars) => ({ status: 'failed', results: Array.from({ length: n }, (_, i) => ({ id: `c${i}`, label: `C${i}`, status: 'failed', exitCode: 1, durationMs: 1, summary: 'bad', output: `${'é'.repeat(chars)}END${i}` })) });
+  const card = (id, verify) => ({ type: 'changes', id, verify: { ...sanitizeVerifyMeta({ baselineHashes: hashes(200), attachedHashes: hashes(3) }), ...verify } });
+  const passed = { id: 'ok', label: 'Ok', status: 'passed', exitCode: 0, durationMs: 1, summary: '', output: 'noise' };
+  const items = [card('old', { checks: failing(1, 10) }), { type: 'user', text: 'x' }, card('new', { checks: { ...failing(10, 8000), results: [...failing(9, 8000).results, passed] } })];
+  assert.deepEqual(enforceVerifyStorageBudget(items), [0, 2]);
+  const [old, , latest] = items;
+  assert.deepEqual([old.verify.baselineHashes, old.verify.attachedHashes], [[], []]);
+  assert.deepEqual(old.verify.checks.results.map((r) => ['output' in r, r.summary]), [[false, 'bad']]);
+  for (const { verify } of [old, latest]) assert.ok(Buffer.byteLength(JSON.stringify(verify)) <= MAX_VERIFY_PERSIST_BYTES);
+  const [first] = latest.verify.checks.results;
+  assert.match(first.output, /END0\n… \[truncated for storage\]$/, 'the end of the output is kept');
+  assert.equal('output' in latest.verify.checks.results.at(-1), false);
+  assert.equal(latest.verify.baselineHashes.length, 200, 'the output goes first');
+  assert.deepEqual(enforceVerifyStorageBudget(items), [], 'nothing left to do');
+});
+
+test('git hub: a result is kept for its own tab and the newest card only, and outlives the hub', async (t) => {
+  const { dir, c, id, read } = await gitHubFor(t);
+  const edit = async (content, verifyMeta, captures = []) => {
+    c.send({ t: 'prompt', text: `edit:${JSON.stringify({ path: 'app.css', content })}`, captures, verifyMeta });
+    const { item } = await c.until((m) => m.t === 'item' && m.item.type === 'changes');
+    await c.until((m) => m.t === 'status' && !m.busy);
+    return item;
+  };
+  const first = await edit('b{}\n', { target: pickedMeta(), watchToken: watchToken(1), baselineHashes: hashes(3) }, [{ images: [PNG], context: {} }]);
+  assert.match(first.verify.target.beforeCaptureId, /^\d{4}-/);
+  assert.ok(first.verify.lastChangedAt >= first.verify.turnStartedAt);
+  const saved = () => JSON.parse(read(`.screensquire/chats/${id}.json`)).items;
+  assert.deepEqual(saved().find((x) => x.type === 'user').captureIds, [first.verify.target.beforeCaptureId], 'so pruning spares it');
+
+  const synced = () => c.until((m) => m.t === 'verifySynced');
+  const report = (itemId, n, health = {}) => c.send({ t: 'verifyUpdate', itemId, watchToken: watchToken(n), health: { ...goodHealth, ...health } });
+  report(first.id, 2, { knownCount: 9 }); // another tab: ignored
+  report(first.id, 1, { status: 'nonsense' });
+  report(first.id, 1, { knownCount: 1 });
+  const answer = await synced();
+  assert.deepEqual([answer.chatId, answer.itemId, answer.verify.health], [id, first.id, { ...goodHealth, knownCount: 1 }]);
+  assert.equal(Chat.restore(loadConfig(dir, { agent: 'fake', agents: { fake } }), id).items.find((x) => x.id === first.id).verify.health.knownCount, 1);
+
+  // An edit from the card makes the result outdated, until the page has reported again.
+  c.send({ t: 'fileRead', requestId: 'r', itemId: first.id, path: 'app.css' });
+  const { hash } = await c.until((m) => m.t === 'fileData');
+  c.send({ t: 'fileWrite', requestId: 'w', itemId: first.id, path: 'app.css', content: 'c{}\n', hash });
+  const edited = (await c.until((m) => m.t === 'item' && m.item.id === first.id)).item.verify;
+  assert.deepEqual([edited.healthStale, edited.healthStaleReason, edited.checksStale], [true, 'edited', false]);
+  assert.ok(edited.lastChangedAt > first.verify.lastChangedAt);
+  await c.until((m) => m.t === 'fileSaved');
+  report(first.id, 1);
+  assert.deepEqual([(await synced()).verify.healthStale, saved().find((x) => x.id === first.id).verify.healthStale], [false, false]);
+
+  // A later turn does so for good.
+  const secondCard = c.until((m) => m.t === 'verifySynced' && m.itemId === first.id);
+  c.send({ t: 'prompt', text: `edit:${JSON.stringify({ path: 'app.css', content: 'd{}\n' })}`, captures: [], verifyMeta: { watchToken: watchToken(1), baselineHashes: hashes(5) } });
+  const old = (await secondCard).verify;
+  assert.deepEqual([old.healthStale, old.healthStaleReason, old.baselineHashes], [true, 'later-turn', []]);
+  await c.until((m) => m.t === 'status' && !m.busy);
+  report(first.id, 1);
+  c.send({ t: 'diagnostics' });
+  await c.until((m) => m.t === 'diagnostics');
+  assert.equal(saved().find((x) => x.id === first.id).verify.healthStale, true);
+  c.ws.close();
+});
+
+test('git hub: a queued turn takes the baseline of the tab that queued it, while it runs', async (t) => {
+  const { c, read } = await gitHubFor(t);
+  c.send({ t: 'prompt', text: 'ask' });
+  const { item } = await c.until((m) => m.item?.type === 'permission');
+  const text = `edit-wait:${JSON.stringify({ path: 'app.css', content: 'q{}\n' })}`;
+  c.send({ t: 'queue', id: queueId(1), text, verifyMeta: { watchToken: watchToken(1), baselineHashes: hashes(1) } });
+  assert.equal('verifyMeta' in (await c.until((m) => m.t === 'queue')).queue[0], false);
+  const baseline = (n, tab, list) => c.send({ t: 'queueBaseline', queueId: queueId(n), watchToken: watchToken(tab), baselineHashes: list });
+  baseline(1, 1, hashes(9)); // it has not begun
+  c.send({ t: 'answer', id: item.id, option: 'yes' });
+  await c.until((m) => m.t === 'queueStarted');
+  await c.until((m) => m.item?.type === 'user');
+  baseline(1, 2, hashes(8)); // another tab
+  baseline(2, 1, hashes(7)); // another message
+  baseline(1, 1, hashes(2, 50));
+  await waitFor(() => read('app.css') === 'q{}\n'); // the agent has the message
+  c.send({ t: 'cancel' });
+  const card = (await c.until((m) => m.item?.type === 'changes')).item;
+  assert.deepEqual([card.verify.hasBaseline, card.verify.baselineHashes, card.verify.watchToken], [true, hashes(2, 50), watchToken(1)]);
+  c.ws.close();
 });
 
 // ---------- follow-up queue ----------

@@ -70,6 +70,21 @@ export interface McpOptions {
   tools?: McpToolsOptions;
 }
 
+/** A command that checks the project, such as a type check or its tests. Runs in the project folder, never through a shell (except on Windows). */
+export interface CheckOptions {
+  /** The program to run, without arguments. */
+  command: string;
+  args?: string[];
+  /** Name on the card. Default: the check's key. */
+  label?: string;
+  /** Stops the check after this many milliseconds (1000..600000). Default: 60000. */
+  timeoutMs?: number;
+  /** Also run by itself after each turn that changed files and ended well. Default: false. */
+  auto?: boolean;
+  /** Extra environment variables. */
+  env?: Record<string, string>;
+}
+
 export interface ScreenSquireOptions {
   /** For shared projects: stay off until a developer sets SCREENSQUIRE=1 in `.env.local`. */
   optIn?: boolean;
@@ -91,6 +106,8 @@ export interface ScreenSquireOptions {
   captures?: CapturesOptions;
   /** Restrictions on the live-page MCP server. Can only narrow each developer's own setting, never widen it. */
   mcp?: McpOptions;
+  /** Commands that check a turn's changes, by name (at most 10). Run from the card, or by themselves with `auto`. */
+  checks?: Record<string, CheckOptions>;
 }
 
 export default function screensquire(options?: ScreenSquireOptions): Plugin;

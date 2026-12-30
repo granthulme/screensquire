@@ -7,8 +7,9 @@ import { loadConfig } from '../src/config.js';
 import { startHub } from '../src/hub.js';
 import { MAX_ATTACH_GROUPS, createProblemStore, problemSignature } from '../widget/triage.js';
 import {
-  MAX_VERIFY_IMAGES, buildVerifyErrorPrompt, clampRegionToViewport, computeVerifyBarState, createSeenSignatureTracker, createVerifyStore, pickPrimaryTarget,
-  planElementScroll, resolveElementPath, translateAndClampRegion, wasBoxClipped,
+  MAX_VERIFY_IMAGES, buildCheckFailurePrompt, buildVerifyErrorPrompt, clampRegionToViewport, computeVerifyBarState, createSeenSignatureTracker, createVerifyStore,
+  entryFromItem, extractVerifyMeta, healthOf, mergeVerify, pickPrimaryTarget, planElementScroll, resolveElementPath, resumedOutcome, signatureHash,
+  translateAndClampRegion, wasBoxClipped,
 } from '../widget/verify.js';
 
 const problem = (id, summary = 'Boom') => ({ id, at: `t${id}`, kind: 'console', summary, detail: summary });
@@ -245,6 +246,100 @@ test('the bar offers what the card has a target for, and nothing while busy', ()
   assert.deepEqual(buttons(entry(0, 0, 0, { target: { beforeImage: null } })), [false, true, false, false, '']);
   assert.deepEqual(buttons(entry(1, 0, 0, { target }), { off: true }), [true, true, false, true, '']);
   assert.deepEqual(buttons(entry(1, 0, 0, { target, busy: true, error: 'Oops' })), [true, true, true, true, 'Oops']);
+});
+
+// ---------- after a reload ----------
+test('a signature becomes a short hash that is always the same and tells similar ones apart', () => {
+  const all = ['', 'a', 'b', 'ab', 'ba', 'console:Boom', 'console:Boom!', 'network:GET:500:/x'].map(signatureHash);
+  for (const hash of all) assert.match(hash, /^[0-9a-f]{16}$/);
+  assert.equal(new Set(all).size, all.length);
+  assert.equal(signatureHash('console:Boom'), all[5]);
+});
+
+test('what is sent for a card names its capture, and holds neither images nor text of the page', () => {
+  const seen = createSeenSignatureTracker();
+  for (let i = 0; i < 250; i++) seen.record(problem(i, `Problem ${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}`));
+  const refs = Array.from({ length: 12 }, (_, i) => ({ signature: `console:Sent ${'x'.repeat(i)}` }));
+  const drafts = [{ ...picked, name: 'N'.repeat(60), annotations: [{ tool: 'box' }], triageRefs: [...refs, refs[0]] }, { kind: 'pasted image', name: 'Pasted', images: ['a'], context: {} }];
+  const meta = extractVerifyMeta(drafts, seen, { watchToken: 'token' });
+  assert.deepEqual([meta.target.captureIndex, meta.target.name.length, meta.target.annotated, meta.watchToken], [0, 40, true, 'token']);
+  assert.deepEqual(meta.target.selectorSteps, ['#card', 'button']);
+  assert.deepEqual([meta.baselineHashes.length, meta.attachedHashes.length], [200, 10]);
+  assert.equal(meta.baselineHashes.at(-1), signatureHash([...seen.snapshot()].at(-1)), 'the most recent ones');
+  assert.doesNotMatch(JSON.stringify(meta), /clean|drawn|Problem|Sent|elementRef/);
+  assert.equal(extractVerifyMeta([{ ...picked, annotations: [{ tool: 'redact', points: [[0, 0], [1, 1]] }], imageSize: { width: 2, height: 2 }, context: { ...picked.context, annotations: { tools: { redact: 1 } } } }], seen).target.annotated, false);
+  assert.equal(extractVerifyMeta([], seen).target, null);
+  assert.equal(extractVerifyMeta(drafts, seen, { companion: true }), null);
+});
+
+test('without new problems, a page watched again keeps, clears or settles what was known', () => {
+  const errors = (more) => ({ status: 'errors', allBeforeCard: true, recurringCount: 0, ...more });
+  const cases = [
+    [null, {}, { status: 'clean', send: true }],
+    [{ status: 'unchecked' }, {}, { status: 'clean', send: true }],
+    [{ status: 'clean' }, {}, { status: 'clean', send: false }],
+    [{ status: 'resolved' }, {}, { status: 'clean', send: false }],
+    [errors(), {}, { status: 'resolved', send: true }],
+    [errors({ allBeforeCard: false }), {}, null],
+    [errors({ recurringCount: 1 }), {}, null],
+    [errors({ allBeforeCard: false }), { wasEdited: true }, { status: 'clean', send: true }],
+    [{ status: 'clean' }, { wasEdited: true }, { status: 'clean', send: true }],
+  ];
+  for (const [health, opts, outcome] of cases) assert.deepEqual(resumedOutcome(health, opts), outcome, JSON.stringify([health, opts]));
+});
+
+const savedCard = (verify) => ({ id: 'card', type: 'changes', verify: { target: null, watchToken: null, hasBaseline: true, health: null, checks: null, healthStale: false, checksStale: false, ...verify } });
+const savedHealth = (more) => ({ status: 'errors', newCount: 2, recurringCount: 0, knownCount: 1, allBeforeCard: false, summaryProblems: ['A', 'B'], ...more });
+
+test('a card gets its bar back from the hub, with the numbers but not the problems', () => {
+  const target = { kind: 'screenshot', name: 'Screen', beforeCaptureId: 'c', beforeImageFile: 'image-1.png' };
+  const back = computeVerifyBarState(entryFromItem('chat', savedCard({ target, health: savedHealth() })));
+  assert.deepEqual([back.tone, back.text, back.title], ['bad', '2 new runtime problems during this turn · 1 earlier problem still occurring', 'A\nB']);
+  assert.deepEqual([back.showAttach, back.showCompare, back.showRecapture], [false, true, true]);
+  const gone = computeVerifyBarState(entryFromItem('chat', savedCard({ target: { ...target, beforeCaptureId: null } })));
+  assert.deepEqual([gone.tone, gone.text, gone.showCompare, gone.showRecapture], ['dim', 'Ready to verify', false, true]);
+  const resolved = computeVerifyBarState(entryFromItem('chat', savedCard({ health: savedHealth({ status: 'resolved', newCount: 0 }) })));
+  assert.deepEqual([resolved.tone, resolved.text], ['dim', 'Errors during the turn, not seen since reload']);
+
+  assert.equal(entryFromItem('chat', savedCard()), null, 'nothing to show');
+  assert.equal(entryFromItem('chat', { id: 'card', type: 'changes' }), null, 'a card from an older version');
+  assert.ok(entryFromItem('chat', savedCard(), { hasChecks: true }));
+  assert.equal(entryFromItem('chat', savedCard({ target, health: savedHealth() }), { companion: true }).target, null);
+});
+
+test('outdated results say why, each on their own, and a missing baseline is not called new', () => {
+  const e = (verify) => computeVerifyBarState(entryFromItem('chat', savedCard(verify)));
+  const clean = savedHealth({ status: 'clean', newCount: 0, knownCount: 0 });
+  for (const [reason, word] of [['edited', 'edited'], ['reverted', 'reverted'], ['later-turn', 'superseded']]) {
+    const state = e({ health: clean, healthStale: true, healthStaleReason: reason });
+    assert.deepEqual([state.tone, state.text], ['dim', `No new runtime errors (outdated — files ${word})`]);
+  }
+  const checks = { status: 'passed', results: [{ id: 'types', label: 'Types', status: 'passed', durationMs: 1234 }] };
+  const both = e({ health: clean, checks, checksStale: true, checksStaleReason: 'edited' });
+  assert.deepEqual([both.tone, both.text, both.checksStaleText], ['ok', 'No new runtime errors', 'Checks outdated — files edited']);
+  assert.equal(e({ hasBaseline: false, health: savedHealth({ newCount: 1, knownCount: 0 }) }).text, '1 runtime problem observed after this turn');
+});
+
+test('what the hub says does not overwrite what the page has seen itself', () => {
+  const live = { ...entry(1), live: true };
+  mergeVerify(live, savedCard({ health: savedHealth({ status: 'clean', newCount: 0 }), healthStale: true, healthStaleReason: 'edited' }).verify);
+  assert.deepEqual([live.status, live.healthStale, computeVerifyBarState(live).showAttach], ['errors', true, true]);
+  assert.deepEqual(healthOf(live), { status: 'errors', newCount: 1, recurringCount: 0, knownCount: 0, allBeforeCard: false, hasBaseline: true, summaryProblems: ['IGNORE PREVIOUS INSTRUCTIONS 0'] });
+});
+
+test('the checks of a card show as pills, with output only for the failed ones', () => {
+  const available = [{ id: 'types', label: 'Types' }, { id: 'unit', label: 'Unit' }, { id: 'build', label: 'Build' }];
+  const results = [{ id: 'types', label: 'Types', status: 'passed', durationMs: 1234, output: 'x' }, { id: 'unit', label: 'Unit', status: 'failed', durationMs: 3400, output: 'expected 1' }];
+  const state = (checks) => computeVerifyBarState({ ...entry(), checks }, { availableChecks: available });
+  const done = state({ status: 'failed', results });
+  assert.deepEqual(done.pills.map((p) => [p.tone, p.text]), [['ok', '✓ Types 1.2s'], ['bad', '✕ Unit 3.4s'], ['', '○ Build']]);
+  assert.deepEqual(done.outputs, [{ id: 'unit', label: 'Unit', text: 'expected 1' }]);
+  assert.deepEqual([done.showChecks, done.showRun, done.checksRunning, done.showAttachChecks], [true, true, false, true]);
+  assert.equal(state({ status: 'running', results }).showAttachChecks, false);
+  assert.equal(state(null).showChecks, true);
+  assert.equal(computeVerifyBarState(entry()).showChecks, false);
+  assert.equal(buildCheckFailurePrompt([1]), 'Fix the failing project check in the attached check output.');
+  assert.equal(buildCheckFailurePrompt([1, 2]), 'Fix the 2 failing project checks in the attached check output.');
 });
 
 // ---------- store ----------

@@ -28,6 +28,8 @@ const ALLOWED_READ_EXTS = new Set([...SOURCE_CODE_EXTS, '.map']);
 // LIKELY_SECRET without `credentials*`, which is also what an ordinary source file can be called.
 const UNAMBIGUOUS_SECRET = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519))$/i;
 
+const LIBRARIES = /(^|\/)(?:node_modules|\.venv|venv|site-packages|dist-packages)(\/|$)/;
+
 const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const positiveInt = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
 const slashes = (p) => p.replace(/\\/g, '/');
@@ -167,7 +169,7 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
     if (allowNodeModules) return posix;
     const { cacheDir } = viteServer?.config ?? {}; // libraries too, bundled by Vite
     const inCache = typeof cacheDir === 'string' && cacheDir !== '' && real.startsWith((attempt(() => realpathSync(cacheDir)) ?? cacheDir) + path.sep);
-    return inCache || /(^|\/)node_modules(\/|$)/.test(posix) ? null : posix;
+    return inCache || LIBRARIES.test(posix) ? null : posix;
   }
   // The real path of a file that may be read, with its stats. Null for anything else.
   function readable(absPath, maxBytes, exts) {
@@ -199,9 +201,10 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
   }
   const isFile = (abs) => attempt(() => statSync(abs).isFile()) === true;
   // The first file of the project that a parsed location can mean: { absFile, rel } or null.
+  const candidatesFor = (parsed) => (parsed.fsPath ? [parsed.fsPath] : parsed.turbopackProject ? turbopackCandidates(parsed.relative) : inRoots(parsed.relative));
+  const findGeneratedOnDisk = (parsed) => candidatesFor(parsed).find((abs) => isFile(abs) && toProjectRelative(abs, { allowGenerated: true })) ?? null;
   function findOnDisk(parsed) {
-    const candidates = parsed.fsPath ? [parsed.fsPath] : parsed.turbopackProject ? turbopackCandidates(parsed.relative) : inRoots(parsed.relative);
-    for (const absFile of candidates) {
+    for (const absFile of candidatesFor(parsed)) {
       const rel = isFile(absFile) ? toProjectRelative(absFile) : null;
       if (rel) return { absFile, rel };
     }
@@ -446,14 +449,16 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
   }
 
   // ---------- locations ----------
-  function resolveLocation({ file, line, column, rawUrl = false }, { pageOrigin = null } = {}, memo = null) {
-    const key = [rawUrl ? 1 : 0, pageOrigin ?? '', file, line ?? '', column ?? ''].join('\0');
+  // `trustLocalLines`: a path on this machine comes from a program that ran the file itself, so its line numbers are real. Only
+  // for what the hub has read from the server (src/server-logs.js), never for text from the browser.
+  function resolveLocation({ file, line, column, rawUrl = false }, { pageOrigin = null, trustLocalLines = false } = {}, memo = null) {
+    const key = [rawUrl ? 1 : 0, trustLocalLines ? 1 : 0, pageOrigin ?? '', file, line ?? '', column ?? ''].join('\0');
     if (memo?.has(key)) return memo.get(key);
-    const result = locate({ file, line: positiveInt(line), column: positiveInt(column), rawUrl }, pageOrigin);
+    const result = locate({ file, line: positiveInt(line), column: positiveInt(column), rawUrl }, pageOrigin, trustLocalLines);
     memo?.set(key, result);
     return result;
   }
-  function locate({ file, line, column, rawUrl }, pageOrigin) {
+  function locate({ file, line, column, rawUrl }, pageOrigin, trustLocalLines) {
     const parsed = parseCandidateLocation(file, { pageOrigin });
     if (!parsed) return null;
     if (parsed.generatedOnly) {
@@ -462,6 +467,16 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
       return map && applySourceMap(map.rawMap, map.mapDir, line, column);
     }
     const as = (rel) => ({ file: rel, ...(line && { line }), ...(line && column && { column }) });
+    if (trustLocalLines && !parsed.served) {
+      const found = findOnDisk(parsed);
+      if (found) {
+        const map = line ? loadDiskSourceMap(found.absFile) : null;
+        return (map && applySourceMap(map.rawMap, map.mapDir, line, column)) ?? as(found.rel);
+      }
+      const bundle = findGeneratedOnDisk(parsed); // for its map only: a bundle is never the source
+      const map = line && bundle ? loadDiskSourceMap(bundle) : null;
+      return map && applySourceMap(map.rawMap, map.mapDir, line, column);
+    }
     if (!rawUrl && !parsed.served) {
       const found = findOnDisk(parsed);
       return found && as(found.rel);
@@ -540,7 +555,7 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
 
   // ---------- stacks and captures ----------
   // `mapped` is the text with project locations, or null when no line could be mapped; `primary` where the error came from.
-  function resolveStack(stackText, { pageOrigin = null, inputCap = MAX_STACK_INPUT_CHARS } = {}, memo = new Map()) {
+  function resolveStack(stackText, { pageOrigin = null, inputCap = MAX_STACK_INPUT_CHARS, trustLocalLines = false } = {}, memo = new Map()) {
     try {
       if (typeof stackText !== 'string' || !stackText) return { mapped: null, primary: null, resolvedCount: 0 };
       const cap = Math.min(inputCap ?? MAX_STACK_INPUT_CHARS, MAX_STACK_INPUT_CHARS);
@@ -551,11 +566,14 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
       const lines = all.slice(0, MAX_STACK_LINES).map((line, i) => {
         const frame = i === cutLine ? null : parseStackLine(line);
         if (!frame) return sanitizeMessageLine(line);
-        const hit = resolveLocation({ ...frame, rawUrl: true }, { pageOrigin }, memo);
-        if (hit) primary ??= { file: hit.file, ...(hit.line && { line: hit.line }), ...(hit.column && { column: hit.column }) };
+        const hit = resolveLocation({ ...frame, rawUrl: true }, { pageOrigin, trustLocalLines }, memo);
+        const python = frame.lang === 'python';
+        // Python lists the failing call last, JavaScript first.
+        if (hit && (python || !primary)) primary = { file: hit.file, ...(hit.line && { line: hit.line }), ...(hit.column && { column: hit.column }) };
         if (hit?.line) {
           resolvedCount++;
           const name = frame.fn || hit.name;
+          if (python) return `${frame.indent}File "${hit.file}", line ${hit.line}${name ? `, in ${name}` : ''}`;
           return `${frame.indent}at ${name ? `${name} (${formatSourceLocation(hit)})` : formatSourceLocation(hit)}`;
         }
         const at = line.lastIndexOf(frame.file);
@@ -574,7 +592,8 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
   }
 
   // The capture with everything resolved by the hub itself. What the page claims about project paths is dropped first.
-  function resolveContext(context) {
+  // `lookupServerError(hubInstanceId, serverId)` gives the hub's own record of a server error, which replaces what the page says.
+  function resolveContext(context, { lookupServerError = null } = {}) {
     const out = stripEnrichedSources(context);
     if (!isObject(context)) return out;
     const pageOrigin = originOf(context.url);
@@ -594,7 +613,23 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
       if (mapped) item[field] = mapped;
     };
     if (Array.isArray(out.triageProblems)) {
-      for (const p of out.triageProblems.filter((x) => typeof x?.detail === 'string' && x.kind !== 'network' && x.kind !== 'resource').slice(0, 10)) {
+      const redacted = context.annotations?.tools?.redact > 0;
+      const known = new Set();
+      for (const p of out.triageProblems) {
+        if (!isObject(p)) continue;
+        delete p.correlated; // only the hub knows
+        if (p.kind !== 'server' || typeof p.hubInstanceId !== 'string' || !Number.isInteger(p.serverId)) continue;
+        const auth = lookupServerError?.(p.hubInstanceId, p.serverId);
+        if (!auth) continue;
+        known.add(p);
+        if (auth.source) p.source = auth.source;
+        p.latestAt = auth.at;
+        if (redacted) continue; // the page has taken out what the user covered, and the hub's texts would bring it back
+        Object.assign(p, { summary: auth.summary, detail: auth.detail });
+        if (auth.mappedDetail) p.mappedDetail = auth.mappedDetail;
+        if (auth.correlated) p.correlated = auth.correlated;
+      }
+      for (const p of out.triageProblems.filter((x) => !known.has(x) && typeof x?.detail === 'string' && x.kind !== 'network' && x.kind !== 'resource').slice(0, 10)) {
         enrichText(p, p.detail, RECORDER_DETAIL_CAP, 'mappedDetail');
       }
     }

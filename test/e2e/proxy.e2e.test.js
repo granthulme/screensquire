@@ -1,10 +1,12 @@
 // `screensquire proxy` in a real Chromium: policies, streaming, forms, redirects, hot reload, frames and duplicate scripts.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { after, before, describe, test } from 'node:test';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
@@ -209,6 +211,78 @@ describe('dev proxy (Chromium)', { skip }, () => {
     await connects(hub.url, 1);
     assert.deepEqual(await tab.evaluate(() => window.__violations), []);
     assert.deepEqual(tab.problems, []);
+  });
+
+  test('an error of the dev server is one problem with its request, can be fixed, and does not come back after a reload', async (t) => {
+    const cwd = path.join(tmp, 'server-app');
+    mkdirSync(cwd);
+    const free = http.createServer().listen(0, '127.0.0.1');
+    await once(free, 'listening');
+    const { port } = free.address();
+    free.close();
+    writeFileSync(path.join(cwd, 'server.js'), `const http = require('node:http');
+function boom() {
+  throw new TypeError('boom happened');
+}
+http.createServer((req, res) => {
+  if (req.url === '/') return res.writeHead(200, { 'content-type': 'text/html' }).end('<!doctype html><html><head><link rel="icon" href="data:,"></head><body><h1>App</h1></body></html>');
+  try { boom(); } catch (err) { console.error(err); res.writeHead(500).end(); }
+}).listen(${port}, '127.0.0.1', () => console.log('up'));
+`);
+    const git = (...args) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+    git('init', '-q', '-b', 'main');
+    for (const [key, value] of [['user.email', 'test@example.com'], ['user.name', 'Test'], ['commit.gpgsign', 'false']]) git('config', key, value);
+    git('add', '.');
+    git('commit', '-qm', 'init');
+    const fake = { label: 'Fake', command: process.execPath, args: [path.join(import.meta.dirname, '../fake-agent.js')] };
+    const stdout = new PassThrough();
+    const own = await startDevProxy({
+      target: String(port), config: loadConfig(cwd, { agent: 'fake', agents: { fake }, port: 0 }), token: TOKEN,
+      childCommand: [process.execPath, 'server.js'], stdout, stderr: new PassThrough().resume(),
+    });
+    t.after(() => own.close());
+    await once(stdout, 'data');
+
+    const tab = await open(t, own.url);
+    await tab.locator('.fab').click();
+    await tab.locator('button.send').waitFor();
+    await tab.evaluate(() => fetch('/boom'));
+    const row = tab.locator('.triage-row');
+    await tab.locator('.triage', { hasText: '1 runtime problem' }).waitFor();
+    await tab.locator('.triage-toggle').click();
+    await row.filter({ hasText: 'TypeError: boom happened' }).waitFor();
+    await waitUntil(async () => (await row.count()) === 1);
+    assert.equal(await row.locator('.triage-kind').textContent(), 'server');
+    assert.equal(await row.locator('.triage-corr').textContent(), 'GET /boom → 500');
+    await row.locator('.triage-detail summary').click();
+    assert.match(await row.locator('.triage-loc span').first().textContent(), /^server\.js:3(:\d+)?$/);
+    {
+      const shots = path.join(import.meta.dirname, '.tmp');
+      mkdirSync(shots, { recursive: true });
+      for (const theme of ['dark', 'light']) {
+        await tab.evaluate((name) => (document.querySelector('[data-screensquire]').shadowRoot.querySelector('.root').dataset.theme = name), theme);
+        await tab.screenshot({ path: path.join(shots,`server-error-${theme}.png`) });
+      }
+    }
+
+    await tab.getByRole('button', { name: 'Attach & fix', exact: true }).click();
+    await tab.locator('.chip').waitFor();
+    const message = tab.locator('textarea[aria-label="Message"]');
+    assert.equal(await message.inputValue(), 'Fix the server error in the attached triage data.');
+    await message.fill(`edit:${JSON.stringify({ path: 'fixed.txt', content: 'fixed\n' })}`);
+    await tab.locator('button.send').click();
+    const status = tab.locator('.changes .verify-status:not(.settling)');
+    await status.waitFor();
+    assert.match(await status.textContent(), /No new runtime errors/);
+    assert.equal(await row.count(), 0);
+
+    await tab.reload();
+    await status.waitFor();
+    await waitUntil(async () => /No new runtime errors/.test(await status.textContent()));
+    await tab.waitForTimeout(1200); // past the time a card needs to settle
+    assert.match(await status.textContent(), /No new runtime errors/);
+    assert.equal(await tab.locator('.triage').isVisible(), false);
+    assert.equal(await tab.locator('.fab-badge').isVisible(), false);
   });
 
   test('a Vite app in a frame, such as a preview pane, keeps its widget', async (t) => {

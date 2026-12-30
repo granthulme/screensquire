@@ -1,6 +1,7 @@
 // The floating button: where it rests, its label, and the popovers that say what the closed chat wants.
 import { h, plural } from './dom.js';
 import { keyLabels } from './prefs.js';
+import { canCompare } from './verify.js';
 
 export function createFabController({
   root, shadow, fab, main, log, host, companion, MAC, state,
@@ -198,7 +199,7 @@ export function createFabController({
     toastHead(headline, 'Dismiss', closeToast),
     h('div', { className: 'row' },
       toastBtn('Open', () => setOpen(true), 'btn main'),
-      !nextStarting && before()?.target?.beforeImage ? toastBtn('Compare', () => {
+      !nextStarting && canCompare(before()?.target) ? toastBtn('Compare', () => {
         const v = before();
         setOpen(true);
         if (v) onCompareCard(card, v);
