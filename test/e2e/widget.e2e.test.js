@@ -3383,6 +3383,7 @@ test('a flow for which there is no room waits until there is, also in another ch
   const pending = page.locator('.pending-flow-bar');
   await pending.waitFor();
   await page.locator('.error', { hasText: 'Attachments are full (10/10).' }).waitFor();
+  assert.equal(await page.locator('.error').count(), 1, 'no duplicate full-attachments alert');
   assert.match(await pending.textContent(), /^1 action · 3 keyframes/);
   await tool(page, 'Flow').click();
   await page.locator('.error', { hasText: 'A stopped flow recording is waiting to be attached.' }).waitFor();

@@ -642,7 +642,7 @@ const captures = createCapturesUi({
   state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid, getHubNow, isConnected, post, getTokenValue, captureScaleOf, flash,
   rerenderCard: (itemId) => gitUi.rerenderChangeCard(itemId),
   inOverlay: (run) => inOverlay(run),
-  addDraft: (d) => addDraft(d),
+  addDraft: (d, opts) => addDraft(d, opts),
   reviewRedactions: (d, strokes) => reviewRedactions(d, strokes),
   updateSendBtn: () => updateSendBtn(),
   setOpen: (open) => setOpen(open),
@@ -1298,10 +1298,10 @@ function applyReplayPrompt(build) {
   input.focus();
 }
 // Says whether it was added.
-function addDraft(d) {
+function addDraft(d, { silentFull = false } = {}) {
   if (main.hidden && !captures.isRecordingFlow()) setOpen(true); // taken with a shortcut while the chat was closed, or sent by the app
   if (state.drafts.length >= MAX_DRAFTS) {
-    flash(DRAFTS_FULL);
+    if (!silentFull) flash(DRAFTS_FULL);
     return false;
   }
   state.drafts.push(d);

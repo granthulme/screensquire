@@ -989,7 +989,7 @@ export function createCapturesUi({
       if (!saved) return;
       const { draft, stopCaptureFailed } = saved;
       restoreFlowUi(session);
-      if (!addDraft(draft)) {
+      if (!addDraft(draft, { silentFull: true })) {
         setPendingFlow(draft);
         flash(`Attachments are full (${MAX_DRAFTS}/${MAX_DRAFTS}). Remove one and click "Attach recorded flow" so this recording is not lost.`);
         return;

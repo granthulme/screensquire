@@ -135,7 +135,7 @@ curl http://127.0.0.1:4747/api/capture -H "Authorization: Bearer $TOKEN" -d '{"a
 
 | | Web page | Shared window |
 |---|---|---|
-| Image, or up to 8 frames from a clip | yes | yes |
+| Image, or up to 8 frames from a clip or recorded flow | yes | yes |
 | URL, viewport, browser, focused element | yes | |
 | Elements shown, with selectors, component names, React or Vue props and source locations | yes | |
 | Console, network requests, recent clicks | yes | |
@@ -238,6 +238,14 @@ For each action the timeline has what a test needs to find the element, such as 
 
 A redaction on the screenshot also cleans the timeline. If the image cannot be matched to the page, the whole timeline is left out until you undo the redaction.
 
+### Recording a flow
+
+For a longer multi-step bug you want to walk through from start to finish, press **Flow** (or Alt+Shift+F). The chat closes out of the way and a small pill tracks the recording.
+
+- ScreenSquire automatically captures keyframes at start, on user actions, on new runtime or API errors, and at stop, plus any **Mark** frames you click along the way. Up to 8 keyframes are kept (prioritizing start, stop, manual marks, and errors), and recordings stop automatically after 3 minutes.
+- Typed values in text inputs, textareas and `contenteditable` fields are masked in keyframe screenshots so secrets never appear in the images, and typed values are never recorded in the timeline.
+- Click the attached flow chip to inspect or remove individual keyframes. In the bar above the message box, use **Fix issue**, **Write regression test**, or — when `replay_flow` is enabled in MCP settings — **Reproduce via MCP** so the agent can replay the steps against the live page.
+
 ## Drawing on a screenshot
 
 Press the pencil on an attachment, or in its preview, to draw on it. **Undo** (Ctrl/Cmd+Z) removes the last mark, and **Clear** followed by **Done** brings back the exact original. The agent is told that the marks are yours and not part of the app. Clips cannot be drawn on.
@@ -304,6 +312,7 @@ You can also switch agent, model and permission mode in the chat box. The agent 
 | Alt+Shift+R | Region screenshot |
 | Alt+Shift+E | Pick an element of the page |
 | Alt+Shift+C | Start or stop a clip |
+| Alt+Shift+F | Start or stop flow recording |
 | Alt+Shift+Y | Attach an instant replay |
 | Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
@@ -396,8 +405,8 @@ Configure access in **Settings → MCP server**:
 
 - **Off**: exposes zero tools (`tools/list` is empty; `tools/call` returns an error without reaching the page).
 - **Read-only** *(default)*: enables the 5 inspection tools — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, and `capture_screenshot`.
-- **Full**: adds the 3 interactive tools — `interact_element`, `navigate_page`, and `scroll_page`.
-- **Custom**: choose any subset of the 8 tools individually.
+- **Full**: adds the 4 interactive tools — `interact_element`, `navigate_page`, `scroll_page`, and `replay_flow`.
+- **Custom**: choose any subset of the 9 tools individually.
 
 Your setting is stored in `~/.config/screensquire/mcp.json` (mode `0600`) independently of `preferences.json`. A missing file defaults to **Read-only** (`autoAttach: true`); a damaged or unreadable file fails closed to **Off**. Resetting general preferences never loosens MCP access.
 
@@ -431,9 +440,10 @@ Project and plugin config can **only restrict** (intersect with) each developer'
 
 ### MCP security boundaries
 
-- No arbitrary JavaScript evaluation (`eval`) exists — only the 8 allowlisted tools.
+- No arbitrary JavaScript evaluation (`eval`) exists — only the 9 allowlisted tools.
 - `interact_element` blocks `[data-screensquire]` UI, redacts password/secret fields, refuses ambiguous selectors unless `selectorSteps` is provided, and refuses cross-origin, non-`http(s)`, `target="_blank"`, and ScreenSquire internal (`/__screensquire/`) links/forms.
 - `navigate_page` is strictly same-origin `http(s)` outside ScreenSquire internal routes; `back` and `forward` are gated by the browser Navigation API (`canGoBack`/`canGoForward`).
+- `replay_flow` runs a bounded sequence of UI steps and same-origin navigations across page reloads, enforces the `interact_element`/`navigate_page` policy and guards on every step, scrubs supplied input values from errors and correlated paths, and masks typed text in its optional final screenshot.
 - All outputs are redacted in the page and path-sanitized (keys and values) by the hub before returning to the client.
 
 ## Diagnostics

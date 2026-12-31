@@ -184,7 +184,7 @@ const FLOW_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><t
   <a href="/flow" target="_blank">Tab <input id="in-blank" type="checkbox" aria-label="In a tab link"></a>
   <form id="strict" action="/flow?sent"><input id="must" name="q" required aria-label="Must"><button id="strict-btn">Send</button></form>
   <form id="slow-form" action="/flow"><input type="hidden" name="slow"><button id="slow-btn">Slow send</button></form>
-  <a id="slow-link" href="/flow?slow">Slow link</a><a id="file-link" href="/file" download>File</a>
+  <a id="slow-link" href="/flow?slow">Slow link</a><a id="file-link" href="/file" download>File</a><a id="bare-hash" href="#">Top</a>
   <button id="push">Push</button><button id="replace">Replace</button><button id="spa">Intercepted</button>
   <button id="soon">Soon</button><button id="locked" disabled>Locked</button>
   <button id="api">API</button><button id="boom">Boom</button><button id="server">Server</button><button id="count">Count</button>
@@ -803,10 +803,13 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
     assert.deepEqual(await page.evaluate(() => [document.querySelector('#name').value, document.querySelector('#color').value, window.__count]), ['Ada', 'blue', 1]);
     assert.ok(fields.steps[0].target.selectorSteps.length);
 
-    const moves = await replay([click('#boom'), go('/flow#part'), go('/flow#part'), go('/flow?next'), type('#name', 'Grace'), click('#boom')]);
+    const moves = await replay([click('#boom'), go('/flow#part'), go('/flow#part'), go('/flow#'), go('/flow#'), go('/flow?next'), type('#name', 'Grace'), click('#boom')]);
     passed(moves);
-    assert.deepEqual(moves.steps.slice(1, 4).map((s) => [s.status, s.navigated]), [['navigated', true], ['unchanged', false], ['navigated', true]]);
-    assert.deepEqual(moves.newProblems.map((p) => [p.summary, p.stepIndex]), [['Boom in the page', 0], ['Boom in the page', 5]]);
+    assert.deepEqual(
+      moves.steps.slice(1, 6).map((s) => [s.status, s.navigated]),
+      [['navigated', true], ['unchanged', false], ['navigated', true], ['unchanged', false], ['navigated', true]],
+    );
+    assert.deepEqual(moves.newProblems.map((p) => [p.summary, p.stepIndex]), [['Boom in the page', 0], ['Boom in the page', 7]]);
     assert.equal(page.url(), `${origin}/flow?next`);
     assert.equal(await page.locator('#name').inputValue(), 'Grace');
 
@@ -826,6 +829,24 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
     assert.equal(out.steps.some((s) => s.navigated), false);
     assert.ok(out.ms < 4000, `${out.ms} ms`);
     assert.equal(await page.evaluate(() => window.__count), 1, 'still the same document');
+
+    // Without Navigation API, a bare `#` link (where `new URL(href).hash === ''`) must still be treated as same-document.
+    await page.evaluate(() => {
+      window.__savedNavigation = window.navigation;
+      Object.defineProperty(window, 'navigation', { value: undefined, configurable: true });
+    });
+    try {
+      const hashOut = await replay([click('#bare-hash'), click('#bare-hash'), click('#count')], { settleMs: 50 });
+      passed(hashOut);
+      assert.equal(hashOut.steps.some((s) => s.navigated), false);
+      assert.ok(hashOut.ms < 3000, `${hashOut.ms} ms`);
+      assert.equal(await page.evaluate(() => window.__count), 2, 'still the same document');
+    } finally {
+      await page.evaluate(() => {
+        Object.defineProperty(window, 'navigation', { value: window.__savedNavigation, configurable: true });
+        delete window.__savedNavigation;
+      });
+    }
   });
 
   test('replay_flow waits for a slow page, and for elements that come or are enabled later', async (t) => {

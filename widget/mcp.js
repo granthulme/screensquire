@@ -551,10 +551,11 @@ function watchForUnload() {
   };
 }
 // Whether a link leads to another document, for browsers that do not tell.
+// Uses `.href.includes('#')` rather than `.hash`, because a bare `#` fragment has `url.hash === ''`.
 function leadsAway(link, fromHref) {
   if (!link || link.hasAttribute('download')) return false;
   const [to, from] = [new URL(link.href), new URL(fromHref)];
-  return !(to.hash && to.origin === from.origin && to.pathname === from.pathname && to.search === from.search);
+  return !(to.href.includes('#') && to.origin === from.origin && to.pathname === from.pathname && to.search === from.search);
 }
 
 async function runReplayStep({ step, sinceProblemId, expectedDocId, settleMs = 250 }, { pageId, hubBaseHref, remaining, isCancelled, onStepAck }) {
@@ -563,7 +564,7 @@ async function runReplayStep({ step, sinceProblemId, expectedDocId, settleMs = 2
     if (!checked.ok) throw new Error(checked.error);
     const report = { docId: DOC_ID, problemSeq: latestProblemId(), page: pageInfo(pageId), newProblems: problemsSince(sinceProblemId, expectedDocId) };
     // The browser stays where it is: nothing would ever tell that this has been done.
-    if (checked.url === location.href && new URL(checked.url).hash) return { ...report, navigating: false, status: 'unchanged' };
+    if (checked.url === location.href && checked.url.includes('#')) return { ...report, navigating: false, status: 'unchanged' };
     onStepAck?.();
     setTimeout(() => withAgentAction(() => location.assign(checked.url)), 20);
     return { ...report, navigating: true };
