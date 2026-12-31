@@ -1107,8 +1107,10 @@ test('what the page says about a target is only kept within its limits', () => {
   });
   const redaction = { style: 'solid', x: 0, y: 0, width: 1, height: 0.5 };
   assert.deepEqual(target(pickedMeta({ redactions: [redaction] })).redactions, [redaction]);
+  assert.equal(target(pickedMeta({ pageOnly: true })).pageOnly, true);
   const bad = {
     'another capture': { captureIndex: 2 },
+    'neither yes nor no': { pageOnly: 1 },
     'no whole number': { captureIndex: 0.5 },
     'another kind': { kind: 'clip' },
     'a long name': { name: 'x'.repeat(41) },

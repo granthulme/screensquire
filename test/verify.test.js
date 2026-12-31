@@ -85,6 +85,28 @@ test('a recorded flow is a target while its last frame is that of the stop, and 
   assert.equal(saved({ maskTyped: 'yes' }), null);
 });
 
+test('a styled element is compared by its original picture, drawn the same way, also after a reload', () => {
+  const { baseImage: _, baseThumb: __, ...fresh } = picked;
+  const styled = { ...fresh, images: ['original', 'preview'], thumb: 'preview-thumb', beforeThumb: 'original-thumb', pageOnly: true };
+  const target = pickPrimaryTarget([styled]);
+  assert.deepEqual([target.beforeImage, target.beforeThumb, target.pageOnly], ['original', 'original-thumb', true]);
+  const drawn = { ...styled, images: ['drawn'], thumb: 'drawn-thumb', baseImage: 'original', baseThumb: 'base-thumb' };
+  assert.equal(pickPrimaryTarget([drawn]).beforeThumb, 'base-thumb');
+  const context = { ...picked.context, annotations: { count: 1, tools: { redact: 1 } } };
+  const redacted = pickPrimaryTarget([{ ...drawn, images: ['masked'], thumb: 'masked-thumb', context, annotations: [], imageSize: { width: 1, height: 1 } }]);
+  assert.deepEqual([redacted.beforeImage, redacted.beforeThumb], ['masked', 'masked-thumb']);
+  assert.equal('pageOnly' in pickPrimaryTarget([picked]), false);
+
+  const { target: meta } = extractVerifyMeta([styled], createSeenSignatureTracker());
+  assert.equal(meta.pageOnly, true);
+  const saved = (change = {}) => sanitizeVerifyMeta({ target: { ...meta, ...change } }, [{ id: 'c', images: [{ file: 'x/c/image-1.png' }, { file: 'x/c/image-2.png' }], context: {} }]);
+  const verify = saved();
+  assert.deepEqual([verify.target.pageOnly, verify.target.beforeCaptureId, verify.target.beforeImageFile], [true, 'c', 'image-1.png']);
+  assert.equal(entryFromItem('chat', { id: 'i', verify }).target.pageOnly, true);
+  assert.equal(saved({ pageOnly: 'yes' }).target, null);
+  assert.equal('pageOnly' in saved({ pageOnly: undefined }).target, false);
+});
+
 // ---------- finding an element again ----------
 const element = (tag, more) => ({ tagName: tag.toUpperCase(), isConnected: true, closest: () => null, ...more });
 const tree = (matches) => ({

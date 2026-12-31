@@ -31,6 +31,7 @@ export const WIDGET_FILES = {
   '/capture.js': new URL('../widget/capture.js', import.meta.url),
   '/dom.js': new URL('../widget/dom.js', import.meta.url),
   '/picker.js': new URL('../widget/picker.js', import.meta.url),
+  '/style-editor.js': new URL('../widget/style-editor.js', import.meta.url),
   '/annotate.js': new URL('../widget/annotate.js', import.meta.url),
   '/layout.js': new URL('../widget/layout.js', import.meta.url),
   '/triage.js': new URL('../widget/triage.js', import.meta.url),

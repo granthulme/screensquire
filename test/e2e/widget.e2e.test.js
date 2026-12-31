@@ -1679,7 +1679,7 @@ const BLUE = [30, 100, 220];
 const RED = [210, 30, 30];
 const YELLOW = [230, 200, 20];
 const PURPLE = [130, 40, 170];
-const css = (color) => `rgb(${color})`;
+const css = (color) => `rgb(${color.join(', ')})`; // as getComputedStyle writes it
 const assertColor = (actual, expected, what, slack = 12) => // thumbnails are JPEG
   assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) <= slack), `${what}: ${actual}, expected ${expected}`);
 
@@ -3500,6 +3500,525 @@ check('a turn with a flow is compared without what was typed, turn after turn', 
     card = await sendEdit(page);
   }
 });
+
+// ---------- the style editor and the pause of animations ----------
+const stylePanel = (page) => page.locator('.ss-style-panel');
+const styleButton = (page) => noteBox(page).getByRole('button', { name: /^Style/ });
+const styleField = (page, prop) => stylePanel(page).locator(`[data-ss-prop="${prop}"]`);
+const styleRow = (page, prop) => stylePanel(page).locator('.ss-style-row', { has: page.locator(`[data-ss-prop="${prop}"]`) });
+const styleStatus = (page) => stylePanel(page).locator('.ss-style-status');
+const pickerBar = (page, name) => page.locator('.el-picker-bar').getByRole('button', { name });
+const clickAt = async (page, x, y) => {
+  await page.mouse.move(x, y);
+  await page.mouse.click(x, y);
+  await noteBox(page).waitFor();
+};
+const styleReady = (page) => stylePanel(page).locator('[data-ss-prop="padding"]:enabled').waitFor();
+const openStyle = async (page) => {
+  await styleButton(page).click();
+  await styleReady(page);
+};
+// Types a value and leaves the field.
+const setStyle = async (page, prop, value) => {
+  const field = styleField(page, prop);
+  if (await field.evaluate((el) => el.localName === 'select')) return field.selectOption(value);
+  await field.fill(value);
+  await field.dispatchEvent('change');
+};
+const computed = (page, selector, prop) => page.locator(selector).evaluate((el, name) => getComputedStyle(el).getPropertyValue(name), prop);
+const expectComputed = (page, selector, prop, value) => eventually(async () => (await computed(page, selector, prop)) === value, `${prop} of ${selector} is ${value}`);
+// What is left of the changes on the page and in its open shadow roots.
+const leftovers = (page) => page.evaluate(() => {
+  const roots = [document, ...[...document.querySelectorAll('*')].filter((el) => el.shadowRoot && el.dataset.screensquire === undefined).map((el) => el.shadowRoot)];
+  return roots.reduce((n, root) => n + root.adoptedStyleSheets.length + root.querySelectorAll('[data-ss-se],[data-screensquire-style],[data-screensquire-pause]').length, 0);
+});
+// Holds the next captures while they collect their data, each for up to 5 seconds. Returns what lets them go on.
+async function holdCaptures(page) {
+  await page.evaluate(() => {
+    window.__held = false;
+    const gate = new Promise((r) => (window.__letGo = r));
+    window.__SCREENSQUIRE_STATE__ = Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`hold${n}`, () => {
+      window.__held = true;
+      return gate;
+    }]));
+  });
+  return {
+    held: () => page.waitForFunction(() => window.__held),
+    release: () => page.evaluate(() => {
+      delete window.__SCREENSQUIRE_STATE__;
+      window.__letGo();
+    }),
+  };
+}
+const chipCenter = async (page, n = 0) => (await decodeUrl(page, await page.locator('.chip img').nth(n).getAttribute('src'))).center;
+const block = (id, left, color, more = '', inner = '') => `<div id="${id}" style="position:absolute;left:${left}px;top:100px;width:120px;height:80px;background:${css(color)};${more}">${inner}</div>`;
+
+check('styles are tried out live, sent as exact changes, and the result is compared with the original', async (t) => {
+  const { url, cwd } = await startGitSite(t, { fixture: FIXTURE, token: TOKEN, setup: ({ cwd: dir }) => {
+    mkdirSync(path.join(dir, 'src'));
+    writeFileSync(path.join(dir, 'src/Card.svelte'), '<i/>\n\n<div id="tile">Text</div>\n');
+  } });
+  const page = await open(t, { init: shareMonitor, site: url });
+  const slow = 'transition:all .3s';
+  const inline = `position:absolute;left:60px;top:100px;width:200px;height:60px;display:flex;gap:4px;padding:8px;color:rgb(10, 20, 30);background:${css(BLUE)};${slow}`;
+  const tile = `<div id="tile" style="${inline}"><span id="kid" style="${slow}">Text</span></div>`;
+  await setPage(page, tile);
+  await page.evaluate(() => {
+    const el = document.querySelector('#tile');
+    el.__svelte_meta = { parent: null, loc: { file: 'src/Card.svelte', line: 3, column: 0 } };
+    // At the moment the changes go: right after them, before a transition could have ended.
+    new MutationObserver(() => {
+      if (el.hasAttribute('data-ss-se')) return;
+      window.__restored = [el, document.querySelector('#kid')].map((n) => [getComputedStyle(n).color, getComputedStyle(n).paddingTop, getComputedStyle(n).backgroundColor]);
+    }).observe(el, { attributes: true, attributeFilter: ['data-ss-se'] });
+  });
+  await startPick(page);
+  await clickAt(page, 200, 150);
+  await openStyle(page);
+  const place = await stylePanel(page).boundingBox();
+  assert.ok(place.x > 500, 'on the side away from the element');
+
+  const padding = styleField(page, 'padding');
+  assert.equal(await padding.inputValue(), '8px');
+  await padding.press('End');
+  await padding.press('ArrowUp');
+  assert.equal(await padding.inputValue(), '9px');
+  await padding.press('Shift+ArrowUp');
+  assert.equal(await padding.inputValue(), '19px');
+  await expectComputed(page, '#tile', 'padding-top', '19px');
+  await setStyle(page, 'color', 'oklch(0.637 0.237 25.331)');
+  const [own, inherited] = [await computed(page, '#tile', 'color'), await computed(page, '#kid', 'color')];
+  assert.equal(own, 'oklch(0.637 0.237 25.331)');
+  assert.equal(inherited, own, 'at once, without a transition');
+  await setStyle(page, 'background-color', css(YELLOW));
+  await setStyle(page, 'border-radius', '12px');
+  await setStyle(page, 'gap', '10px');
+  assert.equal(await page.locator('#tile').evaluate((el) => el.getAttribute('style')), inline, 'its own styles are left alone');
+  assert.equal(await page.evaluate(() => document.adoptedStyleSheets.length), 1);
+  const [outline, target] = [await page.locator('.el-picker-box').boundingBox(), await page.locator('#tile').boundingBox()];
+  assert.equal(target.width, 238);
+  for (const key of ['x', 'y', 'width', 'height']) assertNear(outline[key], target[key], `the highlight's ${key}`);
+  assert.deepEqual(await stylePanel(page).boundingBox(), place, 'the panel stays in place');
+  await setStyle(page, 'width', 'nonsense');
+  await styleRow(page, 'width').locator('.ss-style-warn', { hasText: 'Invalid CSS value for width' }).waitFor();
+  assert.equal(await styleButton(page).textContent(), 'Style (5)');
+
+  await pickerBar(page, 'Add (1)').click();
+  await page.locator('.chip .styled-tag', { hasText: 'Styled (5)' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__restored), [['rgb(10, 20, 30)', '8px', css(BLUE)], ['rgb(10, 20, 30)', '0px', 'rgba(0, 0, 0, 0)']]);
+  assert.equal(await leftovers(page), 0);
+  assert.equal(await page.locator('.el-picker-status').count(), 0);
+  const styleEdits = [
+    { prop: 'padding', old: '8px', next: '19px' }, { prop: 'gap', old: '4px', next: '10px' }, { prop: 'color', old: 'rgb(10, 20, 30)', next: own },
+    { prop: 'background-color', old: css(BLUE), next: css(YELLOW) }, { prop: 'border-radius', old: '0px', next: '12px' },
+  ];
+  const [{ pickedElement }] = await previews(page);
+  assert.deepEqual(pickedElement.styleEdits, styleEdits);
+  assert.deepEqual(pickedElement.box, [60, 100, 216, 76]);
+  assert.deepEqual([pickedElement.styles.padding, pickedElement.styles.color], ['8px', 'rgb(10, 20, 30)']);
+  await page.locator('.chip > button:first-child').click();
+  assert.deepEqual(await page.locator('.preview-styles li').allTextContents(), styleEdits.map((e) => `${e.prop}: ${e.old} → ${e.next}`));
+  const strip = [];
+  for (const img of await page.locator('.style-previews img').all()) strip.push((await decodeUrl(page, await img.getAttribute('src'), [150, 60])).point); // beside the text
+  assertColor(strip[0], BLUE, 'before');
+  assertColor(strip[1], YELLOW, 'the preview');
+  await closeSettings(page);
+
+  const card = await sendEdit(page);
+  const [saved] = readdirSync(path.join(cwd, '.screensquire/captures'));
+  assert.deepEqual(readdirSync(path.join(cwd, '.screensquire/captures', saved)).sort(), ['context.json', 'image-1.png', 'image-2.png']);
+  const context = JSON.parse(readFileSync(path.join(cwd, '.screensquire/captures', saved, 'context.json'), 'utf8'));
+  assert.deepEqual(context.pickedElement.styleEdits, styleEdits);
+  assert.deepEqual([context.pickedElement.source.file, context.pickedElement.source.line], ['src/Card.svelte', 3]);
+
+  // Drawn from the page like the original, although the screen is shared, before and after a reload.
+  const same = async (which) => {
+    await openCompare(page, latestCard(page));
+    const [before, after] = await compared(page, [20, 20]);
+    assertColor(before.point, BLUE, 'before');
+    assertColor(after.point, PURPLE, 'after');
+    assert.deepEqual([before.width, before.height], [248, 108]);
+    assert.deepEqual([after.width, after.height], [before.width, before.height], which);
+    assert.equal(await page.evaluate(() => window.__monitorGrabCount), 0, 'nothing is taken from the screen');
+    await closeCompare(page);
+  };
+  const edited = tile.replace(css(BLUE), css(PURPLE));
+  await setPage(page, edited);
+  await same('in the same page');
+  await reload(page);
+  await setPage(page, edited);
+  await same('after a reload');
+  assert.equal(await card.count(), 1);
+});
+
+check('the changes and their source reach the agent', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await setPage(page, block('tile', 60, BLUE));
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  await openStyle(page);
+  await setStyle(page, 'padding', '12px');
+  await setStyle(page, 'display', 'flex');
+  await pickerBar(page, 'Add (1)').click();
+  await page.locator('.chip').waitFor();
+  await message(page).fill('Do it');
+  await page.locator('button.send').click();
+  const answer = page.locator('.agent', { hasText: 'Requested style changes' });
+  await answer.waitFor();
+  const text = await answer.textContent();
+  assert.match(text, /2 images \(original, then the user's live-styled preview\)/);
+  assert.match(text, /<(app-data-[0-9a-f]+)>.*padding: 0px -> 12px.*display: block -> flex.*<\/\1>/s);
+  assert.doesNotMatch(text, /frames in time order/);
+});
+
+check('a transition held by the pause stays where it is while other styles are changed', async (t) => {
+  const page = await open(t);
+  await setPage(page, block('mover', 0, BLUE, 'transition:left 4s linear'));
+  const left = () => page.locator('#mover').evaluate((el) => parseFloat(getComputedStyle(el).left));
+  await startPick(page);
+  await page.evaluate(() => {
+    const el = document.querySelector('#mover');
+    void el.offsetLeft;
+    el.style.left = '200px';
+    new MutationObserver(() => el.hasAttribute('data-ss-se') || (window.__leftAfterCapture = parseFloat(getComputedStyle(el).left))).observe(el, { attributes: true });
+  });
+  await eventually(async () => (await left()) > 20, 'it moves');
+  await page.keyboard.press('p');
+  await pickerBar(page, 'Paused').waitFor();
+  await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.ready))); // the browser stops them with the next frame
+  const at = await left();
+  assert.ok(at > 20 && at < 200, `paused at ${at}`);
+  await clickAt(page, at + 60, 140);
+  await openStyle(page);
+  assertNear(await left(), at, 'after its styles were read', 0.5);
+  await setStyle(page, 'background-color', css(YELLOW));
+  await setStyle(page, 'padding', '5px');
+  assertNear(await left(), at, 'after a change', 0.5);
+  await pickerBar(page, 'Add (1)').click();
+  await page.locator('.chip').waitFor();
+  assertNear(await page.evaluate(() => window.__leftAfterCapture), at, 'after the capture', 0.5);
+  assertNear((await previews(page))[0].pickedElement.box[0], at, 'in the data', 1);
+  await eventually(async () => (await left()) === 200, 'it goes on to its end');
+  assert.equal(await leftovers(page), 0);
+});
+
+check('a capture of an original that is still going on never spoils a preview or outlives the pick', async (t) => {
+  const page = await open(t);
+  await setPage(page, block('one', 60, BLUE) + block('two', 260, RED));
+  const isYellow = async (what) => {
+    await page.locator('.chip .styled-tag').waitFor();
+    assertColor(await chipCenter(page), YELLOW, what);
+    await removeAttachment(page);
+  };
+
+  // The second pin is removed while its original is captured.
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  await openStyle(page);
+  await setStyle(page, 'background-color', css(YELLOW));
+  await clickAt(page, 300, 140);
+  let hold = await holdCaptures(page);
+  await styleButton(page).click();
+  await hold.held();
+  assert.equal(await computed(page, '#one', 'background-color'), css(BLUE), 'no change is on the page meanwhile');
+  await noteBox(page).getByRole('button', { name: 'Remove' }).click();
+  await pickerBar(page, 'Add (1)').click();
+  await page.locator('.el-picker-status', { hasText: 'Capturing…' }).waitFor();
+  await hold.release();
+  await isYellow('the preview of the first');
+
+  // Added right after the first change.
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  hold = await holdCaptures(page);
+  await styleButton(page).click();
+  await hold.held();
+  assert.equal(await styleStatus(page).textContent(), 'Capturing original…');
+  assert.equal(await styleField(page, 'padding').isDisabled(), true);
+  await hold.release();
+  await styleReady(page);
+  assert.equal(await styleStatus(page).isVisible(), false);
+  await styleField(page, 'background-color').fill(css(YELLOW)); // not even applied yet
+  await pickerBar(page, 'Add (1)').click();
+  await isYellow('an immediate change');
+
+  // Cancelled.
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  await openStyle(page);
+  await setStyle(page, 'background-color', css(YELLOW));
+  await clickAt(page, 300, 140);
+  hold = await holdCaptures(page);
+  await styleButton(page).click();
+  await hold.held();
+  await pickerBar(page, 'Cancel').click();
+  await shield(page).waitFor({ state: 'detached' });
+  await hold.release();
+  await pause(page, 200);
+  assert.equal(await leftovers(page), 0);
+  assert.equal(await computed(page, '#one', 'background-color'), css(BLUE));
+  assert.equal(await page.locator('.chip').count(), 0);
+});
+
+check('a styled element can be redacted after the page was scrolled, without its changes', async (t) => {
+  const secret = 'SecretTenantName';
+  const page = await open(t);
+  await setPage(page, `<div style="height:3000px"></div>${block('tenant', 60, GREEN, 'width:200px', secret)}`);
+  await page.evaluate((name) => (document.title = `Rent of ${name}`), secret);
+  await startPick(page);
+  await clickAt(page, 100, 160);
+  await openStyle(page);
+  await setStyle(page, 'text-align', 'center');
+  await setStyle(page, 'font-weight', 'bold');
+  await page.mouse.move(500, 600);
+  await page.mouse.wheel(0, 60);
+  await eventually(() => page.evaluate(() => scrollY === 60), 'the page scrolls');
+  await pickerBar(page, 'Add (1)').click();
+  await page.locator('.chip').waitFor();
+  const [{ pickedElement, viewport }] = await previews(page);
+  assert.deepEqual([pickedElement.box[1], viewport.scrollY], [100, 0], 'all from when the style editor was opened');
+
+  await page.locator('.chip > button:first-child').click();
+  const sheet = page.locator('.sheet');
+  assert.equal(await sheet.getByRole('button', { name: 'Annotate screenshot' }).count(), 0);
+  await sheet.getByRole('button', { name: 'Remove preview image' }).click();
+  assert.equal(await page.locator('.style-previews').count(), 0);
+  await sheet.getByRole('button', { name: 'Annotate screenshot' }).click();
+  await editor(page).waitFor();
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.02, 0.05], [0.98, 0.95]);
+  await finishEditor(page);
+  await closeSettings(page);
+  const [context] = await previews(page);
+  assert.equal(JSON.stringify(context).includes(secret), false);
+  assert.equal(context.title, 'Rent of [redacted]');
+  assert.deepEqual(context.pickedElement.styleEdits.map((e) => [e.prop, e.next]), [['font-weight', 'bold'], ['text-align', 'center']]);
+  assert.deepEqual(await page.locator('.chip :is(.marked,.styled-tag)').allTextContents(), ['Redacted', 'Styled (2)']);
+});
+
+check('old values are those of the app, and only a real !important rule is reported', async (t) => {
+  const page = await open(t);
+  await setPage(page, `<div id="parent" style="position:absolute;left:60px;top:100px;width:300px;height:200px;color:rgb(10, 20, 30);background:#eee">
+    <p id="child" style="margin:60px 0 0;height:40px;font-size:16px;border:0 none">Child</p></div>
+    <div style="position:absolute;left:60px;top:340px;width:300px;display:flex"><div id="grow" style="flex:1;max-width:250px;height:60px;background:#ddd"></div></div>
+    <div id="stubborn" style="position:absolute;left:60px;top:440px;width:100px;height:60px;background:#ccc;padding:4px !important"></div>`);
+  const warning = (prop) => styleRow(page, prop).locator('.ss-style-warn').textContent();
+  await startPick(page);
+  await clickAt(page, 200, 280);
+  await openStyle(page);
+  await setStyle(page, 'color', css(RED));
+  assert.equal(await computed(page, '#child', 'color'), css(RED));
+
+  await clickAt(page, 200, 180);
+  await openStyle(page);
+  assert.equal(await styleField(page, 'color').inputValue(), 'rgb(10, 20, 30)', 'not the change on its parent');
+  assert.equal(await computed(page, '#child', 'color'), css(RED), 'which is back');
+  for (const [prop, value] of [['font-size', '1rem'], ['font-weight', 'bold'], ['border-width', '3px'], ['height', '50px']]) {
+    await setStyle(page, prop, value);
+    assert.equal(await warning(prop), '', `${prop}: ${value}`);
+  }
+  await clickAt(page, 100, 370);
+  await openStyle(page);
+  await setStyle(page, 'width', '200px');
+  assert.equal(await warning('width'), '');
+
+  await clickAt(page, 100, 470);
+  await openStyle(page);
+  await setStyle(page, 'padding', '9px');
+  assert.equal(await warning('padding'), 'Overridden by an !important rule in the app');
+  await setStyle(page, 'margin', '9px');
+  assert.equal(await warning('margin'), '');
+  await page.keyboard.press('Escape');
+  assert.equal(await stylePanel(page).isVisible(), false);
+  assert.equal(await shield(page).count(), 1, 'only the panel closes');
+  assert.equal(await styleButton(page).evaluate((el) => el.getRootNode().activeElement === el), true);
+});
+
+check('changing or reading the height of a tall element never scrolls the page', async (t) => {
+  const page = await open(t);
+  await setPage(page, '<main id="tall" style="height:3000px;background:#eef"><p id="low" style="position:absolute;top:1000px;left:60px;width:200px;height:60px;margin:0;background:#dde">Low</p></main>');
+  await page.evaluate(() => scrollTo(0, 900));
+  const scrolled = () => page.evaluate(() => scrollY);
+  await startPick(page);
+  await clickAt(page, 150, 500);
+  await openStyle(page);
+  await setStyle(page, 'height', '2900px');
+  await expectComputed(page, '#tall', 'height', '2900px');
+  assert.equal(await scrolled(), 900, 'after the check for !important');
+  await setStyle(page, 'height', '9000px');
+  await page.mouse.move(150, 500);
+  await page.mouse.wheel(0, 5000);
+  await eventually(async () => (await scrolled()) === 5900, 'further than the page of the app goes');
+  await page.evaluate(() => (document.querySelector('#low').style.top = '6000px'));
+  await clickAt(page, 150, 120);
+  await page.locator('.el-picker-what', { hasText: '#low' }).waitFor();
+  await openStyle(page);
+  assert.equal(await scrolled(), 5900, 'after the original was captured without the change');
+  await pickerBar(page, 'Cancel').click();
+  assert.equal(await leftovers(page), 0);
+});
+
+check('the style editor can be used to its end in a low window, by wheel and by keyboard', async (t) => {
+  const page = await open(t, { viewport: { width: 1000, height: 420 } });
+  await setPage(page, `<div style="height:3000px"></div>${block('one', 60, BLUE)}`);
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  await openStyle(page);
+  const last = styleField(page, 'flex-wrap');
+  const isVisible = () => last.evaluate((el) => {
+    const [r, box] = [el.getBoundingClientRect(), el.closest('.ss-style-body').getBoundingClientRect()];
+    return r.top >= box.top && r.bottom <= box.bottom && box.bottom <= innerHeight;
+  });
+  assert.equal(await isVisible(), false);
+  await page.mouse.move(...(await middle(stylePanel(page).locator('.ss-style-body'))));
+  await page.mouse.wheel(0, 3000);
+  await eventually(isVisible, 'the wheel scrolls the panel');
+  await page.mouse.wheel(0, 500);
+  await pause(page, 100);
+  assert.equal(await page.evaluate(() => scrollY), 0, 'and not the page');
+
+  await stylePanel(page).locator('.ss-style-body').evaluate((el) => (el.scrollTop = 0));
+  await styleField(page, 'padding').focus();
+  const hasFocus = () => last.evaluate((el) => el.getRootNode().activeElement === el);
+  for (let i = 0; i < 60 && !(await hasFocus()); i++) await page.keyboard.press('Tab');
+  assert.equal(await hasFocus(), true);
+  assert.equal(await isVisible(), true);
+  assert.equal(await page.evaluate(() => scrollY), 0);
+});
+
+check('changes belong to their pin, whichever is open, and go with it', async (t) => {
+  const page = await open(t);
+  await setPage(page, block('one', 60, BLUE) + block('two', 260, RED));
+  const color = (id) => computed(page, `#${id}`, 'background-color');
+  await startPick(page);
+  await clickAt(page, 100, 140);
+  await openStyle(page);
+  await styleField(page, 'background-color').fill(css(YELLOW)); // applied by the switch
+  await clickAt(page, 300, 140);
+  assert.equal(await stylePanel(page).isVisible(), false);
+  assert.equal(await color('one'), css(YELLOW));
+  assert.equal(await styleButton(page).textContent(), 'Style');
+
+  const hold = await holdCaptures(page);
+  await styleButton(page).click();
+  await hold.held();
+  await pins(page).first().click();
+  assert.equal(await styleButton(page).textContent(), 'Style (1)');
+  await styleButton(page).click();
+  assert.equal(await styleStatus(page).textContent(), 'Capturing original…');
+  assert.equal(await styleField(page, 'background-color').isDisabled(), true);
+  await hold.release();
+  await styleReady(page);
+  assert.equal(await styleField(page, 'background-color').inputValue(), css(YELLOW));
+  assert.deepEqual(await stylePanel(page).locator('.ss-style-warn').allTextContents().then((all) => all.filter(Boolean)), []);
+  assert.equal(await color('one'), css(YELLOW));
+
+  await styleRow(page, 'background-color').getByRole('button', { name: 'Reset background' }).click();
+  assert.equal(await color('one'), css(BLUE));
+  await setStyle(page, 'background-color', css(YELLOW));
+  await noteBox(page).getByRole('button', { name: 'Remove' }).click();
+  assert.equal(await color('one'), css(BLUE), 'Remove takes its changes along');
+  assert.equal(await stylePanel(page).isVisible(), false);
+
+  await pins(page).first().click();
+  await openStyle(page);
+  await setStyle(page, 'background-color', css(YELLOW));
+  assert.equal(await color('two'), css(YELLOW));
+  await pickerBar(page, 'Undo').click();
+  assert.equal(await color('two'), css(RED), 'and so does Undo');
+  assert.equal(await page.locator('[data-ss-se]').count(), 0);
+  await page.keyboard.press('Escape');
+  await shield(page).waitFor({ state: 'detached' });
+  assert.equal(await leftovers(page), 0);
+});
+
+check('an element in an open shadow root is styled there, and left as it was', async (t) => {
+  const page = await open(t);
+  const inner = '#card button';
+  await startPick(page);
+  await clickAt(page, ...(await middle(page.locator(inner))));
+  await openStyle(page);
+  await setStyle(page, 'border-radius', '17px');
+  await expectComputed(page, inner, 'border-top-left-radius', '17px');
+  assert.deepEqual(await page.evaluate(() => [document, document.querySelector('#card').shadowRoot].map((r) => r.adoptedStyleSheets.length)), [0, 1]);
+  await stylePanel(page).getByRole('button', { name: 'Reset', exact: true }).click();
+  assert.notEqual(await computed(page, inner, 'border-top-left-radius'), '17px');
+  assert.equal(await page.locator(`${inner}[data-ss-se]`).count(), 0);
+  await setStyle(page, 'border-radius', '17px');
+  await expectComputed(page, inner, 'border-top-left-radius', '17px');
+  await pickerBar(page, 'Cancel').click();
+  await shield(page).waitFor({ state: 'detached' });
+  assert.equal(await leftovers(page), 0);
+  assert.notEqual(await computed(page, inner, 'border-top-left-radius'), '17px');
+});
+
+check('the pause holds every animation of the page, and lets only those go on that it has stopped', async (t) => {
+  const page = await open(t);
+  await setPage(page, `<style>@keyframes spin{to{opacity:.4}}#css{animation:spin 1s infinite alternate}</style>${block('css', 60, BLUE)}${block('web', 260, RED)}${block('held', 460, GREEN)}`);
+  await page.evaluate(() => {
+    const run = (el) => el.animate([{ opacity: 1 }, { opacity: 0.5 }], { duration: 1000, iterations: Infinity });
+    window.__anims = {
+      css: document.querySelector('#css').getAnimations()[0], web: run(document.querySelector('#web')), shadow: run(document.querySelector('demo-card')?.shadowRoot.querySelector('button') ?? (() => {
+        const el = document.createElement('demo-card');
+        el.style.cssText = 'position:absolute;left:60px;top:300px;display:block';
+        document.body.append(el);
+        return el.shadowRoot.querySelector('button');
+      })()), held: run(document.querySelector('#held')),
+    };
+    window.__anims.held.pause();
+    // What the animations do while the picture is taken.
+    window.__SCREENSQUIRE_STATE__ = { states: () => (window.__during = Object.values(window.__anims).map((a) => a.playState)) };
+  });
+  const states = () => page.evaluate(() => Object.fromEntries(Object.entries(window.__anims).map(([name, a]) => [name, a.playState])));
+  const running = { css: 'running', web: 'running', shadow: 'running', held: 'paused' };
+  const allPaused = { css: 'paused', web: 'paused', shadow: 'paused', held: 'paused' };
+  assert.deepEqual(await states(), running);
+  await startPick(page);
+  await pickerBar(page, 'Pause').click();
+  assert.equal(await pickerBar(page, 'Paused').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await states(), allPaused);
+  await page.keyboard.press('p');
+  assert.deepEqual(await states(), running);
+  await page.keyboard.press('P');
+  assert.deepEqual(await states(), allPaused);
+  await clickAt(page, 100, 140);
+  await page.keyboard.type('pp'); // into the note
+  assert.equal(await noteField(page).inputValue(), 'pp');
+  await page.keyboard.press('Enter');
+  await page.locator('.chip').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__during), Object.values(allPaused));
+  assert.deepEqual(await states(), running);
+  assert.equal(await leftovers(page), 0);
+
+  await startPick(page);
+  await page.keyboard.press('p');
+  assert.deepEqual(await states(), allPaused);
+  await page.keyboard.press('Escape');
+  await shield(page).waitFor({ state: 'detached' });
+  assert.deepEqual(await states(), running, 'also after a cancelled pick');
+});
+
+for (const colorScheme of ['dark', 'light']) {
+  check(`the picker's bar, note and style editor fit a phone in the ${colorScheme} theme`, async (t) => {
+    const page = await open(t, { colorScheme, viewport: { width: 390, height: 740 } });
+    await setPage(page, block('one', 60, BLUE));
+    await startPick(page);
+    await clickAt(page, 100, 140);
+    await openStyle(page);
+    await setStyle(page, 'background-color', css(YELLOW));
+    const [bar, note, panel] = await Promise.all([page.locator('.el-picker-bar').boundingBox(), noteBox(page).boundingBox(), stylePanel(page).boundingBox()]);
+    assert.ok(bar.height < 90, `the bar has two rows: ${bar.height}`);
+    assert.ok(bar.y + bar.height < panel.y && note.y + note.height < panel.y, 'the panel covers neither the bar nor the note');
+    for (const name of ['Add (1)', 'Cancel', 'Pause']) await pickerBar(page, name).click({ trial: true }); // can be reached
+    for (const selector of ['.el-picker-bar', '.el-picker-note', '.ss-style-panel', '.ss-style-body']) {
+      const box = await page.locator(selector).evaluate((el) => {
+        const { left, right, bottom } = el.getBoundingClientRect();
+        return { left, right, bottom, extra: el.scrollWidth - el.clientWidth };
+      });
+      assert.ok(box.left >= 0 && box.right <= 390 && box.bottom <= 740 && box.extra <= 0, `${selector}: ${JSON.stringify(box)}`);
+    }
+  });
+}
 
 describe('checking what a turn did', { skip, concurrency: 4 }, () => {
   for (const [name, run] of checks) test(name, run);

@@ -11,6 +11,7 @@ import {
 } from './flow.js';
 import { deepElementAt, isOnScreen, pickElement } from './picker.js';
 import { redactText } from './redact.js';
+import { createAnimationPauser, createStyleOverrides } from './style-editor.js';
 import { MAX_ATTACH_GROUPS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, problemSignature, triageRefsOf } from './triage.js';
 import {
   VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, baselineHashesOf, buildCheckFailurePrompt, buildVerifyErrorPrompt, canCompare,
@@ -231,9 +232,12 @@ export function createCapturesUi({
   const targetProblem = (m) =>
     !m ? GONE : m.rect.width < 2 || m.rect.height < 2 ? 'The selected element is off-screen or too small to capture.' : null;
 
+  // Until the page has been drawn, but not forever: a tab in the background draws no frames.
+  const settleFrame = (maxWaitMs = 32) => Promise.race([new Promise((r) => requestAnimationFrame(() => r())), new Promise((r) => setTimeout(r, maxWaitMs))]);
+
   // Captures the page once and says where each element was in that very picture: { shot, final } or { error } for each.
-  async function captureVisibleTargets(els) {
-    let pageOnly = false; // once true it stays true: a shared monitor never lines up with the page
+  async function captureVisibleTargets(els, { forcePageOnly = false } = {}) {
+    let pageOnly = forcePageOnly; // once true it stays true: a shared monitor never lines up with the page
     const tryGrab = async () => {
       let before = els.map(measureTarget);
       const nothing = () => before.every((m) => targetProblem(m));
@@ -265,66 +269,132 @@ export function createCapturesUi({
     }
     return got.map((g) => (g.error || !g.stable ? { error: g.error ?? 'The page layout shifted while capturing that element. Try picking it again.' } : g));
   }
-  const captureTarget = async (el) => (await captureVisibleTargets([el]))[0];
+  const captureTarget = async (el, opts) => (await captureVisibleTargets([el], opts))[0];
 
-  async function elementDraft(el, { shot, final }, { note = '', pinIndex = 0, pinTotal = 1 } = {}) {
+  // The picture of an element and all that is known about it, from the same moment.
+  async function elementShot(el, { shot, final }) {
+    const { image, thumb } = cropOf({ shot, final });
+    return { image, thumb, verifyTarget: makeVerifyTarget(el), data: await dataFor({ element: el, region: final.rect, box: final.rawBox }, true) };
+  }
+  function cropOf({ shot, final }) {
     const [kx, ky] = [shot.canvas.width / final.vw, shot.canvas.height / final.vh];
     const { x, y, width, height } = final.rect;
     const part = crop(shot.canvas, { x: x * kx, y: y * ky, width: width * kx, height: height * ky });
+    return { image: toImage(part), thumb: toThumb(part) };
+  }
+  function draftOf(el, { image, thumb, verifyTarget, data }, { note = '', pinIndex = 0, pinTotal = 1 } = {}) {
     const name = componentName(el) ?? el.tagName.toLowerCase();
-    const data = await dataFor({ element: el, region: final.rect, box: final.rawBox }, true);
     if (note.trim()) data.context.pickedElement.note = note.trim().slice(0, 500);
     return {
       kind: 'picked element',
       name: pinTotal > 1 ? `#${pinIndex + 1} ${name}`.slice(0, 20) : name.slice(0, 18),
-      images: [toImage(part)],
-      thumb: toThumb(part),
-      verifyTarget: makeVerifyTarget(el),
+      images: [image],
+      thumb,
+      verifyTarget,
       ...data,
     };
   }
+  const elementDraft = async (el, got, pin) => draftOf(el, await elementShot(el, got), pin);
 
-  // Scrolls to an element, captures it and puts everything back: { draft } or { error }. `force` is for one that a pane hides
-  // although its place is inside the window.
-  async function captureScrolledTo(el, { savedBox = null, force = false, pin } = {}) {
+  // Scrolls to an element, captures it and puts everything back. `use` makes the result of what was captured. `force` is for
+  // an element that a pane hides although its place is inside the window.
+  async function shootScrolledTo(el, use, { savedBox = null, force = false, forcePageOnly = false } = {}) {
     const plan = planElementScroll(el.getBoundingClientRect(), { vw: innerWidth, vh: innerHeight, savedBox });
     if (force && plan.mode === 'none') plan.mode = 'center';
     const scrollSnap = plan.mode === 'none' ? null : snapshotScrollPositions(el);
     try {
       if (plan.mode === 'center') el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       else if (plan.mode === 'offset') scrollByOffset(el, plan.deltaX, plan.deltaY);
-      if (scrollSnap) await new Promise((r) => requestAnimationFrame(r));
-      const got = await captureTarget(el);
-      return got.error ? got : { draft: await elementDraft(el, got, pin) };
+      if (scrollSnap) await settleFrame();
+      const got = await captureTarget(el, { forcePageOnly });
+      return got.error ? got : await use(got);
     } finally {
       if (scrollSnap) restoreScrollPositions(scrollSnap);
     }
   }
+  // Gives { draft } or { error }.
+  const captureScrolledTo = (el, { pin, ...how } = {}) => shootScrolledTo(el, async (got) => ({ draft: await elementDraft(el, got, pin) }), how);
 
-  // Returns { draft } or { error } for each pin, in the same order.
-  async function capturePins(pins) {
+  const isInView = (el) => targetProblem(measureTarget(el)) === null && isOnScreen(el);
+  const TOO_SMALL = 'The selected element is off-screen or too small to capture.';
+  // Runs `use(el, got, i)` with the capture of each element: one picture for all in view, and one for each of the others.
+  // Gives its results, or { error }, in the same order.
+  async function shootAll(els, use, { forcePageOnly = false } = {}) {
     const results = [];
     const failed = (err) => ({ error: err?.message || String(err) });
-    const metaOf = (i) => ({ note: pins[i].note, pinIndex: i, pinTotal: pins.length });
     const visible = [];
     const offscreen = [];
-    pins.forEach(({ element: el }, i) => {
+    els.forEach((el, i) => {
       if (!el.isConnected) {
         results[i] = { error: GONE };
         return;
       }
       const { width, height } = el.getBoundingClientRect();
-      if (targetProblem(measureTarget(el)) === null && isOnScreen(el)) visible.push(i);
+      if (isInView(el)) visible.push(i);
       else if (width >= 2 && height >= 2) offscreen.push(i);
-      else results[i] = { error: 'The selected element is off-screen or too small to capture.' };
+      else results[i] = { error: TOO_SMALL };
     });
     if (visible.length) {
-      const shots = await captureVisibleTargets(visible.map((i) => pins[i].element)).catch((err) => visible.map(() => failed(err)));
+      const shots = await captureVisibleTargets(visible.map((i) => els[i]), { forcePageOnly }).catch((err) => visible.map(() => failed(err)));
       for (const [k, i] of visible.entries()) {
-        results[i] = shots[k].error ? shots[k] : await elementDraft(pins[i].element, shots[k], metaOf(i)).then((draft) => ({ draft }), failed);
+        results[i] = shots[k].error ? shots[k] : await Promise.resolve(shots[k]).then((got) => use(els[i], got, i)).catch(failed);
       }
     }
-    for (const i of offscreen) results[i] = await captureScrolledTo(pins[i].element, { force: true, pin: metaOf(i) }).catch(failed);
+    for (const i of offscreen) results[i] = await shootScrolledTo(els[i], (got) => use(els[i], got, i), { force: true, forcePageOnly }).catch(failed);
+    return results;
+  }
+
+  // `list`: [{ pin, meta: { note, pinIndex, pinTotal } }]. Returns { draft } or { error } for each, in the same order.
+  const capturePins = (list, how) => shootAll(list.map(({ pin }) => pin.element), async (el, got, i) => ({ draft: await elementDraft(el, got, list[i].meta) }), how);
+  // The pins with their changes still on the page: pin -> { previewImage, previewThumb }, without those that failed.
+  async function capturePreviewCrops(styledPins) {
+    const crops = await shootAll(styledPins.map((pin) => pin.element), (el, got) => {
+      const { image, thumb } = cropOf(got);
+      return { previewImage: image, previewThumb: thumb };
+    }, { forcePageOnly: true });
+    return new Map(styledPins.map((pin, i) => [pin, crops[i]]).filter(([, c]) => !c.error));
+  }
+  // Adds the changes to the draft of the original element.
+  function withStyleEdits(draft, styleEdits, preview) {
+    draft.context.pickedElement.styleEdits = styleEdits;
+    return {
+      ...draft, pageOnly: true, beforeThumb: draft.thumb,
+      ...(preview && { images: [draft.images[0], preview.previewImage], thumb: preview.previewThumb }),
+    };
+  }
+
+  // Inside our own host, which no drawing of the page includes.
+  function showCapturingStatus() {
+    const pill = h('div', { className: 'el-picker-status', role: 'status', textContent: 'Capturing…' });
+    root.append(pill);
+    return () => pill.remove();
+  }
+
+  // Confirmed pins become drafts: { draft } or { error } for each. The changes are taken off the page on the way.
+  async function capturePicked(pins, overrides, snapshotsDone) {
+    await snapshotsDone; // also those of pins that were removed: while one runs, no change is on the page
+    for (const pin of pins) pin.styleEdits = overrides.getDeltas(pin.element);
+    const styledPins = pins.filter((pin) => pin.styleEdits.length);
+    const previews = styledPins.length && !overrides.isSuspended() ? await capturePreviewCrops(styledPins).catch(() => new Map()) : new Map();
+    overrides.clearAll();
+    await settleFrame();
+
+    const results = [];
+    const rest = { plain: [], styled: [] };
+    pins.forEach((pin, i) => {
+      const meta = { note: pin.note, pinIndex: i, pinTotal: pins.length };
+      const before = pin.styleEdits.length ? pin.getBeforeSnapshot() : null;
+      if (before) results[i] = { draft: withStyleEdits(draftOf(pin.element, before, meta), pin.styleEdits, previews.get(pin)) };
+      else rest[pin.styleEdits.length ? 'styled' : 'plain'].push({ pin, meta });
+    });
+    for (const [list, forcePageOnly] of [[rest.plain, false], [rest.styled, true]]) {
+      if (!list.length) continue;
+      const got = await capturePins(list, { forcePageOnly });
+      list.forEach(({ pin, meta }, k) => {
+        const { draft } = got[k];
+        results[meta.pinIndex] = draft && pin.styleEdits.length ? { draft: withStyleEdits(draft, pin.styleEdits, previews.get(pin)) } : got[k];
+      });
+    }
     return results;
   }
 
@@ -338,25 +408,71 @@ export function createCapturesUi({
     await prepare(); // first, because the browser's sharing bar changes the size of the page
     const wasOpen = !main.hidden;
     main.hidden = fab.hidden = true;
+    const pauser = createAnimationPauser();
+    const overrides = createStyleOverrides();
+    let snapshotQueue = Promise.resolve(); // one at a time
+    let pendingSnapshots = 0;
+    const busyListeners = new Set();
+    const notifyBusy = () => busyListeners.forEach((fn) => fn());
+    const unsubSuspend = overrides.onSuspendChange(notifyBusy);
+    // The element as the app made it, before its styles are changed. Null when it cannot be captured now.
+    const onBeforeFirstStyleEdit = (el, { isAlive = () => true } = {}) => {
+      pendingSnapshots++;
+      notifyBusy();
+      const job = snapshotQueue.then(() => (!isAlive() ? null : overrides.withSuspended(async () => {
+        if (!isAlive() || !isInView(el)) return null;
+        const got = await captureTarget(el, { forcePageOnly: true });
+        return got.error || !isAlive() ? null : elementShot(el, got);
+      }))).catch(() => null).finally(() => {
+        pendingSnapshots--;
+        notifyBusy();
+      });
+      snapshotQueue = job;
+      return job;
+    };
+    const giveBackPage = () => {
+      overrides.clearAll();
+      pauser.resume();
+    };
+    addEventListener('pagehide', giveBackPage);
+    let hideStatus = null;
     let pins = null;
     let results = [];
     try {
-      pins = await inOverlay(() => pickElement({ root, maxPicks: remaining }));
-      if (pins) results = await capturePins(pins);
+      pins = await inOverlay(() => pickElement({
+        root, maxPicks: remaining, pauser, overrides, onBeforeFirstStyleEdit,
+        isSnapshotBusy: () => pendingSnapshots > 0 || overrides.isSuspended(),
+        onSnapshotBusyChange: (fn) => {
+          busyListeners.add(fn);
+          return () => busyListeners.delete(fn);
+        },
+      }));
+      if (pins) {
+        hideStatus = showCapturingStatus();
+        results = await capturePicked(pins, overrides, snapshotQueue);
+      }
     } finally {
+      hideStatus?.();
+      unsubSuspend();
+      removeEventListener('pagehide', giveBackPage);
+      giveBackPage();
       main.hidden = !wasOpen;
       fab.hidden = wasOpen;
       if (wasOpen && !results.some((r) => r.draft)) input.focus();
     }
     if (!pins) return;
-    const lost = []; // { note, number, error }
-    pins.forEach(({ note }, i) => {
+    const lost = []; // { note, styles, number, error }
+    pins.forEach(({ note, styleEdits }, i) => {
       const { draft, error } = results[i];
       // An attachment from elsewhere may have taken the place in the meantime.
-      if (!draft || !addDraft(draft)) lost.push({ note: note.trim(), number: i + 1, error: error ?? DRAFTS_FULL });
+      if (draft && addDraft(draft)) return;
+      lost.push({ note: note.trim(), styles: styleEdits.map(({ prop, old, next }) => `${prop}: ${old} -> ${next}`).join('; '), number: i + 1, error: error ?? DRAFTS_FULL });
     });
     if (!lost.length) return;
-    const notes = lost.filter((p) => p.note).map((p) => `Note for uncaptured element #${p.number}: ${p.note}`);
+    const notes = lost.flatMap((p) => [
+      p.note && `Note for uncaptured element #${p.number}: ${p.note}`,
+      p.styles && `Style changes for uncaptured element #${p.number}: ${p.styles}`,
+    ]).filter(Boolean);
     if (notes.length) {
       input.value = [input.value, ...notes].filter(Boolean).join('\n');
       updateSendBtn();
@@ -623,12 +739,14 @@ export function createCapturesUi({
       el = found.el;
       target.elementRef = new WeakRef(el);
     }
-    await prepare(); // before scrolling, because the browser's sharing bar changes the size of the page
+    const pageOnly = target.pageOnly === true; // its Before was drawn from the page, and a shared screen looks a little different
+    if (!pageOnly) await prepare(); // before scrolling, because the browser's sharing bar changes the size of the page
     if (!el.isConnected) return gone;
     const rawRect = el.getBoundingClientRect();
     if (rawRect.width < 2 || rawRect.height < 2) return { error: 'The original element is hidden or too small to capture.' };
-    const { draft, error } = await captureScrolledTo(el, { savedBox: target.savedBox });
+    const { draft, error } = await captureScrolledTo(el, { savedBox: target.savedBox, forcePageOnly: pageOnly });
     if (error) return { error: error.includes('off-screen') ? 'The original element is off-screen or hidden. Scroll it into view and try again.' : error };
+    if (pageOnly) draft.pageOnly = true; // for the next comparison
     const note = wasBoxClipped(target.savedBox, target.savedViewport) ? 'The element was only partly visible in the Before capture' : null;
     return { draft, note };
   }

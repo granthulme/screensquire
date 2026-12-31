@@ -389,3 +389,43 @@ Decisions made while implementing `docs/plans/instant_replay_api_errors_plan.md`
 ### Rollout
 
 - Nothing was committed. The plan's three commits are left to the owner.
+
+## Live style editor and animation pause
+
+Decisions made while implementing `docs/plans/live_style_editor_animation_pause_plan.md`, where the plan was silent or ambiguous.
+
+### Picker
+
+- **Pause is the last button in the bar**, after Cancel. Tab still goes from Add to Cancel, and the focus order is the visual order.
+- **The note has a third row** for **Style** and **Remove**.
+- **In windows up to 640px wide the bar's text has a row of its own and the panel sits at the bottom**, at most half the window high. In its place from the plan it covered Add and Cancel on a phone.
+- **Turning the wheel over the panel's header can scroll the page**, and so can a panel with nothing to scroll. The plan has no `preventDefault` there.
+
+### Style editor
+
+- **All groups of properties are open at first.**
+- **Emptying a field, or entering the original value, resets that property.**
+- **A bare number such as `8` is invalid when typed.** The arrow keys keep or add the unit. Named colors are not accepted, and neither are line breaks and control characters.
+- **A list also offers the element's own value** if it is not one of the usual ones.
+- **While the original is captured the focus waits on the Close button** and then goes back.
+- **The original values of an element are kept for the whole pick**, also if its pin is removed and set again.
+- **Transitions are suppressed in the document and the shadow roots concerned only**, not in others.
+- **A scroll position that a capture of the original has moved is put back** where it was.
+
+### Messages
+
+- **`sanitizeStyleEdits` drops an entry whose old value is not text.**
+- **If a styled element cannot be captured, its style changes go in the message box** next to its note.
+- **A pick without style changes does no extra work** when it is confirmed.
+
+### Verification
+
+- `pnpm test` passes (398 tests), `pnpm run test:types` passes, and so do `test:e2e:widget` (98 tests) and `test:e2e:verify` (45 tests, 13 of them new).
+- **The Next.js 16 webpack test is unreliable, also without these changes.** It timed out ("App boom" was not reported) in 3 of 5 runs of `test:e2e:widget`, with and without other suites next to it; everything else passed in all of them. `eefb3ba`, run in a worktree of its own at the same time as the last of these, failed in the same way while this version passed. The cause was not found.
+- Before the changes, one run of `pnpm test` had 1 failure of 384, whose name was not recorded. It did not come back.
+- The bar, the note and the panel were looked at in screenshots, at 390×740 in both themes.
+- **Not tested:** Firefox and Safari, real touch screens, and a real agent turning the changes into code.
+
+### Rollout
+
+- Nothing was committed. The plan's three commits are left to the owner.

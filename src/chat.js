@@ -65,6 +65,7 @@ function cleanTarget(raw, savedCaptures) {
     (v) => Array.isArray(v) && v.length <= 50 && v.every((r) => isObject(r) && ['solid', 'blur'].includes(r.style) && [r.x, r.y, r.width, r.height].every(isFraction)),
     (v) => v.map(({ style, x, y, width, height }) => ({ style, x, y, width, height })));
   ok &&= optional('maskTyped', (v) => typeof v === 'boolean');
+  ok &&= optional('pageOnly', (v) => typeof v === 'boolean');
   // Without the places of its redactions, a new capture would be attached with what the user had hidden.
   if (!ok || (capture.context?.annotations?.tools?.redact > 0 && !out.redactions?.length)) return null;
   const { beforeImageIndex: index } = raw;

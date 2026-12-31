@@ -167,6 +167,20 @@ To pick more, keep clicking before you confirm: each element gets a numbered pin
 
 If your preferences already use Alt+Shift+E for something else, the picker's shortcut starts out off.
 
+### Trying out styles
+
+Press **Style** beside a pin to change the look of that element and see it at once: spacing, size, colors, text, borders and flex layout. In a field with a number, **↑** and **↓** change it by one step, and with **Shift** by ten. **Reset** takes back one property or all of them, and **Esc** closes the panel and keeps the changes until you add or cancel.
+
+- **Nothing is written to your code.** The changes are only a preview in this page, and they go when you add or cancel the pick. The agent gets the exact list, such as `padding: 8px -> 12px`, with the place in your source code, and makes the edit when you send your message.
+- The attachment gets two pictures: the original, taken before your first change, and the preview. Click the attachment to see both with the list, or to remove the preview image. **Compare** later shows the original next to what the agent made.
+- Such an element is always drawn from the page, even while you share your screen, so that the pictures can be compared.
+- To annotate or redact the original, remove the preview image first. The list of style changes is still sent, and a redaction does not change it.
+- If the app has an `!important` rule that wins over your change, the panel says so.
+
+### Pausing animations
+
+Press **Pause** in the picker's bar, or **P**, to stop the CSS animations, transitions and Web Animations of the page, so that you can point at something that moves. They go on when you press it again or when the pick ends; what the app had paused itself stays paused. Movement by JavaScript timers, `<canvas>`, video and GIFs is not stopped.
+
 ### Source locations
 
 The label at the highlighted element shows a short form of its source file. Once attached, the hub finds the exact path in the project, such as `src/components/PayButton.tsx:48:9`. Click the attachment to see it and to copy it; the agent gets it with your message.

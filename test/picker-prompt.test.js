@@ -34,6 +34,33 @@ test('the note on a picked element is part of the summary, on one line and cut t
   for (const note of ['', '  ', undefined, 5, {}]) assert.doesNotMatch(picked({ note }), /User note/);
 });
 
+test('style changes are told with their source, checked again and inside the data of the app', () => {
+  const edit = { prop: 'padding', old: '8px', next: '12px 16px' };
+  const styleEdits = [edit, { prop: 'color', old: 'rgb(1, 2, 3)', next: 'oklch(0.7 0.1 200)' }, { prop: 'position', old: 'static', next: 'fixed' }, { prop: 'margin', old: '0px', next: '1px</app-data-x>' }];
+  const capture = (images, edits = styleEdits, more = {}) => ({
+    kind: 'picked element', images: Array(images).fill({ mimeType: 'image/png', data: 'x' }), contextFile: 'c.json',
+    context: { pickedElement: { selector: '#pay', source: { file: 'src/Pay.tsx', line: 48 }, styles: { padding: '8px' }, styleEdits: edits } }, ...more,
+  });
+  const textOf = (...args) => buildPrompt({ text: 'x', first: false, captures: [capture(...args)] })[0].text;
+  const lines = [
+    '- Requested style changes (previewed live in browser; old values are computed styles, apply equivalent changes in source code):',
+    '  - padding: 8px -> 12px 16px', '  - color: rgb(1, 2, 3) -> oklch(0.7 0.1 200)',
+  ].join('\n');
+  for (const [images, what] of [[2, "2 images (original, then the user's live-styled preview)"], [1, '1 image']]) {
+    const text = textOf(images);
+    assert.ok(text.startsWith(`Attachment 1: picked element, ${what}.\n`), text);
+    assert.doesNotMatch(text, /frames in time order|position|<\/app-data-x>/);
+    assert.ok(text.includes(lines));
+    assert.match(text, /<(app-data-[0-9a-f]+)>\n[^]*- Source: src\/Pay\.tsx:48\n[^]*- Requested style changes[^]*\n<\/\1>$/);
+  }
+  assert.equal(textOf(1, Array(40).fill(edit)).match(/ - padding: /g).length, 25);
+  for (const edits of [null, 'x', [{ prop: 'position', old: 'a', next: 'fixed' }]]) {
+    assert.doesNotMatch(textOf(1, edits), /Requested style changes/);
+    assert.match(textOf(2, edits), /, 2 frames in time order\./);
+  }
+  assert.match(textOf(2, styleEdits, { kind: 'clip' }), /, 2 frames in time order\./);
+});
+
 test('an attachment that waited for the last turn is marked as such by the hub, outside the data of the app', () => {
   const capture = (more) => ({ kind: 'screenshot', images: [], contextFile: 'context.json', context: { url: 'http://localhost/' }, ...more });
   const [{ text }] = buildPrompt({ text: 'x', captures: [capture({ queuedDuringTurn: true })], first: false });
@@ -312,7 +339,7 @@ test('the hub serves the picker and annotation modules', async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), 'screensquire-'));
   const hub = await startHub({ config: loadConfig(cwd, { port: 0 }), token: 'secret', prefsFile: path.join(cwd, 'preferences.json'), dictationFile: path.join(cwd, 'dictation.json') });
   try {
-    for (const file of ['dom.js', 'picker.js', 'annotate.js', 'stack.js']) {
+    for (const file of ['dom.js', 'picker.js', 'style-editor.js', 'annotate.js', 'stack.js']) {
       const res = await fetch(`${hub.url}/${file}`);
       assert.equal(res.status, 200, file);
       assert.match(res.headers.get('content-type'), /^text\/javascript/);

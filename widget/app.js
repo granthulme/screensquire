@@ -16,6 +16,7 @@ import { ACTIONS, cleanPrefs, comboOf, enterCombo, keyLabels } from './prefs.js'
 import { buildRedactedContext, redactText } from './redact.js';
 import { createSettingsUi } from './settings.js';
 import { formatSourceLocation } from './stack.js';
+import { STYLE_EDITOR_CSS } from './style-editor.js';
 import { TRIAGE_CSS, attachedSignatures, createTriage, serverKey } from './triage.js';
 import { VERIFY_CSS, pickPrimaryTarget } from './verify.js';
 
@@ -137,7 +138,8 @@ footer>.error{margin:0}footer>textarea{flex:none}
 .chip .x{position:absolute;right:0;bottom:0;width:20px;height:20px;display:grid;place-items:center}.chip .x svg{width:12px;height:12px}
 .chip .x.mark{right:20px}.chip.can-mark span{padding-right:42px}.chip.can-mark img{min-width:100%}
 .chip.can-mark .marked{position:absolute;left:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
-.chip.can-mark .noted{position:absolute;right:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
+.chip:is(.can-mark,.styled) .noted{position:absolute;right:3px;top:3px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
+.chip.styled img{min-width:84px}.chip.styled .styled-tag{position:absolute;left:3px;top:34px;padding:0 5px;border-radius:4px;background:var(--bg);color:var(--link);font-size:10px}
 textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
 @media(min-width:481px){textarea{font-size:14px}}
 textarea::placeholder{color:var(--dim)}
@@ -208,7 +210,7 @@ textarea::placeholder{color:var(--dim)}
 .flow-rec .btn{padding:3px 10px}.flow-rec .stop{background:var(--bad);border-color:var(--bad);color:var(--onbad)}.flow-rec .stop:hover:not(:disabled){background:var(--bad)}
 .flow-rec .ic{width:26px;height:26px}.flow-rec .ic svg{width:14px;height:14px}
 .flow-note{flex-basis:100%;margin:0;color:var(--bad);font-size:12.5px;overflow-wrap:anywhere}
-.flow-frames{display:flex;gap:8px;flex:none;overflow-x:auto;padding-bottom:4px}
+.flow-frames,.style-previews{display:flex;gap:8px;flex:none;overflow-x:auto;padding-bottom:4px}
 .flow-frame{position:relative;flex:none;width:132px;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--soft)}
 .flow-frame img{display:block;width:100%;height:78px;object-fit:cover;object-position:top}
 .flow-frame span{display:block;padding:3px 24px 3px 6px;font-size:11px;color:var(--dim)}
@@ -220,6 +222,8 @@ textarea::placeholder{color:var(--dim)}
 .sheet pre{flex:1;max-height:none;margin:0}.sheet header{min-height:0;padding:0;border:0;justify-content:space-between}
 .preview-src{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font:12px ui-monospace,monospace;color:var(--link)}
 .preview-note{padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font-size:13px;overflow-wrap:anywhere;max-height:90px;overflow:auto;flex:none}
+.preview-styles{padding:6px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font-size:12px;overflow-wrap:anywhere;max-height:120px;overflow:auto;flex:none}
+.preview-styles strong{font-weight:600}.preview-styles ul{margin:2px 0 0;padding:0;list-style:none;font:12px/1.5 ui-monospace,monospace}
 .preview-src-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .preview-src-actions{display:flex;align-items:center;gap:6px;flex:none}.preview-src .ic{width:24px;height:24px}.preview-src .ic svg{width:15px;height:15px}
 .preview-src .ic:hover{background:var(--line)}.preview-copy-msg{color:var(--dim);font:11.5px system-ui,sans-serif}
@@ -383,7 +387,7 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS, VERIFY_CSS].join('\n') }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, STYLE_EDITOR_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS, VERIFY_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -1242,12 +1246,14 @@ function renderChips() {
     }, 'x');
     const mark = canAnnotate(d) ? button('annotate', 'Annotate screenshot', () => captures.attempt(() => annotate(d)), 'x mark') : null;
     const note = d.context?.pickedElement?.note;
-    return h('div', { className: mark ? 'chip can-mark' : 'chip' },
+    const edits = d.context?.pickedElement?.styleEdits;
+    return h('div', { className: ['chip', mark && 'can-mark', edits?.length && 'styled'].filter(Boolean).join(' ') },
       h('button', { type: 'button', title: note ? `Note: ${note}` : 'See the data sent with this', onclick: () => preview(d) },
         d.thumb ? h('img', { src: d.thumb, alt: '' }) : h('i', { className: 'chip-icon' }, icon('alert')),
         h('span', { textContent: d.name }),
         d.annotations?.length ? h('span', { className: 'marked', textContent: markedAs(d.annotations) }) : null,
-        note ? h('span', { className: 'noted', textContent: 'Note' }) : null),
+        note ? h('span', { className: 'noted', textContent: 'Note' }) : null,
+        edits?.length ? h('span', { className: 'styled-tag', textContent: `Styled (${edits.length})` }) : null),
       mark, remove);
   }));
   renderReplayBar();
@@ -1363,10 +1369,21 @@ function preview(d) {
   const note = h('div', { className: 'preview-note' });
   const data = h('pre', { tabIndex: 0 });
   const frames = h('div', { className: 'flow-frames', role: 'group', 'aria-label': 'Keyframes' });
+  const styles = h('div', { className: 'preview-styles' });
+  // The original and the user's preview of other styles. A single picture can be drawn on, two cannot.
+  const stylePair = d.kind === 'picked element' && d.images?.length === 2 ? h('div', { className: 'style-previews', role: 'group', 'aria-label': 'Style preview' },
+    ...[['Before', d.beforeThumb ?? d.images[0]], ['Styled preview', d.thumb]].map(([text, src], i) => h('div', { className: 'flow-frame' },
+      h('img', { src, alt: text }), h('span', { textContent: text }),
+      i ? button('close', 'Remove preview image', () => {
+        Object.assign(d, { images: [d.images[0]], thumb: d.beforeThumb ?? d.images[0] });
+        renderChips();
+        close();
+        preview(d).focus(); // which has the button for drawing now
+      }) : null))) : null;
   const closeBtn = button('close', 'Close', close);
   const sheet = h('div', { className: 'sheet' },
     h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, closeBtn)),
-    note, bar, frames, data);
+    note, bar, styles, stylePair, frames, data);
   function removeFrame(i) {
     const change = removeFlowKeyframe(d, i);
     if (!change) return;
@@ -1405,6 +1422,9 @@ function preview(d) {
     bar.hidden = !path.textContent;
     note.textContent = d.context?.pickedElement?.note ?? '';
     note.hidden = !note.textContent;
+    const edits = d.context?.pickedElement?.styleEdits ?? [];
+    styles.hidden = !edits.length;
+    styles.replaceChildren(h('strong', { textContent: 'Style changes' }), h('ul', {}, ...edits.map(({ prop, old, next }) => h('li', { textContent: `${prop}: ${old} → ${next}` }))));
     drawFrames();
     data.textContent = JSON.stringify(d.context, null, 2);
   }

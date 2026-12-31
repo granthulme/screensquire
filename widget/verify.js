@@ -50,7 +50,7 @@ export function pickPrimaryTarget(drafts) {
     const before = {
       name,
       beforeImage: (isRedacted ? null : draft.baseImage) ?? draft.images?.[0] ?? null,
-      beforeThumb: (isRedacted ? null : draft.baseThumb) ?? draft.thumb ?? null,
+      beforeThumb: (isRedacted ? null : draft.baseThumb ?? draft.beforeThumb) ?? draft.thumb ?? null,
       ...(isRedacted && { redactions: relativeRedactions(draft) }),
     };
     const view = context?.viewport;
@@ -63,6 +63,7 @@ export function pickPrimaryTarget(drafts) {
         tag: verifyTarget.tag ?? null,
         savedBox: context?.pickedElement?.box ? [...context.pickedElement.box] : null,
         savedViewport: view ? { width: view.width, height: view.height } : null,
+        ...(draft.pageOnly === true && { pageOnly: true }), // drawn from the page, so what it is compared with must be as well
       };
     }
     if (kind === 'screenshot of a selected region' && context?.region) {
@@ -104,7 +105,7 @@ export function signatureHash(sig) {
 }
 export const baselineHashesOf = (seenSignatures) => [...seenSignatures.snapshot()].slice(-MAX_BASELINE_HASHES).map(signatureHash);
 
-const TARGET_FIELDS = ['kind', 'selectorSteps', 'tag', 'savedBox', 'savedViewport', 'region', 'scrollX', 'scrollY', 'viewportWidth', 'viewportHeight', 'redactions', 'beforeImageIndex', 'maskTyped'];
+const TARGET_FIELDS = ['kind', 'selectorSteps', 'tag', 'savedBox', 'savedViewport', 'region', 'scrollX', 'scrollY', 'viewportWidth', 'viewportHeight', 'redactions', 'beforeImageIndex', 'maskTyped', 'pageOnly'];
 // What goes with a message so that its card can be checked after a reload. No images: the hub has those of the message.
 export function extractVerifyMeta(drafts, seenSignatures, { companion = false, watchToken = null } = {}) {
   if (companion) return null;
