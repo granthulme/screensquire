@@ -497,10 +497,11 @@ export function createStyleOverrides() {
   }
 
   function clearAll() {
-    if (disposed) return;
+    if (disposed) return false;
     disposed = true;
+    const hadSheets = sheets.size > 0;
     // An ordinary pick has changed nothing, so there is nothing to compute again.
-    if (sheets.size) withTransitionsSuppressed([], () => {
+    if (hadSheets) withTransitionsSuppressed([], () => {
       for (const el of records.keys()) el.removeAttribute(STYLE_ATTRIBUTE);
       for (const sheet of sheets.values()) sheet.remove();
     });
@@ -508,6 +509,7 @@ export function createStyleOverrides() {
     sheets.clear();
     suspendScrolls = null;
     notifySuspend();
+    return hadSheets;
   }
 
   return {
@@ -567,8 +569,12 @@ export function createAnimationPauser() {
       }
       for (const anim of anims) {
         if (pausedAnims.has(anim) || anim.playState !== 'running' || isWidgetNode(anim.effect?.target)) continue;
-        anim.pause();
-        pausedAnims.add(anim);
+        try {
+          anim.pause();
+          pausedAnims.add(anim);
+        } catch {
+          // an inactive or incompatible timeline cannot be paused
+        }
       }
     }
   }

@@ -376,8 +376,7 @@ export function createCapturesUi({
     for (const pin of pins) pin.styleEdits = overrides.getDeltas(pin.element);
     const styledPins = pins.filter((pin) => pin.styleEdits.length);
     const previews = styledPins.length && !overrides.isSuspended() ? await capturePreviewCrops(styledPins).catch(() => new Map()) : new Map();
-    overrides.clearAll();
-    await settleFrame();
+    if (overrides.clearAll()) await settleFrame();
 
     const results = [];
     const rest = { plain: [], styled: [] };
