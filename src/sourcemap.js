@@ -98,8 +98,9 @@ export function stripEnrichedSources(context) {
   if (Array.isArray(out.triageProblems)) out.triageProblems = out.triageProblems.map((x) => without(x, 'source', 'mappedDetail'));
   if (Array.isArray(out.console)) out.console = out.console.map((x) => without(x, 'source', 'mappedText'));
   if (Array.isArray(out.actions)) out.actions = out.actions.map((x) => without(x, 'source'));
-  if (isObject(out.replay) && Array.isArray(out.replay.timeline)) {
-    out.replay = { ...out.replay, timeline: out.replay.timeline.map((x) => without(x, 'source', 'mappedDetail', 'mappedText', 'correlated')) };
+  for (const key of ['replay', 'flow']) {
+    if (!isObject(out[key]) || !Array.isArray(out[key].timeline)) continue;
+    out[key] = { ...out[key], timeline: out[key].timeline.map((x) => without(x, 'source', 'mappedDetail', 'mappedText', 'correlated')) };
   }
   return out;
 }
@@ -645,10 +646,9 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
     if (Array.isArray(out.console)) {
       for (const x of out.console.filter((e) => e?.level === 'error' && typeof e.text === 'string').slice(-8)) enrichText(x, x.text, RECORDER_CONSOLE_CAP, 'mappedText');
     }
-    if (isObject(out.replay) && Array.isArray(out.replay.timeline)) {
-      const { timeline } = out.replay;
+    const resolveTimeline = (timeline, rawTimeline) => {
       // The latest ones, which are those nearest to the problem.
-      timeline.map((ev, i) => [ev, context.replay.timeline[i]]).filter(([ev, raw]) => ev?.kind === 'action' && raw.source).slice(-MAX_REPLAY_ACTIONS_TO_RESOLVE)
+      timeline.map((ev, i) => [ev, rawTimeline[i]]).filter(([ev, raw]) => ev?.kind === 'action' && raw.source).slice(-MAX_REPLAY_ACTIONS_TO_RESOLVE)
         .forEach(([ev, raw]) => enrich(ev, raw));
       for (const ev of timeline) if (isObject(ev)) takeServerRecord(ev);
       const isStack = (ev) => (ev?.kind === 'console' && ev.level === 'error' && typeof ev.text === 'string') || (['exception', 'rejection'].includes(ev?.kind) && typeof ev.detail === 'string');
@@ -656,6 +656,9 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
         if (ev.kind === 'console') enrichText(ev, ev.text, RECORDER_CONSOLE_CAP, 'mappedText');
         else enrichText(ev, ev.detail, RECORDER_DETAIL_CAP, 'mappedDetail');
       }
+    };
+    for (const key of ['replay', 'flow']) {
+      if (isObject(out[key]) && Array.isArray(out[key].timeline)) resolveTimeline(out[key].timeline, context[key].timeline);
     }
     return out;
   }

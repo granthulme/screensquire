@@ -1,5 +1,5 @@
 // Turns the screen, or the page, into images and clips.
-import { INTERNAL_FETCH } from './context.js';
+import { INTERNAL_FETCH, isSensitiveControl } from './context.js';
 
 let stream = null;
 
@@ -42,14 +42,52 @@ async function frameFromStream() {
 // The default of modern-screenshot.
 const PLACEHOLDER_IMAGE = 'data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
-async function frameFromPage() {
+const NON_TEXT_INPUT_TYPES = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'range', 'color', 'hidden']);
+const TEXT_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+function clearText(el) {
+  const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) if (!texts.currentNode.parentElement?.closest('svg')) texts.currentNode.nodeValue = '';
+}
+// Takes everything typed or editable out of a copy of the page, never out of the page itself. The copy is complete by then: the
+// library has put the values of fields into attributes, and the content of open shadow roots among the ordinary children.
+function maskTypedInClone(tree) {
+  for (const el of tree.querySelectorAll('*')) {
+    if (el.shadowRoot) maskTypedInClone(el.shadowRoot);
+    const tag = el.localName;
+    if (tag === 'input') {
+      if (NON_TEXT_INPUT_TYPES.has((el.getAttribute('type') ?? '').trim().toLowerCase())) continue;
+      el.value = el.defaultValue = '';
+      el.removeAttribute('value');
+    } else if (tag === 'textarea') {
+      el.value = el.defaultValue = el.textContent = '';
+      el.removeAttribute('value');
+    } else if (tag === 'select') {
+      if (!isSensitiveControl(el)) continue;
+      const blank = document.createElement('option');
+      blank.setAttribute('selected', '');
+      el.replaceChildren(blank);
+      el.removeAttribute('value');
+    } else {
+      const editable = el.getAttribute('contenteditable');
+      const isEditor = editable !== null && editable.trim().toLowerCase() !== 'false';
+      if (isEditor || TEXT_ROLES.has((el.getAttribute('role') ?? '').trim().toLowerCase())) clearText(el);
+    }
+  }
+}
+
+const TRANSPARENT = 'rgba(0, 0, 0, 0)';
+// What browsers fill the window with, also below a short page. The frames of a flow become JPEGs, in which anything left
+// transparent would be black.
+const windowColor = () => [document.documentElement, document.body].map((el) => getComputedStyle(el).backgroundColor).find((color) => color !== TRANSPARENT) ?? '#fff';
+
+async function frameFromPage({ maskTyped = false } = {}) {
   const { domToCanvas } = await import('./modern-screenshot.js');
   return domToCanvas(document.documentElement, {
     width: innerWidth,
     height: innerHeight,
     scale: devicePixelRatio,
     timeout: 8000,
-    backgroundColor: getComputedStyle(document.body).backgroundColor === 'rgba(0, 0, 0, 0)' ? '#fff' : undefined,
+    backgroundColor: maskTyped ? windowColor() : getComputedStyle(document.body).backgroundColor === TRANSPARENT ? '#fff' : undefined,
     style: { transform: `translate(${-scrollX}px, ${-scrollY}px)`, transformOrigin: '0 0' },
     filter: (n) => n.dataset?.screensquire === undefined,
     // Without this, every scrolled pane is drawn from its top. The window's own scroll is in `transform` above, so the shift
@@ -58,6 +96,7 @@ async function frameFromPage() {
     onCloneNode: (clone) => {
       const body = [...clone.children].find((n) => n.localName === 'body');
       if (body) body.style.transform = getComputedStyle(document.body).transform;
+      if (maskTyped) maskTypedInClone(clone);
     },
     // The library's own requests are not the app's. Its createContext() spreads our options last, so this object replaces
     // its whole `fetch` default: every field is restated here, and only the marker is new.
@@ -77,9 +116,9 @@ function toCanvas(source, width, height) {
   return canvas;
 }
 
-// `pageOnly` draws the page even while something is shared.
-export async function grab({ hide, pageOnly = false }) {
-  if (pageOnly || !isSharing()) return { canvas: await frameFromPage(), matchesPage: true };
+// `pageOnly` draws the page even while something is shared. `maskTyped` leaves out what was typed, which only a drawing can.
+export async function grab({ hide, pageOnly = false, maskTyped = false }) {
+  if (pageOnly || maskTyped || !isSharing()) return { canvas: await frameFromPage({ maskTyped }), matchesPage: true };
   const restore = hide();
   try {
     await settle();

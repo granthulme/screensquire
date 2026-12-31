@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { sanitizeVerifyMeta } from '../src/chat.js';
 import { loadConfig } from '../src/config.js';
 import { startHub } from '../src/hub.js';
 import { MAX_ATTACH_GROUPS, createProblemStore, problemSignature } from '../widget/triage.js';
@@ -63,6 +64,25 @@ test('clips, pasted images and parts of a shared monitor are no target', () => {
   ];
   for (const draft of others) assert.equal(pickPrimaryTarget([draft]), null, draft.kind);
   assert.equal(pickPrimaryTarget([screen, ...others]).name, 'Screen');
+});
+
+test('a recorded flow is a target while its last frame is that of the stop, and masked captures stay masked', () => {
+  const flow = { kind: 'recorded flow', name: 'Flow · 2 steps', images: ['start', 'step', 'stop'], thumb: 'stop-thumb', stopImageIndex: 2, context: { viewport } };
+  const target = { kind: 'screenshot', name: 'Flow · 2 steps', beforeImage: 'stop', beforeThumb: 'stop-thumb', beforeImageIndex: 2, maskTyped: true };
+  assert.deepEqual(pickPrimaryTarget([screen, flow]), target);
+  for (const stopImageIndex of [-1, 1, undefined]) {
+    assert.equal(pickPrimaryTarget([screen, { ...flow, stopImageIndex }]).name, 'Screen');
+    assert.equal(pickPrimaryTarget([{ ...flow, stopImageIndex }]), null);
+  }
+  assert.equal(pickPrimaryTarget([{ ...screen, maskTyped: true }]).maskTyped, true);
+  assert.equal('maskTyped' in pickPrimaryTarget([screen]), false);
+
+  const meta = extractVerifyMeta([flow], createSeenSignatureTracker());
+  assert.deepEqual([meta.target.beforeImageIndex, meta.target.maskTyped, 'beforeImage' in meta.target], [2, true, false]);
+  const saved = (change = {}) => sanitizeVerifyMeta({ target: { ...meta.target, ...change } }, [{ id: 'c', images: [1, 2, 3].map((n) => ({ file: `x/c/image-${n}.jpg` })), context: {} }]).target;
+  assert.deepEqual(saved(), { kind: 'screenshot', name: 'Flow · 2 steps', annotated: false, maskTyped: true, beforeCaptureId: 'c', beforeImageFile: 'image-3.jpg' });
+  for (const beforeImageIndex of [-1, 3, 0.5, 'x', undefined]) assert.equal(saved({ beforeImageIndex }).beforeImageFile, 'image-1.jpg');
+  assert.equal(saved({ maskTyped: 'yes' }), null);
 });
 
 // ---------- finding an element again ----------

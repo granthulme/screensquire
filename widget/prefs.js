@@ -4,6 +4,7 @@ export const ACTIONS = {
   region: 'Region screenshot',
   pick: 'Pick element',
   clip: 'Start or stop a clip',
+  flow: 'Start or stop flow recording',
   replay: 'Save instant replay',
   dictate: 'Start or stop voice dictation',
   chat: 'Open or close the chat',
@@ -18,7 +19,7 @@ export const DEFAULT_PREFS = {
   theme: 'system',
   send: 'Enter',
   newline: 'Shift+Enter',
-  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE',clip: 'Alt+Shift+KeyC', replay: 'Alt+Shift+KeyY', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
+  keys: { screen: 'Alt+Shift+KeyS', region: 'Alt+Shift+KeyR', pick: 'Alt+Shift+KeyE', clip: 'Alt+Shift+KeyC', flow: 'Alt+Shift+KeyF', replay: 'Alt+Shift+KeyY', dictate: 'Alt+Shift+KeyD', chat: 'Alt+Shift+KeyK' },
   cleanupModels: {},
   panel: { mode: 'floating', width: 390, height: 600, dockWidth: 440 },
   errorBadge: true, // the badge on the button and the list of runtime problems
@@ -82,6 +83,7 @@ export const MCP_TOOLS = [
   { id: 'interact_element', tier: 'write', label: 'Interact with elements', description: 'Click, focus, type, select, or press keys on app elements (never ScreenSquire UI)' },
   { id: 'navigate_page', tier: 'write', label: 'Navigate page', description: 'Go to a same-origin URL, reload, or move back/forward in same-origin history' },
   { id: 'scroll_page', tier: 'write', label: 'Scroll page or container', description: 'Scroll the window or a scrollable container to an offset or edge' },
+  { id: 'replay_flow', tier: 'write', label: 'Replay recorded flow', description: 'Run a bounded sequence of UI interactions and same-origin navigations while reporting new runtime errors' },
 ];
 export const MCP_TOOL_IDS = MCP_TOOLS.map((t) => t.id);
 export const READ_ONLY_MCP_TOOLS = MCP_TOOLS.filter((t) => t.tier === 'read').map((t) => t.id);

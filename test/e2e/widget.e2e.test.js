@@ -3040,6 +3040,466 @@ check('a turn with a replay can be compared afterwards', async (t) => {
   await closeCompare(page);
 });
 
+// ---------- recording a flow ----------
+const flowBar = (page) => page.locator('.flow-rec');
+const flowButton = (page, name) => flowBar(page).getByRole('button', { name, exact: true });
+const flowStatus = (page) => page.locator('.flow-status').textContent();
+const flowHas = (page, text) => eventually(async () => (await flowStatus(page)).includes(text), `the pill says "${text}"`);
+async function startFlow(page) {
+  await tool(page, 'Flow').click();
+  await flowBar(page).waitFor();
+  await flowHas(page, '1 frame');
+}
+async function stopFlow(page) {
+  await flowButton(page, 'Stop').click();
+  await page.locator('.chip', { hasText: 'Flow' }).waitFor();
+}
+const flowEnded = async (page) => {
+  await flowBar(page).waitFor({ state: 'hidden' });
+  await page.locator('.panel').waitFor();
+};
+const removeAttachment = (page) => page.getByRole('button', { name: 'Remove attachment' }).first().click();
+// Sends the attached flow and returns what the hub saved for it.
+async function sendFlow(page) {
+  const old = new Set(captureDirs());
+  await page.locator('button.send').click();
+  await page.locator('button.send[aria-label=Send]').waitFor();
+  const fresh = captureDirs().filter((d) => !old.has(d));
+  assert.equal(fresh.length, 1, 'one capture is saved');
+  const dir = path.join(tmp, '.screensquire/captures', fresh[0]);
+  const raw = readFileSync(path.join(dir, 'context.json'), 'utf8');
+  const numberOf = (name) => Number.parseInt(name.slice('image-'.length), 10);
+  const files = readdirSync(dir).filter((name) => name.startsWith('image-')).sort((a, b) => numberOf(a) - numberOf(b));
+  return { raw, context: JSON.parse(raw), images: files.map((name) => `data:image/jpeg;base64,${readFileSync(path.join(dir, name)).toString('base64')}`) };
+}
+// The biggest difference between two pictures, in any color of any pixel. 255 when their sizes differ.
+const pictureDiff = (page, ...urls) => page.evaluate(async (all) => {
+  const [a, b] = await Promise.all(all.map(async (url) => {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    return ctx.getImageData(0, 0, c.width, c.height);
+  }));
+  if (a.width !== b.width || a.height !== b.height) return 255;
+  return a.data.reduce((most, v, i) => Math.max(most, Math.abs(v - b.data[i])), 0);
+}, urls);
+// A page on which taking a picture, or collecting its data, can be made to fail.
+const breakable = () => {
+  navigator.mediaDevices.getDisplayMedia = () => Promise.reject(new DOMException('Declined', 'NotAllowedError'));
+  const style = window.getComputedStyle.bind(window);
+  window.getComputedStyle = (el, ...rest) => {
+    if (window.__breakPicture && el === document.body) throw new Error('No picture');
+    return style(el, ...rest);
+  };
+  const media = window.matchMedia.bind(window);
+  window.matchMedia = (query) => {
+    if (window.__breakData) throw new Error('No data');
+    return media(query);
+  };
+};
+const setFlag = (page, name, on = true) => page.evaluate(([key, value]) => (window[key] = value), [name, on]);
+const pageErrors = (page) => {
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  return errors;
+};
+
+const TYPED = 'TypedSentinel42';
+const FIELD_IDS = ['f-text', 'f-mail', 'f-pass', 'f-area'];
+const EDITOR_IDS = ['f-edit', 'f-role'];
+// Fields of every kind, all empty and of a fixed size.
+async function addFields(page) {
+  await addToPage(page, `
+    <style>.f{display:block;box-sizing:border-box;width:400px;height:36px;margin:4px 0;font:24px monospace;overflow:hidden;border:1px solid #999;background:#fff}</style>
+    <input class="f" id="f-text" placeholder="Name"><input class="f" id="f-mail" type="email"><input class="f" id="f-pass" type="password">
+    <textarea class="f" id="f-area"></textarea><div class="f" id="f-edit" contenteditable="true"></div>
+    <div class="f" id="f-role" role="textbox" tabindex="0"></div><div class="f" id="f-host"></div>`);
+  await page.evaluate(() => {
+    const inner = document.createElement('input');
+    inner.style.cssText = 'width:380px;font:20px monospace';
+    document.querySelector('#f-host').attachShadow({ mode: 'open' }).append(inner);
+    // What React leaves on the page for <NameField value={...}>.
+    const el = document.querySelector('#f-text');
+    window.__owner = { type: function NameField() {}, stateNode: null, return: null, child: null, sibling: null, memoizedProps: { value: '', hint: 'Full name' } };
+    el.__reactFiber$e2e = window.__owner.child = { type: 'input', stateNode: el, return: window.__owner, child: null, sibling: null, memoizedProps: {} };
+  });
+}
+const fillFields = (page, text) => page.evaluate(([value, fields, editors]) => {
+  for (const id of fields) document.getElementById(id).value = value;
+  for (const id of editors) document.getElementById(id).textContent = value;
+  document.querySelector('#f-host').shadowRoot.querySelector('input').value = value;
+  window.__owner.memoizedProps.value = value;
+}, [text, FIELD_IDS, EDITOR_IDS]);
+const readFields = (page) => page.evaluate(([fields, editors]) => [
+  ...fields.map((id) => document.getElementById(id).value),
+  ...editors.map((id) => document.getElementById(id).textContent),
+  document.querySelector('#f-host').shadowRoot.querySelector('input').value,
+], [FIELD_IDS, EDITOR_IDS]);
+
+test('nothing typed is in the pictures or the data of a flow, and the page keeps it', { skip }, async (t) => {
+  const page = await open(t);
+  await addFields(page);
+  const record = async () => {
+    await startFlow(page);
+    await stopFlow(page);
+    return sendFlow(page);
+  };
+  const empty = await record();
+  await fillFields(page, TYPED);
+  const filled = await record();
+  assert.deepEqual(await readFields(page), Array(7).fill(TYPED), 'the page is left alone');
+  assert.deepEqual([empty.images.length, filled.images.length], [2, 2]);
+  for (const i of [0, 1]) assert.equal(await pictureDiff(page, empty.images[i], filled.images[i]), 0, `picture ${i + 1}`);
+  assert.equal(filled.raw.includes(TYPED), false);
+  const field = filled.context.elements.find((e) => e.components?.includes('NameField'));
+  assert.ok(field?.selector, 'selectors and component names are still there');
+  assert.ok(filled.context.elements.every((e) => !('props' in e)));
+
+  // An ordinary screenshot is as it always was, which also shows that the comparison above can tell the two apart.
+  await tool(page, 'Screen').click();
+  await page.locator('.chip').waitFor();
+  const [plain] = await previews(page);
+  assert.equal(plain.elements.find((e) => e.components?.includes('NameField')).props.hint, 'Full name');
+  const [open_, masked] = await page.evaluate(async () => {
+    const { grab } = await import('/__screensquire/capture.js');
+    const url = async (maskTyped) => (await grab({ hide: () => () => {}, pageOnly: true, maskTyped })).canvas.toDataURL();
+    return [await url(false), await url(true)];
+  });
+  assert.ok((await pictureDiff(page, open_, masked)) > 100, 'without masking the text would show');
+});
+
+test('a flow is recorded step by step, with a picture of each and one for each problem', { skip }, async (t) => {
+  const page = await open(t);
+  const errors = pageErrors(page);
+  await page.locator('#off').evaluate((el) => (el.disabled = false));
+  await addToPage(page, '<label for="who">Who</label><input id="who" name="who">');
+  await startFlow(page);
+  assert.match(await flowStatus(page), /^Flow · 0 steps · 1 frame · 0:0\d$/);
+  assert.equal(await page.locator('.panel').isVisible(), false);
+  assert.equal(await page.locator('.fab').isVisible(), false);
+
+  await page.locator('#off').click();
+  await flowHas(page, '1 step · 2 frames');
+  await page.locator('#who').fill(TYPED);
+  await page.locator('#who').blur();
+  await flowHas(page, '2 steps · 3 frames');
+  await post(page, '/api/refuse', { email: TYPED });
+  await flowHas(page, '4 frames · 1 error ·');
+  for (let i = 0; i < 3; i++) await post(page, '/api/refuse', { email: TYPED });
+  await flowHas(page, '4 errors');
+  await pause(page, 1300); // longer than a frame can be put off
+  await flowHas(page, '4 frames');
+  await post(page, '/graphql', order());
+  await flowHas(page, '5 frames · 5 errors');
+  await flowButton(page, 'Mark').click();
+  await flowHas(page, '6 frames');
+
+  for (const key of ['KeyS', 'KeyR', 'KeyE', 'KeyC', 'KeyY']) {
+    await page.keyboard.press(`Alt+Shift+${key}`);
+    await page.locator('.flow-note', { hasText: 'Stop or discard the active flow recording first.' }).waitFor();
+    await page.locator('.flow-note').evaluate((el) => el.remove());
+  }
+  await page.keyboard.press('Alt+Shift+KeyK');
+  assert.equal(await page.locator('.panel').isVisible(), false, 'the chat stays closed');
+  assert.equal(await page.locator('.pick, .el-picker-shield').count(), 0);
+
+  await stopFlow(page);
+  await flowEnded(page);
+  assert.deepEqual(await chipNames(page), ['Flow · 2 steps']);
+  assert.match(await page.locator('.replay-sum').textContent(), /^2 actions · 7 keyframes · 5 requests \(.*1 API error/);
+  assert.equal(await replayBar(page).locator('.seg').isVisible(), false);
+  assert.equal(await replayButton(page, 'Reproduce via MCP').isVisible(), false, 'agents may only read');
+  await replayButton(page, 'Fix issue').click();
+  const fix = await message(page).inputValue();
+  assert.match(fix, /attached recorded flow/);
+  await replayButton(page, 'Write regression test').click();
+  const regression = await message(page).inputValue();
+  assert.match(regression, /regression test/);
+  assert.equal(regression.includes(fix), false);
+
+  const { raw, context, images } = await sendFlow(page);
+  const { keyframes, timeline, counts } = context.flow;
+  assert.deepEqual(keyframes.map((k) => k.trigger), ['start', 'action', 'action', 'error', 'error', 'manual', 'stop']);
+  assert.deepEqual(keyframes.map((k) => k.imageIndex), images.map((_, i) => i));
+  assert.deepEqual([counts.actions, counts.requests, counts.apiErrors], [2, 5, 1]);
+  // Those that were asked for belong to what came last before them.
+  const linked = keyframes.slice(1);
+  assert.deepEqual(linked.map((k) => timeline[k.eventIndex].kind), ['action', 'action', 'network', 'network', 'network', 'network']);
+  for (const k of linked) assert.equal(timeline[k.eventIndex].keyframeIndex, linked.findLast((other) => other.eventIndex === k.eventIndex).imageIndex);
+  assert.equal(raw.includes(TYPED), false);
+  const answer = page.locator('.agent', { hasText: 'Recorded flow (' }).last();
+  await answer.waitFor();
+  assert.ok((await answer.textContent()).includes('Keyframes:'));
+  assert.equal(await replayBar(page).isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
+test('a flow and a clip exclude each other, and a discarded flow leaves nothing behind', { skip }, async (t) => {
+  const page = await open(t, { init: shareMonitor });
+  await tool(page, 'Clip').click();
+  await page.locator('.rec').waitFor();
+  await page.keyboard.press('Alt+Shift+KeyF');
+  await page.locator('.error', { hasText: 'Stop the active clip before recording a flow.' }).waitFor({ state: 'attached' });
+  assert.equal(await flowBar(page).isVisible(), false);
+  await page.locator('.rec').click();
+  await page.locator('.chip').waitFor();
+  await removeAttachment(page);
+
+  await setFlag(page, '__monitorGrabCount', 0);
+  await startFlow(page);
+  await page.locator('#target').click();
+  await flowHas(page, '1 step');
+  await flowButton(page, 'Discard flow recording').click();
+  await flowEnded(page);
+  await pause(page, 600);
+  assert.equal(await page.locator('.chip').count(), 0);
+
+  await page.keyboard.press('Alt+Shift+KeyF');
+  await flowHas(page, 'Flow · 0 steps · 1 frame');
+  await page.keyboard.press('Alt+Shift+KeyF');
+  await page.locator('.chip', { hasText: 'Flow' }).waitFor();
+  assert.equal(await page.evaluate(() => window.__monitorGrabCount), 0, 'drawn from the page, even while something is shared');
+});
+
+test('a page that cannot be drawn is no problem of the app, and is not tried again and again', { skip }, async (t) => {
+  const page = await open(t, { init: breakable });
+  const errors = pageErrors(page);
+  await setFlag(page, '__breakPicture');
+  await tool(page, 'Flow').click();
+  await flowBar(page).waitFor();
+  await page.locator('#target').click();
+  await flowButton(page, 'Mark').click();
+  await page.locator('.flow-note', { hasText: 'Could not capture keyframe.' }).waitFor();
+  await pause(page, 1300);
+  assert.match(await flowStatus(page), /^Flow · 1 step · 0 frames · \d:\d\d$/);
+  await flowButton(page, 'Stop').click();
+  await page.locator('.error', { hasText: 'Could not capture any keyframes for this flow.' }).waitFor();
+  await flowEnded(page);
+  assert.equal(await page.locator('.chip').count(), 0);
+  assert.equal(await badgeText(page), '');
+  assert.deepEqual(errors, []);
+  await setFlag(page, '__breakPicture', false);
+  await startFlow(page);
+  await stopFlow(page);
+});
+
+test('a flow is attached even when its last picture or the data of the page cannot be had', { skip }, async (t) => {
+  const page = await open(t, { init: breakable });
+  const errors = pageErrors(page);
+  await startFlow(page);
+  await page.locator('#target').click();
+  await flowHas(page, '2 frames');
+  await setFlag(page, '__breakPicture');
+  await stopFlow(page);
+  await page.locator('.error', { hasText: 'The last keyframe could not be captured' }).waitFor();
+  assert.deepEqual((await previews(page))[0].flow.keyframes.map((k) => k.trigger), ['start', 'action']);
+  await setFlag(page, '__breakPicture', false);
+  // The one picture left is of an earlier screen, so what is redacted on it cannot be found on the page.
+  await page.locator('.chip > button').first().click();
+  await page.getByRole('button', { name: 'Remove keyframe #2' }).click();
+  await closeSettings(page);
+  await annotateChip(page);
+  await editorButton(page, 'Redact').click();
+  await dragOnImage(page, [0.1, 0.1], [0.3, 0.3]);
+  await finishEditor(page);
+  await page.locator('.replay-sum', { hasText: 'Timeline removed by redaction' }).waitFor();
+  await removeAttachment(page);
+
+  await startFlow(page);
+  await setFlag(page, '__breakData');
+  await stopFlow(page);
+  await flowEnded(page);
+  const [bare] = await previews(page);
+  assert.deepEqual(Object.keys(bare).sort(), ['capturedAt', 'flow', 'title', 'url']);
+  assert.equal(bare.flow.keyframes.length, 2);
+  await setFlag(page, '__breakData', false);
+  await removeAttachment(page);
+  await startFlow(page);
+  await stopFlow(page);
+  assert.deepEqual(errors, []);
+});
+
+test('a flow can be discarded while it is saved', { skip }, async (t) => {
+  const page = await open(t);
+  await startFlow(page);
+  // The last picture has to wait for an image of the page.
+  let release;
+  const held = new Promise((r) => (release = r));
+  let asked = false;
+  await page.route('**/same-origin.png?held', async (route) => {
+    if (route.request().resourceType() === 'fetch') {
+      asked = true;
+      await held;
+    }
+    await route.continue().catch(() => {});
+  });
+  await page.evaluate(() => new Promise((r) => {
+    const img = document.createElement('img');
+    img.id = 'held';
+    img.onload = r;
+    img.src = '/same-origin.png?held';
+    document.body.append(img);
+  }));
+  await flowButton(page, 'Stop').click();
+  await flowHas(page, 'Saving…');
+  await eventually(() => asked, 'the last picture is being taken');
+  assert.equal(await flowButton(page, 'Mark').isDisabled(), true);
+  assert.equal(await flowButton(page, 'Stop').isDisabled(), true);
+  await flowButton(page, 'Discard flow recording').click();
+  await flowEnded(page);
+  await page.locator('#held').evaluate((el) => el.remove());
+  await startFlow(page); // before the old one is through
+  release();
+  await pause(page, 500);
+  assert.equal(await flowBar(page).isVisible(), true, 'the old one does not end the new one');
+  await stopFlow(page);
+  assert.equal(await page.locator('.chip').count(), 1);
+});
+
+test('a flow for which there is no room waits until there is, also in another chat', { skip }, async (t) => {
+  const page = await open(t);
+  const fromApp = async () => {
+    const res = await fetch(`${origin}/__screensquire/api/capture`, {
+      method: 'POST', headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ image: `data:image/png;base64,${solidPng.toString('base64')}` }),
+    });
+    assert.equal(res.status, 200);
+  };
+  const attached = (n) => eventually(async () => (await page.locator('.chip').count()) === n, `${n} attachments`);
+  for (let i = 0; i < 9; i++) await fromApp();
+  await attached(9);
+  await startFlow(page);
+  await page.locator('#target').click();
+  await flowHas(page, '1 step · 2 frames');
+  await fromApp();
+  await attached(10);
+  assert.equal(await page.locator('.panel').isVisible(), false, 'the chat does not open over the page');
+  await flowButton(page, 'Stop').click();
+  const pending = page.locator('.pending-flow-bar');
+  await pending.waitFor();
+  await page.locator('.error', { hasText: 'Attachments are full (10/10).' }).waitFor();
+  assert.match(await pending.textContent(), /^1 action · 3 keyframes/);
+  await tool(page, 'Flow').click();
+  await page.locator('.error', { hasText: 'A stopped flow recording is waiting to be attached.' }).waitFor();
+  assert.equal(await flowBar(page).isVisible(), false);
+
+  const header = await page.locator('.chat > header').evaluate((el) => ({ height: el.offsetHeight, content: el.scrollHeight }));
+  assert.ok(header.content <= header.height, `everything in the header can be reached: ${JSON.stringify(header)}`);
+  await page.getByRole('button', { name: 'New chat', exact: true }).click();
+  await pause(page, 300);
+  await pending.getByRole('button', { name: 'Attach recorded flow' }).click();
+  assert.equal(await pending.isVisible(), true, 'still no room');
+  await removeAttachment(page);
+  await pending.getByRole('button', { name: 'Attach recorded flow' }).click();
+  await pending.waitFor({ state: 'hidden' });
+  await attached(10);
+  assert.equal((await chipNames(page)).at(-1), 'Flow · 1 step');
+});
+
+test('the pictures of a flow are shown and can be taken out, but not the last one', { skip }, async (t) => {
+  const page = await open(t);
+  await startFlow(page);
+  await page.locator('#target').click();
+  await flowHas(page, '2 frames');
+  await stopFlow(page);
+  await page.locator('.chip > button').first().click();
+  const frames = page.locator('.flow-frame');
+  const captions = async () => (await frames.locator('span').allTextContents()).map((s) => s.replace(/\+\d+\.\ds/, '+Ns'));
+  const context = async () => JSON.parse(await page.locator('.sheet pre').textContent());
+  const focused = () => page.evaluate(() => document.querySelector('[data-screensquire]').shadowRoot.activeElement?.getAttribute('aria-label'));
+  const removeFrame = (n) => page.getByRole('button', { name: `Remove keyframe #${n}`, exact: true });
+  assert.deepEqual(await captions(), ['#1 · +Ns · start', '#2 · +Ns · action', '#3 · +Ns · stop']);
+  await eventually(() => frames.locator('img').evaluateAll((all) => all.every((img) => img.naturalWidth > 0)), 'the thumbnails are shown');
+
+  await removeFrame(2).click();
+  assert.deepEqual(await captions(), ['#1 · +Ns · start', '#2 · +Ns · stop']);
+  assert.equal(await focused(), 'Remove keyframe #2');
+  const { flow } = await context();
+  assert.deepEqual([flow.counts.keyframes, flow.keyframes.map((k) => k.imageIndex)], [2, [0, 1]]);
+  assert.deepEqual(flow.timeline.map((e) => e.keyframeIndex), [1], 'the click now belongs to the picture of the stop');
+
+  await removeFrame(1).click();
+  assert.deepEqual(await captions(), ['#1 · +Ns · stop']);
+  assert.equal(await removeFrame(1).isDisabled(), true);
+  assert.equal(await focused(), 'Close');
+  assert.equal((await context()).flow.counts.keyframes, 1);
+  await closeSettings(page);
+  assert.equal(await page.locator('.chip').getByRole('button', { name: 'Annotate screenshot' }).count(), 1);
+  assert.equal((await sendFlow(page)).images.length, 1);
+});
+
+test('repeating a flow through MCP is offered as soon as agents may do it', { skip }, async (t) => {
+  const page = await open(t);
+  t.after(() => rmSync(path.join(path.dirname(prefsFile), 'mcp.json'), { force: true }));
+  const setMode = async (mode) => {
+    await openSettings(page);
+    await page.locator(`.settings button[data-id=mcp-mode-${mode}]`).click();
+    await page.locator(`.settings button[data-id=mcp-mode-${mode}][aria-pressed=true]`).waitFor();
+    await closeSettings(page);
+  };
+  await startFlow(page);
+  await stopFlow(page);
+  const offer = replayButton(page, 'Reproduce via MCP');
+  assert.equal(await offer.isVisible(), false);
+  await setMode('full');
+  await offer.waitFor();
+  await offer.click();
+  const prompt = await message(page).inputValue();
+  for (const part of [/recorded flow/, /replay_flow/, /sensitive/]) assert.match(prompt, part);
+  await setMode('read-only');
+  await offer.waitFor({ state: 'hidden' });
+});
+
+for (const colorScheme of ['dark', 'light']) {
+  test(`the toolbar, the recording pill and the bar of a flow fit a phone in the ${colorScheme} theme`, { skip }, async (t) => {
+    const page = await open(t, { colorScheme, viewport: { width: 390, height: 760 } });
+    const fits = async (locator) => {
+      const box = await locator.evaluate((el) => {
+        const { left, right } = el.getBoundingClientRect();
+        return { inner: el.clientWidth, content: el.scrollWidth, left, right };
+      });
+      assert.ok(box.content <= box.inner && box.left >= 0 && box.right <= 390, JSON.stringify(box));
+    };
+    await fits(page.locator('footer > .bar'));
+    await startFlow(page);
+    await logErrors(page, 'Flow boom');
+    await flowHas(page, '1 error');
+    await fits(flowBar(page));
+    await stopFlow(page);
+    await fits(replayBar(page));
+  });
+}
+
+check('a turn with a flow is compared without what was typed, turn after turn', async (t) => {
+  const page = await open(t, { site: await gitSite(t) });
+  await addFields(page);
+  await fillFields(page, TYPED);
+  await startFlow(page);
+  await page.locator('#target').click();
+  await stopFlow(page);
+  let card = await sendEdit(page);
+  for (const turn of ['first', 'second']) {
+    await openCompare(page, card);
+    const urls = await page.locator('.compare-side img').evaluateAll((all) => all.map((img) => img.src));
+    assert.equal(urls.length, 2);
+    const diff = await pictureDiff(page, ...urls);
+    assert.ok(diff < 60, `${turn}: the pictures differ by ${diff}`); // one of them is a JPEG
+    await closeCompare(page);
+    if (turn === 'second') return;
+    await cardButton(card, 'Recapture').click();
+    await page.locator('.chip').waitFor();
+    const [again] = await previews(page);
+    assert.ok(again.elements.length > 0 && again.elements.every((e) => !('props' in e)));
+    assert.equal(JSON.stringify(again).includes(TYPED), false);
+    card = await sendEdit(page);
+  }
+});
+
 describe('checking what a turn did', { skip, concurrency: 4 }, () => {
   for (const [name, run] of checks) test(name, run);
 });

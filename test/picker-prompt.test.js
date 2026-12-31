@@ -124,6 +124,52 @@ test('a long replay shows its last 30 events under their own numbers, and no lin
   for (const replay of [{ timeline: [null, 5, {}] }, { timeline: [], counts: null }]) assert.match(summarise({ replay }), /^Instant replay/);
 });
 
+test('a recorded flow is told with its keyframes, inside the data of the app', () => {
+  const timeline = [
+    { kind: 'action', offsetMs: 1400, type: 'click', target: '#x', locator: { tag: 'button', name: 'Pay' }, keyframeIndex: 1 },
+    { kind: 'network', offsetMs: 3000, method: 'POST', url: '/pay', status: 500, afterActionIndex: 0, repeatCount: 7, keyframeIndex: 2 },
+    { kind: 'console', offsetMs: 3100, level: 'error', text: 'Boom', mappedText: { evil: 1 } },
+    { kind: 'exception', offsetMs: 3200, detail: 'x', mappedDetail: 5 },
+    null,
+  ];
+  const keyframes = [{ offsetMs: 0, trigger: 'start' }, { offsetMs: 1500, trigger: 'action', eventIndex: 0 }, { offsetMs: 3100, trigger: 'error', eventIndex: 1 }, { offsetMs: 5000, trigger: 'stop' }];
+  const context = {
+    flow: { mode: 'recorded', durationMs: 5000, counts: { actions: 1, keyframes: 4, requests: 1, consoleErrors: 2 }, keyframes, timeline },
+    console: [{ level: 'error', text: 'Twice' }], network: [{ method: 'GET', url: '/twice', status: 500 }], actions: [{ type: 'click', target: 'twice' }],
+  };
+  assert.deepEqual(summarise(context).split('\n'), [
+    'Recorded flow (5.0s, 1 actions, 4 keyframes, 1 requests, 2 console errors):',
+    'Typed and editable text is masked in these frames; a blank field does not mean it was empty.',
+    'Keyframes: Frame 1 [+0.0s] start; Frame 2 [+1.5s] action (#0); Frame 3 [+3.1s] error (#1); Frame 4 [+5.0s] stop',
+    '- #0 [+1.4s] click button "Pay" [Frame 2]',
+    '- #1 [+3.0s] POST /pay -> 500 (7x) [Frame 3] (after #0)',
+    '- #2 [+3.1s] [error] Boom',
+    '- #3 [+3.2s] [exception] ',
+  ]);
+  const { text } = buildPrompt({ text: 'x', first: false, captures: [{ kind: 'recorded flow', images: [], contextFile: 'c.json', context }] })[0];
+  assert.match(text, /<(app-data-[0-9a-f]+)>\n[^]*Recorded flow \([^]*\n<\/\1>$/);
+  for (const flow of [{ timeline: [null, 5, {}] }, { timeline: [], counts: null, keyframes: [null, 5] }]) assert.match(summarise({ flow }), /^Recorded flow/);
+});
+
+test('a long recorded flow shows the steps of the user first', () => {
+  const action = (i) => ({ kind: 'action', offsetMs: i, type: 'click', target: `step${i}.` });
+  const steps = (text) => (text.match(/click step\d+\./g) ?? []).length;
+  const ok = Array.from({ length: 150 }, (_, i) => ({ kind: 'network', offsetMs: i, method: 'GET', url: '/poll', status: 200, afterActionIndex: 4 }));
+  const quiet = summarise({ flow: { counts: {}, timeline: [...Array.from({ length: 5 }, (_, i) => action(i)), ...ok] } });
+  assert.equal(steps(quiet), 5);
+  assert.match(quiet, /\(showing 30 of 155 events, prioritizing actions, errors & keyframes; full timeline in context\.json\)/);
+
+  const mixed = Array.from({ length: 205 }, (_, i) => (i % 8 === 0 && i < 200 ? action(i) : { kind: 'network', offsetMs: i, method: 'GET', url: '/poll', status: 503 }));
+  mixed[101].keyframeIndex = 0;
+  const flow = { counts: {}, timeline: mixed };
+  const before = structuredClone(flow);
+  const busy = summarise({ flow });
+  assert.deepEqual(flow, before, 'the context is left alone');
+  assert.equal(steps(busy), 25);
+  assert.match(busy, /- #101 .*\[Frame 1\]\n/);
+  assert.match(busy, /- #204 .* \(180x\)/);
+});
+
 test('annotations are announced as marks of the user, and only while there are any', () => {
   const said = (tools) => summarise({ annotations: { count: Object.values(tools).reduce((a, b) => a + b, 0), tools } });
   assert.equal(said({ box: 1, arrow: 1 }), 'Annotations: The user drew 1 box and 1 arrow on this image to point things out; these marks are not part of the app.');

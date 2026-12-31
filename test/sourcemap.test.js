@@ -537,7 +537,14 @@ test('a replay carries only what the hub has resolved, for the latest actions an
 
   const covered = resolveContext({ ...context, annotations: { tools: { redact: 1 } } }, { lookupServerError }).replay.timeline[30];
   assert.deepEqual(covered, { kind: 'server', hubInstanceId: 'h', serverId: 1, summary: 'page', detail: 'page', source: auth.source, latestAt: 't9' });
-  for (const replay of [null, 5, [], { timeline: 'x' }]) assert.deepEqual(resolveContext({ replay }), { replay });
+  for (const replay of [null, 5, [], { timeline: 'x' }]) assert.deepEqual(resolveContext({ replay, flow: replay }), { replay, flow: replay });
+
+  // A recorded flow is treated just the same.
+  const { replay, ...rest } = context;
+  const recorded = { ...rest, flow: { mode: 'recorded', keyframes: [], timeline: replay.timeline } };
+  assert.doesNotMatch(JSON.stringify(stripEnrichedSources(recorded)), /alice|made up|"source"/);
+  assert.deepEqual(resolveContext(recorded, { lookupServerError }).flow, { mode: 'recorded', keyframes: [], timeline });
+  assert.deepEqual(resolveContext({ ...recorded, annotations: { tools: { redact: 1 } } }, { lookupServerError }).flow.timeline[30], covered);
 });
 
 test('malformed input is ignored entry by entry', () => {

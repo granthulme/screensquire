@@ -1,12 +1,16 @@
-// Captures and what is checked with them: screenshots, regions, picked elements and clips, and the result of a turn.
+// Captures and what is checked with them: screenshots, regions, picked elements, clips and flows, and the result of a turn.
 import { applyRedactionsToImage, mapRedactions } from './annotate.js';
-import { canShareScreen, crop, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
+import { canShareScreen, crop, fit, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
 import {
-  INTERNAL_FETCH, collect, componentName, focusedBox, getProblems, getReplaySnapshot, latestProblemId, onProblem, verifyElementPath, waitForPendingInspections,
+  INTERNAL_FETCH, collect, componentName, focusedBox, getProblems, getReplaySnapshot, latestProblemId, onAction, onProblem, verifyElementPath, waitForPendingInspections,
 } from './context.js';
-import { h } from './dom.js';
-import { DEFAULT_REPLAY_WINDOW_MS, buildReplayTimeline, replayChipName } from './flow.js';
+import { h, plural } from './dom.js';
+import {
+  DEFAULT_REPLAY_WINDOW_MS, FLOW_SOFT_KEYFRAME_CAP, FLOW_SOFT_PRUNE_TARGET, MAX_FLOW_MS, buildRecordedFlow, buildReplayTimeline, errorEventSignature, flowChipName,
+  mergeRecordedFlowBuffers, pruneKeyframes, replayChipName,
+} from './flow.js';
 import { deepElementAt, isOnScreen, pickElement } from './picker.js';
+import { redactText } from './redact.js';
 import { MAX_ATTACH_GROUPS, buildTriageContextEntry, buildTriagePrompt, createProblemStore, problemSignature, triageRefsOf } from './triage.js';
 import {
   VERIFY_SETTLE_MS, VERIFY_THROTTLE_MS, baselineHashesOf, buildCheckFailurePrompt, buildVerifyErrorPrompt, canCompare,
@@ -17,11 +21,18 @@ import {
 
 const MAX_WATCH_TOKENS = 20;
 
+const MAX_FLOW_ACTIONS = 400;
+const MAX_FLOW_PROBLEMS = 200;
+const FLOW_MIN_GAP_MS = 400; // between two frames that were not asked for
+const FLOW_MAX_WAIT_MS = 1000; // a page where something happens all the time still gets its frames
+const FRAME_PRIORITY = ['action', 'navigate', 'error', 'manual'];
+export const FLOW_ACTIVE = 'Stop or discard the active flow recording first.';
+
 export function createCapturesUi({
   BASE, root, host, main, fab, rec, log, clipBtn, input, companion,
   state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid,
   getHubNow, isConnected, post, getTokenValue, inOverlay, addDraft, reviewRedactions,
-  captureScaleOf, updateSendBtn, flash, setOpen, rerenderCard,
+  captureScaleOf, updateSendBtn, flash, setOpen, rerenderCard, flowUi, onPendingFlowChange,
 }) {
   const seenSignatures = createSeenSignatureTracker(); // what is not new in the next turn
   const verifyStore = createVerifyStore({
@@ -32,6 +43,9 @@ export function createCapturesUi({
   let pendingTurn = null; // sent, and its card has not arrived yet
   let activeWatch = null; // ends the live watch of the newest card
   let clip = null;
+  let flowSession = null; // the flow being recorded, or saved after it was stopped
+  let flowSessionSeq = 0;
+  let pendingFlowDraft = null; // a stopped flow for which there was no room
 
   // ---------- capturing ----------
   let capturing = false;
@@ -127,6 +141,7 @@ export function createCapturesUi({
   }
 
   async function shoot() {
+    if (flowSession) return flash(FLOW_ACTIVE);
     await prepare();
     const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
     addDraft({ kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({}, matchesPage)) });
@@ -135,6 +150,7 @@ export function createCapturesUi({
   // What has just happened, from what was recorded all along. The picture is of now.
   async function shootReplay() {
     if (companion) return;
+    if (flowSession) return flash(FLOW_ACTIVE);
     if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
     const cutoffMs = Date.now(); // first: what happens during the capture is not part of it
     const hubClockOffsetMs = getHubNow() - cutoffMs;
@@ -155,6 +171,10 @@ export function createCapturesUi({
   // `prompt` words the request for the groups that fit; `onError` takes a failure instead of the message above the composer.
   async function attachTriage(groups, { prompt = buildTriagePrompt, onError = null } = {}) {
     if (!groups.length) return;
+    if (flowSession) {
+      flash(FLOW_ACTIVE);
+      return;
+    }
     if (state.drafts.length >= MAX_DRAFTS) {
       flash(DRAFTS_FULL); // before a screenshot is taken for nothing
       return;
@@ -184,6 +204,7 @@ export function createCapturesUi({
   }
 
   async function shootRegion() {
+    if (flowSession) return flash(FLOW_ACTIVE);
     await prepare();
     const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
     const area = await inOverlay(() => selectArea(canvas));
@@ -309,6 +330,7 @@ export function createCapturesUi({
 
   async function shootElement() {
     if (companion) return;
+    if (flowSession) return flash(FLOW_ACTIVE);
     if (host.ownerDocument !== document) return flash('Element picker requires the in-page widget. Close the floating window to pick an element.');
     if (document.querySelector('dialog:modal')) return flash('A native modal dialog is open and sits above the element picker. Close the dialog to pick page elements, or use Region instead.');
     const remaining = MAX_DRAFTS - state.drafts.length;
@@ -580,6 +602,11 @@ export function createCapturesUi({
       if (!inPage) return { error: 'Recapturing a page region requires the in-page widget. Close the floating window first.' };
       return shootRegionAgain(target);
     }
+    if (target.maskTyped) {
+      // Without the typed text, as in the picture it is compared with. The mark stays on the draft, for the next comparison.
+      const { canvas } = await withUserCaptureSlot(() => grab({ hide, pageOnly: true, maskTyped: true }));
+      return { draft: { kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({ includeProps: false }, true)), maskTyped: true }, note: null };
+    }
     await prepare();
     const { canvas, matchesPage } = await grab({ hide });
     return { draft: { kind: 'screenshot', name: 'Screen', images: [toImage(canvas)], thumb: toThumb(canvas), ...(await dataFor({}, matchesPage)) }, note: null };
@@ -782,7 +809,226 @@ export function createCapturesUi({
     });
   }
 
+  // ---------- recording a flow ----------
+  // The page step by step until the user stops it. The frames are drawn from the page, without a prompt for sharing the screen
+  // and without anything that was typed. Everything is kept on `session`, so that one that was discarded cannot touch the next.
+  const isCurrent = (session) => flowSession === session && !session.cancelled;
+  const flowFrame = (canvas) => {
+    const scaled = fit(canvas, 1280);
+    return { image: scaled.toDataURL('image/jpeg', 0.8), thumb: toThumb(scaled) };
+  };
+  const grabFlowFrame = () => withUserCaptureSlot(() => grab({ hide, pageOnly: true, maskTyped: true }));
+
+  function updateFlowUi(session) {
+    if (!isCurrent(session)) return;
+    const { stepCount, errorCount, keyframes, stopping, startedAtMs } = session;
+    const total = Math.floor((Date.now() - startedAtMs) / 1000);
+    const time = `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+    flowUi.status.textContent = stopping ? 'Saving…'
+      : ['Flow', plural(stepCount, 'step'), plural(keyframes.length, 'frame'), errorCount > 0 && plural(errorCount, 'error'), time].filter(Boolean).join(' · ');
+    flowUi.markBtn.disabled = flowUi.stopBtn.disabled = stopping;
+    if (!session.inPage) flowUi.btn.lastChild.data = stopping ? 'Saving…' : 'Stop';
+  }
+  function endFlowInputs(session) {
+    clearTimeout(session.debounceTimer);
+    clearTimeout(session.limitTimer);
+    clearInterval(session.tickTimer);
+    session.unsubAction?.();
+    session.unsubProblem?.();
+  }
+  function restoreFlowUi(session) {
+    if (flowSession !== session) return;
+    flowSession = null;
+    flowUi.bar.hidden = true;
+    flowUi.markBtn.disabled = flowUi.stopBtn.disabled = false;
+    flowUi.btn.classList.remove('on');
+    flowUi.btn.lastChild.data = 'Flow';
+    if (!session.inPage) return;
+    main.hidden = !session.wasOpen;
+    fab.hidden = session.wasOpen;
+  }
+
+  const moreImportant = (a, b) => (a && FRAME_PRIORITY.indexOf(a.trigger) > FRAME_PRIORITY.indexOf(b.trigger) ? a : b);
+  // One at a time, and it never rejects: an error of ours in the page's console would ask for yet another frame.
+  function captureKeyframe(session, meta) {
+    if (!isCurrent(session) || session.stopping) return;
+    if (session.inFlight) {
+      session.pendingTrigger = moreImportant(session.pendingTrigger, meta);
+      return;
+    }
+    session.inFlight = (async () => {
+      const ts = Date.now();
+      const url = redactText(location.href);
+      try {
+        const { canvas } = await grabFlowFrame();
+        if (!isCurrent(session)) return;
+        session.keyframes.push({ ...meta, ts, url, ...flowFrame(canvas) });
+        if (session.keyframes.length > FLOW_SOFT_KEYFRAME_CAP) {
+          const { kept, droppedCount } = pruneKeyframes(session.keyframes, FLOW_SOFT_PRUNE_TARGET);
+          session.keyframes = kept;
+          session.droppedKeyframes += droppedCount;
+        }
+        updateFlowUi(session);
+      } catch {
+        if (meta.trigger === 'manual' && isCurrent(session)) flash('Could not capture keyframe.');
+      } finally {
+        session.inFlight = null;
+        const next = session.pendingTrigger;
+        session.pendingTrigger = null;
+        if (next) captureKeyframe(session, next);
+      }
+    })();
+  }
+  // After `settleMs`, so that the page shows what the step has done. What comes in the meantime shares the frame.
+  function scheduleKeyframe(session, meta, settleMs) {
+    const now = Date.now();
+    session.scheduled = moreImportant(session.scheduled, meta);
+    session.scheduledSince ??= now;
+    clearTimeout(session.debounceTimer);
+    const wait = Math.max(Math.min(settleMs, session.scheduledSince + FLOW_MAX_WAIT_MS - now), session.lastAutoCaptureAt + FLOW_MIN_GAP_MS - now, 0);
+    session.debounceTimer = setTimeout(() => {
+      const next = session.scheduled;
+      session.scheduled = session.scheduledSince = null;
+      session.lastAutoCaptureAt = Date.now();
+      captureKeyframe(session, next);
+    }, wait);
+  }
+
+  // Returns at once, so that attempt() is free again while the flow is recorded.
+  function startFlow() {
+    if (companion || flowSession) return;
+    if (pendingFlowDraft) return flash('A stopped flow recording is waiting to be attached. Click "Attach recorded flow" or "Discard" first.');
+    if (clip) return flash('Stop the active clip before recording a flow.');
+    if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
+    const startedAtMs = Date.now();
+    const session = {
+      id: ++flowSessionSeq, cancelled: false, stopping: false, inPage: host.ownerDocument === document, wasOpen: !main.hidden,
+      startedAtMs, startUrl: redactText(location.href), hubClockOffsetMs: getHubNow() - startedAtMs,
+      keyframes: [], droppedKeyframes: 0, stepCount: 0, errorCount: 0,
+      recordedActions: [], recordedProblems: new Map(), seenErrorFrameSignatures: new Set(), // the recorder's own lists can be too short
+      inFlight: null, pendingTrigger: null, scheduled: null, scheduledSince: null, debounceTimer: null, lastAutoCaptureAt: 0,
+    };
+    flowSession = session;
+    session.unsubAction = onAction((entry) => {
+      if (!isCurrent(session) || session.stopping || entry.by === 'agent') return;
+      if (session.recordedActions.length < MAX_FLOW_ACTIONS) session.recordedActions.push(entry);
+      session.stepCount++;
+      updateFlowUi(session);
+      const isVisit = entry.type === 'navigate';
+      scheduleKeyframe(session, { trigger: isVisit ? 'navigate' : 'action', eventTs: entry.atMs, eventKind: 'action', label: entry.type }, isVisit ? 200 : 150);
+    });
+    session.unsubProblem = onProblem((entry, meta) => {
+      if (!isCurrent(session) || session.stopping || entry.replayed) return;
+      const problem = entry.kind === 'server' && Number.isFinite(entry.atMs) ? { ...entry, atMs: entry.atMs - session.hubClockOffsetMs } : entry;
+      const { recordedProblems, seenErrorFrameSignatures } = session;
+      if (recordedProblems.has(entry.id) || recordedProblems.size < MAX_FLOW_PROBLEMS) recordedProblems.set(entry.id, problem);
+      if (meta?.updated) return; // more about one that was counted before
+      session.errorCount++;
+      updateFlowUi(session);
+      const sig = errorEventSignature(problem);
+      if (seenErrorFrameSignatures.has(sig)) return;
+      seenErrorFrameSignatures.add(sig);
+      scheduleKeyframe(session, { trigger: 'error', eventTs: problem.atMs, eventKind: entry.kind, label: entry.kind }, 150);
+    });
+    session.tickTimer = setInterval(() => updateFlowUi(session), 1000);
+    session.limitTimer = setTimeout(() => stopFlow({ autoStopped: true }), MAX_FLOW_MS);
+    if (session.inPage) {
+      main.hidden = fab.hidden = true;
+      flowUi.bar.hidden = false;
+    } else flowUi.btn.classList.add('on'); // a floating window does not cover the page
+    updateFlowUi(session);
+    captureKeyframe(session, { trigger: 'start', label: 'start' });
+  }
+  const markFlowKeyframe = () => flowSession && captureKeyframe(flowSession, { trigger: 'manual', label: 'manual' });
+
+  // The data of a stopped flow, or null when it was discarded in the meantime or there is no frame at all.
+  async function flowDraftOf(session, stoppedAtMs) {
+    await session.inFlight;
+    if (!isCurrent(session)) return null;
+    await waitForPendingInspections(300);
+    if (!isCurrent(session)) return null;
+    let stopCaptureFailed = false;
+    try {
+      const ts = Date.now();
+      const { canvas } = await grabFlowFrame();
+      if (!isCurrent(session)) return null;
+      session.keyframes.push({ ts, trigger: 'stop', label: 'stop', url: redactText(location.href), ...flowFrame(canvas), isStopFrame: true });
+    } catch {
+      stopCaptureFailed = true; // what came before is still worth attaching
+    }
+    if (!isCurrent(session)) return null;
+    if (!session.keyframes.length) throw new Error('Could not capture any keyframes for this flow.');
+
+    const raw = mergeRecordedFlowBuffers(getReplaySnapshot({ cutoffMs: stoppedAtMs, hubClockOffsetMs: session.hubClockOffsetMs }), {
+      recordedActions: session.recordedActions, recordedProblems: [...session.recordedProblems.values()],
+    });
+    const { flow, keptImages, keptThumbs, stopImageIndex } = buildRecordedFlow({
+      ...raw, keyframes: session.keyframes, priorDroppedKeyframes: session.droppedKeyframes, startUrl: session.startUrl, endUrl: raw.url, startedAtMs: session.startedAtMs, stoppedAtMs,
+    });
+    const draft = { kind: 'recorded flow', name: flowChipName(flow), images: keptImages, thumb: keptThumbs.at(-1), keyframeThumbs: keptThumbs, stopImageIndex };
+    try {
+      Object.assign(draft, await dataFor({ includeProps: false }, stopImageIndex >= 0));
+    } catch {
+      Object.assign(draft, { context: { capturedAt: new Date().toISOString(), url: raw.url, title: raw.title }, matchesPage: false, focusedBox: null, stopImageIndex: -1 });
+    }
+    if (!isCurrent(session)) return null;
+    draft.context.flow = flow;
+    return { draft, stopCaptureFailed };
+  }
+  // Called directly and never through attempt(): stopping must work while another capture is going on.
+  async function stopFlow({ autoStopped = false } = {}) {
+    const session = flowSession;
+    if (!session || session.stopping || session.cancelled) return;
+    session.stopping = true;
+    const stoppedAtMs = Date.now();
+    session.hubClockOffsetMs = getHubNow() - stoppedAtMs;
+    endFlowInputs(session);
+    updateFlowUi(session);
+    try {
+      const saved = await flowDraftOf(session, stoppedAtMs);
+      if (!saved) return;
+      const { draft, stopCaptureFailed } = saved;
+      restoreFlowUi(session);
+      if (!addDraft(draft)) {
+        setPendingFlow(draft);
+        flash(`Attachments are full (${MAX_DRAFTS}/${MAX_DRAFTS}). Remove one and click "Attach recorded flow" so this recording is not lost.`);
+        return;
+      }
+      const { keyframesDropped } = draft.context.flow;
+      const notes = [
+        autoStopped && 'The flow recording stopped by itself after 3 minutes.',
+        stopCaptureFailed && 'The last keyframe could not be captured; the earlier ones are attached.',
+        keyframesDropped > 0 && `${plural(keyframesDropped, 'keyframe')} left out to keep the most useful ${draft.images.length}.`,
+      ].filter(Boolean);
+      if (notes.length) flash(notes.join(' '));
+    } catch (err) {
+      if (!isCurrent(session)) return;
+      restoreFlowUi(session);
+      if (session.inPage) setOpen(session.wasOpen);
+      flash(err?.message || 'Could not save the flow recording.');
+    } finally {
+      restoreFlowUi(session); // does nothing for one that has ended
+    }
+  }
+  // Also while a stopped flow is being saved. `leaving` is for a page that goes away, whose chat is then left alone.
+  function cancelFlow({ leaving = false } = {}) {
+    const session = flowSession;
+    if (!session) return;
+    session.cancelled = true;
+    endFlowInputs(session);
+    restoreFlowUi(session);
+    if (session.inPage && !leaving) setOpen(session.wasOpen);
+  }
+
+  function setPendingFlow(draft) {
+    pendingFlowDraft = draft;
+    onPendingFlowChange(draft);
+  }
+  const attachPendingFlow = () => pendingFlowDraft && addDraft(pendingFlowDraft) && setPendingFlow(null);
+  const discardPendingFlow = () => setPendingFlow(null);
+
   async function toggleClip() {
+    if (flowSession) return flash('Stop or discard the active flow recording before starting a clip.');
     if (clip) return clip.stop();
     await prepare();
     const wasOpen = !main.hidden;
@@ -876,6 +1122,8 @@ export function createCapturesUi({
   }
 
   function onPageHide() {
+    cancelFlow({ leaving: true });
+    if (pendingFlowDraft) setPendingFlow(null);
     clearPendingTurn();
     stopActiveWatch({ finalize: false });
     verifyStore.clearAll();
@@ -884,6 +1132,8 @@ export function createCapturesUi({
   return {
     enqueueMcpCapture, attempt, hide, contextFor,
     shoot, shootReplay, attachTriage, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
+    startFlow, stopFlow, cancelFlow, markFlowKeyframe, isRecordingFlow: () => Boolean(flowSession),
+    hasPendingFlow: () => Boolean(pendingFlowDraft), attachPendingFlow, discardPendingFlow,
     verifyStore, getVerifyEntry: (chatId, itemId) => verifyStore.get(`${chatId}:${itemId}`), syncVerifyCard,
     seedProblems: (list) => seenSignatures.seed(list), recordProblem: (p) => seenSignatures.record(p),
     clearPendingTurn, stopActiveWatch, trackTurn, claimOrHydrateChanges, hydrateVerifyFromChat, reconcilePendingTurnOnChat, onStatus,

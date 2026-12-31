@@ -2,20 +2,29 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, watch } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { resolveEffectiveMcpConfig, tokenFile } from './config.js';
-import { DEFAULT_PROTOCOL, MCP_STEP_TIMEOUT_MS, classifyTlsError, createMcpServer } from './mcp.js';
+import { DEFAULT_PROTOCOL, MCP_STEP_TIMEOUT_MS, classifyTlsError, createMcpServer, isExplainedByServer } from './mcp.js';
+import { MAX_SERVER_ERRORS } from './server-logs.js';
 
 const CLI_PATH = fileURLToPath(new URL('../bin/cli.js', import.meta.url));
+const MAX_REPLAY_PROBLEMS = 50;
+const UNLOADING_ACTIONS = ['click', 'submit', 'press_key', 'navigate']; // may take the page away while their answer is on its way
+
+const disabledToolMessage = (policy, tool) =>
+  policy.enabled
+    ? `Tool "${tool}" is disabled by current ScreenSquire MCP settings. Enable it in Settings → MCP server.`
+    : 'ScreenSquire MCP server is disabled in Settings (or restricted by project config). Enable it in Settings → MCP server.';
 
 export function createHubMcp({
   config, mcpAt, token, tokenIsFromFile, isLoopback, packageVersion,
   allSockets, socketMeta, appStates, sourceResolver,
-  mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs,
-  broadcastAll, isClosed, quietly, getServerErrorGroups,
+  mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs, mcpNavUnloadWaitMs,
+  broadcastAll, isClosed, quietly, getServerErrorGroups, getRecentServerErrors,
 }) {
   const recentlyDisconnected = new Map(); // pageId -> { pageId, chatId, url, title, visible, visibilityState, focused, lastActiveAt, disconnectedAt, timer, waiters }
-  const pendingMcpCalls = new Map(); // reqId -> { ws, pageId, resolve, reject, timer }
+  const pendingMcpCalls = new Map(); // reqId -> { ws, pageId, resolve, reject, timer, acked }; `acked` once a step of a flow is about to run
   const pendingMcpPings = new Map(); // reqId -> { ws, resolve, reject, timer }
   const pageWriteQueues = new Map(); // pageId -> Promise
   const tabMetaWaiters = new Map(); // pageId -> Set<{ fromUrl, resolve }>
@@ -227,9 +236,11 @@ export function createHubMcp({
             : `Tool "${tool}" timed out after ${Math.round(stepMs)}ms.${hiddenHint}`;
         const err = new Error(msg);
         err.code = 'timeout';
+        err.acked = pending.acked;
         reject(err);
       }, stepMs);
-      pendingMcpCalls.set(reqId, { ws, pageId, resolve, reject, timer });
+      const pending = { ws, pageId, resolve, reject, timer, acked: false };
+      pendingMcpCalls.set(reqId, pending);
       try {
         ws.send(JSON.stringify({ t: 'mcpCall', reqId, tool, args, effectiveTools, expiresAt }));
       } catch (sendErr) {
@@ -238,6 +249,251 @@ export function createHubMcp({
         reject(sendErr);
       }
     });
+  }
+
+  // ---------- replaying a flow ----------
+  // Settles with the live socket once the page has moved on, or with null when it did not in time. A slow server leaves the old
+  // page where it is for a while, so the new one is only expected to connect from the moment the old one is gone.
+  function waitForReplayNavigation(pageId, fromUrl, { unloadWaitMs, reconnectGraceMs, rem }) {
+    const liveWs = findLiveSocketByPageId(pageId);
+    let settle;
+    const promise = new Promise((resolve) => {
+      settle = resolve;
+    });
+    let timer = null;
+    const waiter = { fromUrl, resolve: () => finish(findLiveSocketByPageId(pageId)) };
+    const stopWatching = () => {
+      clearTimeout(timer);
+      liveWs?.off('close', onClose);
+      const waiters = tabMetaWaiters.get(pageId);
+      waiters?.delete(waiter);
+      if (waiters && !waiters.size) tabMetaWaiters.delete(pageId);
+    };
+    function finish(ws) {
+      stopWatching();
+      settle(ws ?? null);
+    }
+    function onClose() {
+      stopWatching();
+      waitForReconnect(pageId, Math.min(reconnectGraceMs, Math.max(0, rem()))).then(finish);
+    }
+    if (!tabMetaWaiters.has(pageId)) tabMetaWaiters.set(pageId, new Set());
+    tabMetaWaiters.get(pageId).add(waiter);
+    if (liveWs) {
+      liveWs.once('close', onClose);
+      timer = setTimeout(() => finish(null), Math.min(unloadWaitMs, Math.max(0, rem())));
+    } else onClose();
+    return { promise, cancel: () => finish(null) };
+  }
+
+  // Runs the steps one after another in the page, which may be another document after each of them. What is not known to have
+  // failed or succeeded always ends the flow, as the next step would then run on a page in an unknown state.
+  async function executeReplayFlow({ targetPageId, args, callDeadline, rem }) {
+    let docId = null; // of the document last heard of
+    let sinceProblemId = 0;
+    let lastPage = null;
+    let stoppedReason = null;
+    const stepsOut = [];
+    const newProblems = [];
+    let problemsOmitted = 0;
+    const suppliedValues = args.steps.flatMap(({ text, value }) => [text, value]).filter((v) => typeof v === 'string' && v.length >= 3);
+
+    const disabledTool = (...tools) => {
+      const policy = getEffectiveMcp();
+      const missing = tools.find((id) => !policy.effectiveTools.includes(id));
+      return missing ? disabledToolMessage(policy, missing) : null;
+    };
+    const send = (ws, payload, tier = 'read') =>
+      sendMcpCallToSocket(ws, targetPageId, { tool: 'replay_flow', args: payload, tier, effectiveTools: getEffectiveMcp().effectiveTools, callDeadline });
+    const liveSocket = () => waitForReconnect(targetPageId, Math.min(mcpReconnectGraceMs, Math.max(0, rem())));
+    const heardFrom = (res) => {
+      docId = res.docId ?? docId;
+      sinceProblemId = res.problemSeq ?? sinceProblemId;
+      lastPage = res.page ?? lastPage;
+      return res;
+    };
+    // Only reads, so it can be asked again of the page that took the place of the one that is gone.
+    const readPage = async (payload) => {
+      for (let attempt = 0; ; attempt++) {
+        const ws = await liveSocket();
+        if (!ws) {
+          const err = new Error('Browser page disconnected.');
+          err.code = 'disconnected';
+          throw err;
+        }
+        try {
+          return heardFrom(await send(ws, payload));
+        } catch (err) {
+          if (err?.code !== 'disconnected' || attempt >= 2) throw err;
+        }
+      }
+    };
+    // In another document than the expected one the numbers have started again, and all of its problems are new.
+    const readProblems = (expectedDocId = docId) => readPage({ _op: 'problems', afterId: sinceProblemId, expectedDocId });
+
+    const serverErrors = () => getRecentServerErrors({ limit: MAX_SERVER_ERRORS }) ?? [];
+    const firstCursor = Math.max(0, ...serverErrors().map((e) => e.serverId ?? 0));
+    let serverCursor = firstCursor;
+    // Returns how many problems are new, also of those for which there is no more room.
+    const collectProblems = (stepIndex, browserProblems = [], { late = false } = {}) => {
+      const since = serverErrors().filter((e) => e.serverId > firstCursor);
+      const fresh = since.filter((e) => e.serverId > serverCursor);
+      serverCursor = Math.max(serverCursor, ...fresh.map((e) => e.serverId));
+      const found = [
+        ...browserProblems.filter((p) => p?.kind !== 'server' && !(p?.kind === 'network' && isExplainedByServer(p, since, lastPage?.url))),
+        ...fresh.map(({ summary, detail, mappedDetail, source, correlated, level, at }) => ({
+          kind: 'server', summary, detail, ...(mappedDetail && { mappedDetail }), ...(source && { source }), ...(correlated && { correlated }), level, at,
+        })),
+      ].map((p) => ({ ...p, stepIndex, ...(late && { late: true }) }));
+      const kept = found.slice(0, MAX_REPLAY_PROBLEMS - newProblems.length);
+      newProblems.push(...kept);
+      problemsOmitted += found.length - kept.length;
+      return found.length;
+    };
+    const note = (index, step, fields) => {
+      stepsOut.push({ index, action: step.action, ...(step.label && { label: step.label }), ...fields });
+      return fields.newProblemCount;
+    };
+
+    // After a step that takes the page to another document. Returns how many problems it brought.
+    const followNavigation = async (index, step, { navWait, prevDocId, fromUrl, details, before }) => {
+      const moved = await navWait.promise;
+      const isLive = Boolean(findLiveSocketByPageId(targetPageId));
+      const res = isLive && (moved || rem() > 100) ? await readProblems(prevDocId).catch(() => null) : null;
+      const newProblemCount = before + collectProblems(index, res?.newProblems);
+      const isNavigate = step.action === 'navigate';
+      if (res && (moved || res.docId !== prevDocId || res.page?.url !== fromUrl)) {
+        return note(index, step, { ...details, ok: true, ...(isNavigate && { status: 'navigated' }), navigated: true, url: res.page?.url, newProblemCount });
+      }
+      const isGone = isNavigate && !isLive;
+      stoppedReason = isGone ? 'disconnected' : 'timeout';
+      const error = isGone ? 'Page disconnected while navigating and did not reconnect in time.'
+        : isNavigate ? 'Navigation did not complete within the wait window.' : 'Triggered navigation did not complete within the wait window.';
+      return note(index, step, { ok: false, status: 'navigating', outcome: 'unknown', error, newProblemCount });
+    };
+
+    const runStep = async (index, step, ws) => {
+      const prevDocId = docId;
+      const fromUrl = socketMeta.get(ws)?.url ?? lastPage?.url ?? '';
+      // Before the step is sent, so that a page that goes away at once is not missed.
+      const navWait = waitForReplayNavigation(targetPageId, fromUrl, { unloadWaitMs: mcpNavUnloadWaitMs, reconnectGraceMs: mcpReconnectGraceMs, rem });
+      try {
+        let res;
+        try {
+          res = await send(ws, { _op: 'step', step, sinceProblemId, expectedDocId: docId, settleMs: step.delayMs ?? args.settleMs }, 'write');
+        } catch (err) {
+          if (err?.code === 'timeout') {
+            stoppedReason = 'timeout';
+            return note(index, step, { ok: false, outcome: 'unknown', error: err.message, newProblemCount: 0 });
+          }
+          if (err?.code === 'disconnected') {
+            const after = (await liveSocket()) && err.acked && UNLOADING_ACTIONS.includes(step.action) ? await readProblems(prevDocId).catch(() => null) : null;
+            if (after && after.docId !== prevDocId) {
+              return note(index, step, { ok: true, navigated: true, url: after.page?.url, newProblemCount: collectProblems(index, after.newProblems) });
+            }
+            stoppedReason = 'disconnected';
+            return note(index, step, {
+              ok: false, outcome: 'unknown', error: 'Page disconnected during step; outcome is unknown — inspect the page before retrying.', newProblemCount: 0,
+            });
+          }
+          const after = await readProblems().catch(() => null);
+          if (args.stopOnError) stoppedReason = 'step_error';
+          return note(index, step, { ok: false, outcome: 'failed', error: err?.message ?? 'The step failed.', newProblemCount: collectProblems(index, after?.newProblems) });
+        }
+        heardFrom(res);
+        const { docId: _d, problemSeq: _s, newProblems: found, page, navigating, ok: _o, action: _a, fromUrl: _f, targetUrl: _t, ...details } = res;
+        if (res.valueRedacted) suppliedValues.push(...[step.text, step.value].filter((v) => typeof v === 'string' && v && v.length < 3));
+        const before = collectProblems(index, found);
+        if (navigating) return await followNavigation(index, step, { navWait, prevDocId, fromUrl, details, before });
+        return note(index, step, { ...details, ok: true, ...(step.action === 'navigate' && { navigated: false }), url: page?.url, newProblemCount: before });
+      } finally {
+        navWait.cancel();
+      }
+    };
+
+    for (const [index, step] of args.steps.entries()) {
+      if (rem() <= 100) {
+        stoppedReason = 'timeout';
+        break;
+      }
+      const refused = disabledTool('replay_flow', ...(step.action === 'navigate' ? ['navigate_page'] : step.action === 'wait' ? [] : ['interact_element']));
+      if (refused && index === 0) throw new Error(refused);
+      if (refused) {
+        note(index, step, { ok: false, outcome: 'not_run', error: refused, newProblemCount: 0 });
+        stoppedReason = 'policy_revoked';
+        break;
+      }
+      if (index === 0) await readPage({ _op: 'snapshot' });
+      const ws = await liveSocket();
+      if (!ws) {
+        note(index, step, { ok: false, outcome: 'not_run', error: 'Target page disconnected before running step.', newProblemCount: 0 });
+        stoppedReason = 'disconnected';
+        break;
+      }
+      let added;
+      if (step.action === 'wait') {
+        await sleep(Math.min(step.waitMs, Math.max(0, rem() - 50)));
+        try {
+          const res = await readProblems();
+          added = note(index, step, { ok: true, newProblemCount: collectProblems(index, res.newProblems) });
+        } catch (err) {
+          stoppedReason = err?.code === 'timeout' ? 'timeout' : 'disconnected';
+          added = note(index, step, { ok: false, outcome: 'unknown', error: err.message, newProblemCount: 0 });
+        }
+      } else added = await runStep(index, step, ws);
+      if (!stoppedReason && args.stopOnRuntimeError && added > 0) stoppedReason = 'runtime_error';
+      if (stoppedReason) break;
+    }
+
+    // What a server prints, and what a slow handler does, comes a little later than the step it belongs to.
+    const lastRun = stepsOut.findLast((s) => s.outcome !== 'not_run');
+    if (lastRun && stoppedReason !== 'timeout' && stoppedReason !== 'disconnected') {
+      const sweepMs = Math.min(400, Math.max(0, rem() - (args.captureFinalScreenshot ? 1200 : 150)));
+      if (sweepMs >= 150) {
+        await sleep(sweepMs);
+        const res = findLiveSocketByPageId(targetPageId) ? await readProblems().catch(() => null) : null;
+        const lateCount = collectProblems(lastRun.index, res?.newProblems, { late: true });
+        lastRun.newProblemCount += lateCount;
+        if (args.stopOnRuntimeError && lateCount > 0) stoppedReason ??= 'runtime_error';
+      }
+    }
+
+    let finalScreenshot = null;
+    let finalScreenshotSkipped = null;
+    if (args.captureFinalScreenshot) {
+      const ws = findLiveSocketByPageId(targetPageId);
+      const refused = disabledTool('capture_screenshot');
+      if (refused) finalScreenshotSkipped = refused;
+      else if (!ws) finalScreenshotSkipped = 'The page is not connected.';
+      else if (rem() < 1000) finalScreenshotSkipped = 'There was no time left for a screenshot.';
+      else {
+        try {
+          const { image, width, height } = await sendMcpCallToSocket(ws, targetPageId, {
+            tool: 'capture_screenshot', args: { target: 'viewport', maxWidth: args.maxWidth, _maskTyped: true }, tier: 'read', effectiveTools: getEffectiveMcp().effectiveTools, callDeadline,
+          });
+          finalScreenshot = { image, width, height };
+        } catch (err) {
+          finalScreenshotSkipped = err?.message ?? 'The screenshot failed.';
+        }
+      }
+    }
+
+    return {
+      ok: !stoppedReason && stepsOut.every((s) => s.ok),
+      completed: !stoppedReason && stepsOut.length === args.steps.length,
+      ...(stoppedReason && { stoppedReason }),
+      completedSteps: stepsOut.filter((s) => s.ok).length,
+      executedSteps: stepsOut.length,
+      totalSteps: args.steps.length,
+      steps: stepsOut,
+      newProblems,
+      totalNewProblems: newProblems.length,
+      ...(problemsOmitted > 0 && { newProblemsOmitted: problemsOmitted }),
+      page: lastPage,
+      ...(finalScreenshot && { finalScreenshot, typedTextMasked: true }),
+      ...(finalScreenshotSkipped && { finalScreenshotSkipped }),
+      _scrubValues: [...new Set(suppliedValues)], // taken out again by enrichToolResult
+    };
   }
 
   async function invokePage({ chatId = null, pageId = null, tool, args, tier = 'read', effectiveTools = [] }) {
@@ -320,13 +576,7 @@ export function createHubMcp({
     const executeOnTarget = async () => {
       const checkFreshTools = () => {
         const fresh = getEffectiveMcp();
-        if (!fresh.effectiveTools.includes(tool)) {
-          throw new Error(
-            fresh.enabled
-              ? `Tool "${tool}" is disabled by current ScreenSquire MCP settings. Enable it in Settings → MCP server.`
-              : 'ScreenSquire MCP server is disabled in Settings (or restricted by project config). Enable it in Settings → MCP server.',
-          );
-        }
+        if (!fresh.effectiveTools.includes(tool)) throw new Error(disabledToolMessage(fresh, tool));
         return fresh.effectiveTools;
       };
       let freshTools = checkFreshTools();
@@ -340,6 +590,8 @@ export function createHubMcp({
         ws = reconnected;
         freshTools = checkFreshTools();
       }
+
+      if (tool === 'replay_flow') return executeReplayFlow({ targetPageId, args, callDeadline, rem });
 
       if (tool === 'navigate_page') {
         const metaBefore = socketMeta.get(ws);
@@ -672,6 +924,11 @@ export function createHubMcp({
     }
   }
 
+  function handleMcpStepAck(ws, m) {
+    const pending = pendingMcpCalls.get(m.reqId);
+    if (pending && pending.ws === ws) pending.acked = true;
+  }
+
   function handleMcpPong(ws, m) {
     const pending = pendingMcpPings.get(m.reqId);
     if (pending && pending.ws === ws) {
@@ -687,6 +944,7 @@ export function createHubMcp({
       pendingMcpCalls.delete(reqId);
       const err = new Error('Browser page disconnected.');
       err.code = 'disconnected';
+      err.acked = pending.acked;
       pending.reject(err);
     }
     for (const [reqId, pending] of pendingMcpPings.entries()) {
@@ -758,6 +1016,7 @@ export function createHubMcp({
     handleReconnectGrace,
     notifyTabNavigation,
     handleMcpResult,
+    handleMcpStepAck,
     handleMcpPong,
     handleSocketClosed,
     close,

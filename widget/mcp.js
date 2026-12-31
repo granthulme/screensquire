@@ -5,10 +5,13 @@ import {
   componentNames,
   composedParent,
   extractElementSource,
+  getProblems,
   inspectElement,
   isSensitiveControl,
+  latestProblemId,
   selector,
   verifyElementPath,
+  waitForPendingInspections,
   withAgentAction,
 } from './context.js';
 import { deepElementAt } from './picker.js';
@@ -33,6 +36,11 @@ const TEXT_INPUT_TYPES = new Set([
   'time',
   'week',
 ]);
+
+// Tells this document from the one before and after it. Not randomUUID(), which plain HTTP does not have.
+const DOC_ID = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const RETRY_MS = 75;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function pageInfo(pageId) {
   return {
@@ -131,22 +139,25 @@ export function walkAppElements(root = document.body, maxNodes = MAX_WALK_NODES)
   return { nodes, scanLimited };
 }
 
+// `isMissing` is set when the element may still come, which is never so for one of ScreenSquire's own.
 function findAppElement({ selector: sel, selectorSteps, x, y }, { requireUnique = false } = {}) {
   if (Array.isArray(selectorSteps)) {
     const { el, reason } = resolveElementPath(selectorSteps);
     if (!el || isInWidget(el)) {
-      return { error: `No app element matched selectorSteps (${reason ?? 'not-found'}).` };
+      const isOwn = reason === 'not-found' && Boolean(document.querySelector(selectorSteps[0])?.closest('[data-screensquire]'));
+      return { error: `No app element matched selectorSteps (${reason ?? 'not-found'}).`, isMissing: reason === 'not-found' && !isOwn };
     }
     return { el, matchCount: 1 };
   }
   if (typeof sel === 'string') {
-    let list;
+    let all;
     try {
-      list = [...document.querySelectorAll(sel)].filter((n) => !isInWidget(n));
+      all = [...document.querySelectorAll(sel)];
     } catch (err) {
       return { error: `Invalid CSS selector "${sel}": ${err.message}` };
     }
-    if (!list.length) return { error: `No app element matches "${sel}".` };
+    const list = all.filter((n) => !isInWidget(n));
+    if (!list.length) return { error: `No app element matches "${sel}".`, isMissing: !all.length };
     if (requireUnique && list.length > 1) {
       return {
         error: `Selector "${sel}" matched ${list.length} elements; pass selectorSteps from inspect_element/query_elements to target one unambiguously.`,
@@ -277,6 +288,310 @@ function describeActive() {
   return redactText(selector(active)).slice(0, 240);
 }
 
+// The element an action is for, ready to be used. An error with `canWait` may be gone in a moment: the element is not there
+// yet, or still disabled.
+function findActionTarget(args) {
+  const fail = (message, canWait = false) => {
+    throw Object.assign(new Error(message), { canWait });
+  };
+  let el = null;
+  if (args.selector !== undefined || args.selectorSteps !== undefined) {
+    const found = findAppElement(args, { requireUnique: true });
+    if (found.error) {
+      const extra = found.candidates ? `\nCandidates: ${JSON.stringify(found.candidates)}` : '';
+      fail(`${found.error}${extra}`, found.isMissing);
+    }
+    el = found.el;
+  } else if (args.action === 'press_key') {
+    const active = document.activeElement;
+    if (!active || active === document.body || isInWidget(active)) fail('No focused app element to press a key on; pass selector or selectorSteps.');
+    el = active;
+  }
+  if (isDisabledTarget(el)) fail(`Target element "${selector(el)}" is disabled.`, true);
+  if (['click', 'check', 'submit'].includes(args.action)) {
+    for (const control of activationTargets(el).controls) {
+      if (isDisabledTarget(control)) fail(`Target control "${selector(control)}" is disabled.`, true);
+    }
+  }
+  return el;
+}
+
+// One interaction with an element of the app, for interact_element and for a step of replay_flow. Only the latter has the
+// actions `check` and `submit`, waits for an element that is not ready, and keeps the values it was given out of its errors.
+// `onBeforeDispatch` is called once nothing stands in the way any more, right before the page is touched.
+async function runDomAction(args, { hubBaseHref, allowExtraActions = false, redactValuesInErrors = false, retryWaitMs = 0, isCancelled = () => false, onBeforeDispatch = null }) {
+  const until = Date.now() + retryWaitMs;
+  let el;
+  while (!el) {
+    try {
+      el = findActionTarget(args);
+    } catch (err) {
+      if (!err.canWait || Date.now() >= until || isCancelled()) throw err;
+      await sleep(RETRY_MS);
+    }
+  }
+  if (isCancelled()) throw new Error('MCP tool call expired or was cancelled before running.');
+
+  let defaultPrevented = false;
+  let effect;
+  let checked;
+  let valueRedacted = false;
+  const checkNav = (target) => {
+    const navCheck = checkNavigationTarget(target, hubBaseHref);
+    if (!navCheck.ok) throw new Error(navCheck.error);
+  };
+  const dispatch = (run) => {
+    onBeforeDispatch?.(el);
+    withAgentAction(run);
+  };
+
+  if (args.action === 'click') {
+    checkNav(el);
+    dispatch(() => {
+      el.focus?.({ preventScroll: true });
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
+      defaultPrevented = !el.dispatchEvent(ev);
+    });
+  } else if (args.action === 'focus') {
+    dispatch(() => {
+      el.focus?.();
+    });
+  } else if (args.action === 'scroll_into_view') {
+    dispatch(() => {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    });
+  } else if (args.action === 'type') {
+    const isTextarea = el instanceof HTMLTextAreaElement;
+    const isTextInput = isTextLikeInput(el);
+    const isEditable = el.isContentEditable === true;
+    if (!isTextarea && !isTextInput && !isEditable) {
+      throw new Error(`Cannot type into <${el.tagName.toLowerCase()}${el.getAttribute('type') ? ` type="${el.getAttribute('type')}"` : ''}>; target a text input, textarea, or contenteditable element.`);
+    }
+    if (isSensitiveControl(el)) valueRedacted = true;
+    dispatch(() => {
+      el.focus?.();
+      if (isEditable) {
+        if (args.clear) el.textContent = '';
+        const sel = window.getSelection?.();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        let inserted = false;
+        try {
+          inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, args.text);
+        } catch {
+          inserted = false;
+        }
+        if (!inserted) {
+          el.textContent = (args.clear ? '' : el.textContent ?? '') + args.text;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: args.text, inputType: 'insertText' }));
+        }
+      } else {
+        const next = args.clear ? args.text : `${el.value}${args.text}`;
+        setNativeControlValue(el, next);
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: args.text, inputType: 'insertText' }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+  } else if (args.action === 'select') {
+    if (!(el instanceof HTMLSelectElement)) {
+      throw new Error(`Action "select" requires a <select> element (got <${el.tagName.toLowerCase()}>).`);
+    }
+    const hideValue = redactValuesInErrors || isSensitiveControl(el);
+    const option = [...el.options].find((o) => o.value === args.value || o.textContent.trim() === args.value);
+    if (!option) throw new Error(hideValue ? 'Requested option was not found in <select>.' : `Option "${args.value}" not found in <select>.`);
+    if (option.disabled) throw new Error(hideValue ? 'Requested option is disabled in <select>.' : `Option "${args.value}" is disabled.`);
+    if (isSensitiveControl(el)) valueRedacted = true;
+    dispatch(() => {
+      el.focus?.();
+      el.value = option.value;
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  } else if (args.action === 'press_key') {
+    effect = 'none';
+    const key = args.key;
+    dispatch(() => {
+      if (args.selector !== undefined || args.selectorSteps !== undefined) el.focus?.({ preventScroll: true });
+      const kd = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, composed: true });
+      defaultPrevented = !el.dispatchEvent(kd);
+
+      if (!defaultPrevented && key === 'Enter') {
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'button' || ((tag === 'a' || tag === 'area') && el.hasAttribute('href'))) {
+          checkNav(el);
+          el.click();
+          effect = 'clicked';
+        } else if (isTextLikeInput(el) && el.form) {
+          const form = el.form;
+          const submitBtn = findDefaultSubmitButton(form);
+          if (submitBtn) {
+            if (!isDisabledTarget(submitBtn)) {
+              checkNav(submitBtn);
+              submitBtn.click();
+              effect = 'submitted';
+            }
+          } else {
+            const textInputs = [...form.elements].filter(isTextLikeInput);
+            if (textInputs.length === 1) {
+              checkNav(form);
+              form.requestSubmit();
+              effect = 'submitted';
+            }
+          }
+        }
+      }
+
+      el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true, composed: true }));
+    });
+  } else if (args.action === 'check' && allowExtraActions) {
+    if (!(el instanceof HTMLInputElement) || !['checkbox', 'radio'].includes(el.type)) {
+      throw new Error('Action "check" requires a checkbox or radio button.');
+    }
+    if (el.type === 'radio' && !args.checked) throw new Error('A radio button cannot be unchecked; check another one of its group instead.');
+    checkNav(el);
+    valueRedacted = isSensitiveControl(el);
+    dispatch(() => {
+      el.focus?.({ preventScroll: true });
+      if (el.checked !== args.checked) el.click();
+      defaultPrevented = el.checked !== args.checked;
+    });
+    checked = el.checked;
+  } else if (args.action === 'submit' && allowExtraActions) {
+    const form = el.localName === 'form' ? el : el.form;
+    if (!form) throw new Error('Action "submit" requires a form, or a control that belongs to one.');
+    checkNav(el);
+    const formCheck = checkFormTarget(form, hubBaseHref);
+    if (!formCheck.ok) throw new Error(formCheck.error);
+    // Looked at after everyone has seen it: some frameworks only prevent the default at the root of the page.
+    let submitEvent = null;
+    const onSubmit = (e) => {
+      submitEvent = e;
+    };
+    form.addEventListener('submit', onSubmit, true);
+    try {
+      dispatch(() => (isSubmitButton(el) ? form.requestSubmit(el) : form.requestSubmit()));
+    } finally {
+      form.removeEventListener('submit', onSubmit, true);
+    }
+    effect = submitEvent ? 'submitted' : 'blocked_by_validation';
+    defaultPrevented = submitEvent?.defaultPrevented ?? false;
+  } else throw new Error(`Unsupported action "${args.action}".`);
+
+  const source = extractElementSource(el);
+  return {
+    ok: true,
+    action: args.action,
+    defaultPrevented,
+    ...(effect !== undefined && { effect }),
+    ...(checked !== undefined && !valueRedacted && { checked }),
+    target: {
+      selector: redactText(selector(el)).slice(0, 240),
+      selectorSteps: verifyElementPath(el).selectorSteps,
+      tag: el.tagName.toLowerCase(),
+      ...(source?.file && { source }),
+    },
+    activeElement: describeActive(),
+    url: redactText(location.href),
+    ...(valueRedacted && { valueRedacted: true }),
+  };
+}
+
+const replayProblem = (p) => ({
+  kind: p.kind,
+  summary: p.summary,
+  detail: p.detail,
+  ...(p.url && { url: p.url }),
+  ...(p.method && { method: p.method }),
+  ...(p.status != null && { status: p.status }),
+  ...(p.error && { error: p.error }),
+  ...(p.apiError && { apiError: true }),
+  ...(p.apiErrorKind && { apiErrorKind: p.apiErrorKind }),
+  ...(p.operationName && { operationName: p.operationName }),
+  at: p.at,
+});
+// The hub knows the errors of the server itself. The numbers of another document mean nothing here.
+function problemsSince(afterId, expectedDocId) {
+  const isOther = expectedDocId && expectedDocId !== DOC_ID;
+  return getProblems({ afterId: isOther ? 0 : afterId ?? 0 }).filter((p) => p.kind !== 'server').map(replayProblem);
+}
+
+// Notices when what is done leads to another document, also when its server takes long to answer.
+function watchForUnload() {
+  let isPending = false;
+  let wake;
+  const pending = new Promise((resolve) => {
+    wake = resolve;
+  });
+  const note = () => {
+    isPending = true;
+    wake();
+  };
+  // In a microtask it is known whether the app handles the navigation itself. `downloadRequest` is '' for a plain `download`.
+  const onNavigate = (e) => queueMicrotask(() => {
+    const isDocument = e.destination?.sameDocument === false && !e.hashChange && e.downloadRequest == null && !e.defaultPrevented;
+    if (isDocument && !window.navigation.transition) note();
+  });
+  addEventListener('beforeunload', note);
+  addEventListener('pagehide', note);
+  window.navigation?.addEventListener('navigate', onNavigate);
+  return {
+    note,
+    pending,
+    isPending: () => isPending,
+    stop: () => {
+      removeEventListener('beforeunload', note);
+      removeEventListener('pagehide', note);
+      window.navigation?.removeEventListener('navigate', onNavigate);
+    },
+  };
+}
+// Whether a link leads to another document, for browsers that do not tell.
+function leadsAway(link, fromHref) {
+  if (!link || link.hasAttribute('download')) return false;
+  const [to, from] = [new URL(link.href), new URL(fromHref)];
+  return !(to.hash && to.origin === from.origin && to.pathname === from.pathname && to.search === from.search);
+}
+
+async function runReplayStep({ step, sinceProblemId, expectedDocId, settleMs = 250 }, { pageId, hubBaseHref, remaining, isCancelled, onStepAck }) {
+  if (step.action === 'navigate') {
+    const checked = checkSameOriginUrl(step.url, location.href, hubBaseHref);
+    if (!checked.ok) throw new Error(checked.error);
+    const report = { docId: DOC_ID, problemSeq: latestProblemId(), page: pageInfo(pageId), newProblems: problemsSince(sinceProblemId, expectedDocId) };
+    // The browser stays where it is: nothing would ever tell that this has been done.
+    if (checked.url === location.href && new URL(checked.url).hash) return { ...report, navigating: false, status: 'unchanged' };
+    onStepAck?.();
+    setTimeout(() => withAgentAction(() => location.assign(checked.url)), 20);
+    return { ...report, navigating: true };
+  }
+
+  const unload = watchForUnload();
+  try {
+    const fromHref = location.href;
+    let link = null;
+    const result = await runDomAction(step, {
+      hubBaseHref, allowExtraActions: true, redactValuesInErrors: true, retryWaitMs: Math.min(2000, Math.max(0, remaining() - 200)), isCancelled,
+      onBeforeDispatch: (el) => {
+        if (step.action === 'click') link = [...activationTargets(el).targets].find((target) => target.matches(LINKS) && leadsAway(target, fromHref));
+        onStepAck?.();
+      },
+    });
+    if (!window.navigation && !result.defaultPrevented && location.href === fromHref && (link || (step.action === 'submit' && result.effect === 'submitted'))) unload.note();
+    const until = Date.now() + Math.min(settleMs, Math.max(0, remaining() - 100));
+    while (Date.now() < until && !unload.isPending() && !isCancelled()) await Promise.race([unload.pending, sleep(Math.min(50, Math.max(1, until - Date.now())))]);
+    await waitForPendingInspections(unload.isPending() ? 50 : Math.min(300, Math.max(0, remaining() - 50)));
+    return {
+      ...result, ...(unload.isPending() && { navigating: true }), docId: DOC_ID, problemSeq: latestProblemId(), page: pageInfo(pageId), newProblems: problemsSince(sinceProblemId, expectedDocId),
+    };
+  } finally {
+    unload.stop();
+  }
+}
+
 export async function executeMcpTool({
   tool,
   args = {},
@@ -292,6 +607,7 @@ export async function executeMcpTool({
   enqueueMcpCapture = (run) => run(),
   hide = () => () => {},
   onActivity = null,
+  onStepAck = null,
 }) {
   const expired = () => isCancelled() || (expiresAt != null && getHubNow() >= expiresAt);
   if (expired()) throw new Error('MCP tool call expired or was cancelled before running.');
@@ -501,7 +817,7 @@ export async function executeMcpTool({
           };
         }
 
-        const { canvas } = await grab({ hide, pageOnly: true });
+        const { canvas } = await grab({ hide, pageOnly: true, maskTyped: args._maskTyped === true }); // only the hub can ask for that
         const encoded = encodeMcpCanvas(canvas, maxWidth);
         return { ...encoded, target, page: pageInfo(pageId) };
       },
@@ -510,158 +826,20 @@ export async function executeMcpTool({
   }
 
   if (tool === 'interact_element') {
-    let el = null;
-    if (args.selector !== undefined || args.selectorSteps !== undefined) {
-      const found = findAppElement(args, { requireUnique: true });
-      if (found.error) {
-        const extra = found.candidates ? `\nCandidates: ${JSON.stringify(found.candidates)}` : '';
-        throw new Error(`${found.error}${extra}`);
-      }
-      el = found.el;
-    } else if (args.action === 'press_key') {
-      const active = document.activeElement;
-      if (!active || active === document.body || isInWidget(active)) {
-        throw new Error('No focused app element to press a key on; pass selector or selectorSteps.');
-      }
-      el = active;
+    return { ...(await runDomAction(args, { hubBaseHref })), page: pageInfo(pageId) };
+  }
+
+  if (tool === 'replay_flow') {
+    const remaining = () => (expiresAt == null ? Infinity : expiresAt - getHubNow());
+    if (args._op === 'snapshot') return { docId: DOC_ID, problemSeq: latestProblemId(), page: pageInfo(pageId) };
+    if (args._op === 'problems') {
+      await waitForPendingInspections(Math.min(300, Math.max(0, remaining() - 50)));
+      return { docId: DOC_ID, problemSeq: latestProblemId(), page: pageInfo(pageId), newProblems: problemsSince(args.afterId, args.expectedDocId) };
     }
-
-    if (isDisabledTarget(el)) {
-      throw new Error(`Target element "${selector(el)}" is disabled.`);
-    }
-
-    let defaultPrevented = false;
-    let effect;
-    let valueRedacted = false;
-
-    if (args.action === 'click') {
-      for (const control of activationTargets(el).controls) {
-        if (isDisabledTarget(control)) throw new Error(`Target control "${selector(control)}" is disabled.`);
-      }
-      const navCheck = checkNavigationTarget(el, hubBaseHref);
-      if (!navCheck.ok) throw new Error(navCheck.error);
-      withAgentAction(() => {
-        el.focus?.({ preventScroll: true });
-        const ev = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window });
-        defaultPrevented = !el.dispatchEvent(ev);
-      });
-    } else if (args.action === 'focus') {
-      withAgentAction(() => {
-        el.focus?.();
-      });
-    } else if (args.action === 'scroll_into_view') {
-      withAgentAction(() => {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      });
-    } else if (args.action === 'type') {
-      const isTextarea = el instanceof HTMLTextAreaElement;
-      const isTextInput = isTextLikeInput(el);
-      const isEditable = el.isContentEditable === true;
-      if (!isTextarea && !isTextInput && !isEditable) {
-        throw new Error(`Cannot type into <${el.tagName.toLowerCase()}${el.getAttribute('type') ? ` type="${el.getAttribute('type')}"` : ''}>; target a text input, textarea, or contenteditable element.`);
-      }
-      if (isSensitiveControl(el)) valueRedacted = true;
-      withAgentAction(() => {
-        el.focus?.();
-        if (isEditable) {
-          if (args.clear) el.textContent = '';
-          const sel = window.getSelection?.();
-          if (sel) {
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            range.collapse(false);
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          let inserted = false;
-          try {
-            inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, args.text);
-          } catch {
-            inserted = false;
-          }
-          if (!inserted) {
-            el.textContent = (args.clear ? '' : el.textContent ?? '') + args.text;
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: args.text, inputType: 'insertText' }));
-          }
-        } else {
-          const next = args.clear ? args.text : `${el.value}${args.text}`;
-          setNativeControlValue(el, next);
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, data: args.text, inputType: 'insertText' }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      });
-    } else if (args.action === 'select') {
-      if (!(el instanceof HTMLSelectElement)) {
-        throw new Error(`Action "select" requires a <select> element (got <${el.tagName.toLowerCase()}>).`);
-      }
-      const option = [...el.options].find((o) => o.value === args.value || o.textContent.trim() === args.value);
-      if (!option) throw new Error(`Option "${args.value}" not found in <select>.`);
-      if (option.disabled) throw new Error(`Option "${args.value}" is disabled.`);
-      if (isSensitiveControl(el)) valueRedacted = true;
-      withAgentAction(() => {
-        el.focus?.();
-        el.value = option.value;
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-    } else if (args.action === 'press_key') {
-      effect = 'none';
-      const key = args.key;
-      withAgentAction(() => {
-        if (args.selector !== undefined || args.selectorSteps !== undefined) el.focus?.({ preventScroll: true });
-        const kd = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, composed: true });
-        defaultPrevented = !el.dispatchEvent(kd);
-
-        if (!defaultPrevented && key === 'Enter') {
-          const tag = el.tagName.toLowerCase();
-          if (tag === 'button' || ((tag === 'a' || tag === 'area') && el.hasAttribute('href'))) {
-            const navCheck = checkNavigationTarget(el, hubBaseHref);
-            if (!navCheck.ok) throw new Error(navCheck.error);
-            el.click();
-            effect = 'clicked';
-          } else if (isTextLikeInput(el) && el.form) {
-            const form = el.form;
-            const submitBtn = findDefaultSubmitButton(form);
-            if (submitBtn) {
-              if (!isDisabledTarget(submitBtn)) {
-                const navCheck = checkNavigationTarget(submitBtn, hubBaseHref);
-                if (!navCheck.ok) throw new Error(navCheck.error);
-                submitBtn.click();
-                effect = 'submitted';
-              }
-            } else {
-              const textInputs = [...form.elements].filter(isTextLikeInput);
-              if (textInputs.length === 1) {
-                const navCheck = checkNavigationTarget(form, hubBaseHref);
-                if (!navCheck.ok) throw new Error(navCheck.error);
-                form.requestSubmit();
-                effect = 'submitted';
-              }
-            }
-          }
-        }
-
-        el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true, composed: true }));
-      });
-    }
-
-    const source = extractElementSource(el);
-    return {
-      ok: true,
-      action: args.action,
-      defaultPrevented,
-      ...(args.action === 'press_key' && { effect }),
-      target: {
-        selector: redactText(selector(el)).slice(0, 240),
-        selectorSteps: verifyElementPath(el).selectorSteps,
-        tag: el.tagName.toLowerCase(),
-        ...(source?.file && { source }),
-      },
-      activeElement: describeActive(),
-      url: redactText(location.href),
-      page: pageInfo(pageId),
-      ...(valueRedacted && { valueRedacted: true }),
-    };
+    if (args._op !== 'step') throw new Error('Unsupported operation of replay_flow.');
+    const needed = args.step.action === 'navigate' ? 'navigate_page' : 'interact_element';
+    if (!(Array.isArray(effectiveTools) ? effectiveTools.includes(needed) : isMcpToolEnabled(getPolicy?.(), needed))) throw new Error(`Tool "${needed}" is not enabled.`);
+    return runReplayStep(args, { pageId, hubBaseHref, remaining, isCancelled: expired, onStepAck });
   }
 
   if (tool === 'navigate_page') {

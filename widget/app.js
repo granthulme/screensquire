@@ -1,10 +1,13 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
-import { createCapturesUi } from './captures-ui.js';
+import { FLOW_ACTIVE, createCapturesUi } from './captures-ui.js';
 import { emitExternalProblem, formatSourceHint, getProblems, onNavigation, onProblem, startRecording } from './context.js';
 import { createDictationUi } from './dictation.js';
 import { copyControl, h, icon, wordmark } from './dom.js';
 import { createFabController } from './fab.js';
-import { REPLAY_WINDOWS, REPLAY_WINDOW_LABELS, buildRegressionTestPrompt, buildReplayFixPrompt, formatReplaySummary, replayChipName, resliceReplayContext } from './flow.js';
+import {
+  REPLAY_WINDOWS, REPLAY_WINDOW_LABELS, buildFlowFixPrompt, buildFlowRegressionTestPrompt, buildMcpReplayPrompt, buildRegressionTestPrompt, buildReplayFixPrompt,
+  formatFlowSummary, formatReplaySummary, removeFlowKeyframe, replayChipName, resliceReplayContext,
+} from './flow.js';
 import { createGitUi } from './git-ui.js';
 import { LAYOUT_CSS, attachPanelLayout } from './layout.js';
 import { executeMcpTool, pageInfo } from './mcp.js';
@@ -54,8 +57,8 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
   box-shadow:0 0 0 2px var(--deep),0 6px 20px #000b,0 0 16px color-mix(in srgb,var(--act) 38%,transparent);z-index:2147483646;touch-action:none;user-select:none;cursor:grab;transition:transform .15s ease,box-shadow .15s ease}
 .fab:hover:not(.drag){background:var(--deep);transform:scale(1.06);box-shadow:0 0 0 2px var(--deep),0 8px 24px #000c,0 0 20px color-mix(in srgb,var(--act) 58%,transparent)}
 .fab.drag{cursor:grabbing;transition:none}.fab.busy{outline:2px solid var(--glow);outline-offset:3px}.fab img{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block;pointer-events:none}
-.root:not(.full)[data-x=left] :is(.panel,.rec){right:auto;left:var(--gap)}
-.root:not(.full)[data-y=top] :is(.panel,.rec){bottom:auto;top:var(--gap)}
+.root:not(.full)[data-x=left] :is(.panel,.rec,.flow-rec){right:auto;left:var(--gap)}
+.root:not(.full)[data-y=top] :is(.panel,.rec,.flow-rec){bottom:auto;top:var(--gap)}
 .root{--gap:16px;--w:390px;--h:600px;--bx:2px;--radius:12px}
 .panel{position:fixed;right:var(--gap);bottom:var(--gap);height:var(--h);background:var(--bg);
   border:1px solid color-mix(in srgb,var(--act) 45%,var(--line));border-radius:var(--radius);display:flex;box-shadow:0 16px 48px #000c,0 0 0 1px color-mix(in srgb,var(--act) 22%,transparent);z-index:2147483646;overflow:visible}
@@ -76,7 +79,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 @media(prefers-reduced-motion:reduce){.hist,.fab{transition:none!important}}
 .full .panel{inset:0;width:auto;height:auto;max-width:760px;margin:0 auto;border-width:0 1px;--radius:0px;border-radius:0;box-shadow:none}.full .panel-body{border-radius:0}
 header{min-height:47px;display:flex;align-items:center;gap:4px;padding:8px;border-bottom:1px solid var(--line)}
-.chat>header{min-height:0;padding:0;gap:0;border-bottom:0;flex-direction:column;align-items:stretch}
+.chat>header{flex:none;min-height:0;padding:0;gap:0;border-bottom:0;flex-direction:column;align-items:stretch}
 .brandbar{min-height:36px;display:flex;align-items:center;gap:6px;padding:4px 6px 4px 6px;background:var(--deep);border-bottom:1px solid var(--line)}
 .brandbar .ic{width:28px;height:28px;color:var(--dim)}.brandbar .ic:hover:not(:disabled){color:var(--text)}
 .brandbar .side[aria-expanded=true]{color:var(--link);background:var(--soft)}
@@ -124,8 +127,9 @@ a{color:var(--link)}
 .ask strong{font-weight:600;display:block;margin-bottom:6px}
 .row{display:flex;gap:6px;flex-wrap:wrap}
 .btn{border:1px solid var(--line);padding:5px 10px;font-size:13px}.btn.main{background:var(--act);border-color:var(--act);color:var(--onact)}.btn.main:hover:not(:disabled){background:var(--act2)}
-footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:8px}
-.chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}
+footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:8px;min-height:0}
+footer>.error{margin:0}footer>textarea{flex:none}
+.chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}.chips:not(:empty){min-height:76px}
 .chip{position:relative;border:1px solid var(--line);border-radius:6px;overflow:hidden}
 .chip>button:first-child{display:block;border-radius:0}.chip img{height:52px;min-width:52px;max-width:130px;object-fit:cover;display:block}
 .chip-icon{height:52px;min-width:64px;display:grid;place-items:center;background:var(--soft);color:var(--bad)}
@@ -137,8 +141,9 @@ footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:
 textarea{width:100%;resize:none;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:8px;min-height:58px;max-height:160px;field-sizing:content;font-size:16px}
 @media(min-width:481px){textarea{font-size:14px}}
 textarea::placeholder{color:var(--dim)}
-.bar{display:flex;flex-wrap:wrap;gap:1px;align-items:center}
+.bar{display:flex;flex-wrap:wrap;gap:1px;align-items:center;container-type:inline-size}
 .bar .tool-btn{display:flex;align-items:center;gap:2px;height:28px;padding:0 2px;font-size:12px}.bar .tool-btn svg{width:14px;height:14px}
+@container (max-width:430px){.bar .tool-btn{padding:0 4px}.bar .tool-btn svg{display:none}}
 .bar .mic-btn{margin-left:auto;margin-right:2px;flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:8px;color:var(--dim)}
 .bar .mic-btn:hover:not(:disabled){color:var(--text)}
 .bar .on{background:var(--bad);color:var(--onbad);animation:ss-pulse 1.4s ease-in-out infinite}.bar .on:hover{background:var(--bad);color:var(--onbad)}
@@ -148,10 +153,10 @@ textarea::placeholder{color:var(--dim)}
 .queue-bar{display:flex;flex-direction:column;gap:4px;max-height:150px;overflow:auto;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--deep);font-size:12.5px}
 .queue-head,.queue-item{display:flex;align-items:center;gap:6px;min-width:0}.queue-head{min-height:26px}.queue-head strong{font-weight:600;margin-right:auto}
 .queue-paused{color:var(--bad)}.queue-bar .btn{flex:none;padding:2px 8px;font-size:12px}
-.replay-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);color:var(--text);font-size:12.5px}
-.replay-sum{flex:1 1 150px;min-width:0;color:var(--dim)}
+.replay-bar,.pending-flow-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--soft);color:var(--text);font-size:12.5px}
+.replay-sum,.flow-sum{flex:1 1 150px;min-width:0;color:var(--dim)}
 .replay-bar .seg{flex:none;padding:1px}.replay-bar .seg button{padding:2px 7px;font-size:12px}
-.replay-bar .btn{flex:none;padding:3px 8px;font-size:12px}.replay-bar button:not([aria-pressed=true]):not(.main):hover:not(:disabled){background:var(--line)}
+:is(.replay-bar,.pending-flow-bar) .btn{flex:none;padding:3px 8px;font-size:12px}:is(.replay-bar,.pending-flow-bar) button:not([aria-pressed=true]):not(.main):hover:not(:disabled){background:var(--line)}
 .queue-item .ic{width:24px;height:24px;color:var(--dim)}.queue-item .ic svg{width:14px;height:14px}
 .queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .queue-thumb{flex:none;display:flex;align-items:center;gap:3px;color:var(--dim)}.queue-thumb img{width:30px;height:22px;object-fit:cover;border:1px solid var(--line);border-radius:4px;display:block}
@@ -197,6 +202,17 @@ textarea::placeholder{color:var(--dim)}
 .field-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}.field-check input{accent-color:var(--act)}
 .commit-note{color:var(--dim);font-size:13px}
 .rec{position:fixed;right:var(--gap);bottom:var(--gap);background:var(--bad);color:var(--onbad);border-radius:22px;padding:11px 16px;z-index:2147483646;font-weight:500}.rec:hover{background:var(--bad)!important}
+.flow-rec{position:fixed;right:var(--gap);bottom:var(--gap);max-width:calc(100vw - 2*var(--gap));display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 9px 7px 13px;background:var(--bg);border:1px solid var(--bad);border-radius:20px;color:var(--text);box-shadow:0 8px 24px #000a;font-size:13px;z-index:2147483646}
+.flow-dot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--bad)}
+.flow-status{font-variant-numeric:tabular-nums;margin-right:4px}
+.flow-rec .btn{padding:3px 10px}.flow-rec .stop{background:var(--bad);border-color:var(--bad);color:var(--onbad)}.flow-rec .stop:hover:not(:disabled){background:var(--bad)}
+.flow-rec .ic{width:26px;height:26px}.flow-rec .ic svg{width:14px;height:14px}
+.flow-note{flex-basis:100%;margin:0;color:var(--bad);font-size:12.5px;overflow-wrap:anywhere}
+.flow-frames{display:flex;gap:8px;flex:none;overflow-x:auto;padding-bottom:4px}
+.flow-frame{position:relative;flex:none;width:132px;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:var(--soft)}
+.flow-frame img{display:block;width:100%;height:78px;object-fit:cover;object-position:top}
+.flow-frame span{display:block;padding:3px 24px 3px 6px;font-size:11px;color:var(--dim)}
+.flow-frame .ic{position:absolute;right:0;bottom:0;width:22px;height:22px}.flow-frame .ic svg{width:12px;height:12px}
 .pick{position:fixed;inset:0;z-index:2147483647;background:#000c;cursor:crosshair;touch-action:none;outline:0}
 .pick canvas{position:absolute}.pick .box{position:absolute;border:2px solid var(--act);box-shadow:0 0 0 9999px #0008;pointer-events:none}
 .pick p{position:absolute;left:50%;top:12px;transform:translateX(-50%);margin:0;background:var(--bg);padding:6px 12px;border-radius:6px;white-space:nowrap;cursor:default}
@@ -340,6 +356,11 @@ function flash(text) {
   const el = h('p', { className: 'error', role: 'alert', textContent: text });
   chips.before(el);
   setTimeout(() => el.remove(), 7000);
+  if (flowRec.hidden) return;
+  flowRec.querySelector('.flow-note')?.remove(); // the chat is hidden while a flow is recorded
+  const note = h('p', { className: 'flow-note', role: 'alert', textContent: text });
+  flowRec.append(note);
+  setTimeout(() => note.remove(), 4000);
 }
 async function inOverlay(run) {
   modalActive = true;
@@ -384,6 +405,11 @@ const triage = createTriage({
 });
 fab.append(triage.badge);
 const rec = h('button', { type: 'button', className: 'rec', textContent: 'Stop clip', hidden: true, onclick: () => captures.stopClip() });
+const flowStatus = h('span', { className: 'flow-status' });
+const flowMarkBtn = h('button', { type: 'button', className: 'btn', textContent: 'Mark', title: 'Keep a keyframe of this moment', onclick: () => captures.markFlowKeyframe() });
+const flowStopBtn = h('button', { type: 'button', className: 'btn stop', textContent: 'Stop', title: 'Stop and attach this flow', onclick: () => captures.stopFlow() });
+const flowCancelBtn = button('close', 'Discard flow recording', () => captures.cancelFlow());
+const flowRec = h('div', { className: 'flow-rec', role: 'group', 'aria-label': 'Flow recording', hidden: true }, h('i', { className: 'flow-dot' }), flowStatus, flowMarkBtn, flowStopBtn, flowCancelBtn);
 const picks = h('div', { className: 'picks' });
 const repoBar = h('div', { className: 'repo', hidden: true });
 const log = h('div', { className: 'log', role: 'log' });
@@ -395,14 +421,29 @@ const replaySummary = h('span', { className: 'replay-sum' });
 const replayWindowBtns = REPLAY_WINDOWS.map((ms) => h('button', {
   type: 'button', textContent: REPLAY_WINDOW_LABELS[ms], title: `Show the last ${REPLAY_WINDOW_LABELS[ms]}`, 'aria-pressed': 'false', onclick: () => resliceReplayDraft(replayDraft(), ms),
 }));
-const replayFixBtn = h('button', { type: 'button', className: 'btn main', textContent: 'Fix issue', onclick: () => applyReplayPrompt((replay) => buildReplayFixPrompt(replay)) });
+const replayFixBtn = h('button', {
+  type: 'button', className: 'btn main', textContent: 'Fix issue', onclick: () => applyReplayPrompt((data, { isFlow }) => (isFlow ? buildFlowFixPrompt : buildReplayFixPrompt)(data)),
+});
 const replayTestBtn = h('button', {
   type: 'button', className: 'btn', textContent: 'Write regression test',
-  onclick: () => applyReplayPrompt((replay) => buildRegressionTestPrompt(replay, { hasChecks: state.checks.length > 0 })),
+  onclick: () => applyReplayPrompt((data, { isFlow, hasChecks }) => (isFlow ? buildFlowRegressionTestPrompt : buildRegressionTestPrompt)(data, { hasChecks })),
 });
+const replayMcpBtn = h('button', {
+  type: 'button', className: 'btn', textContent: 'Reproduce via MCP', title: 'Ask the agent to repeat these steps in this tab', hidden: true,
+  onclick: () => applyReplayPrompt((data, { isFlow, hasChecks }) => buildMcpReplayPrompt(data, { isRecordedFlow: isFlow, hasChecks })),
+});
+const replaySeg = h('div', { className: 'seg' }, ...replayWindowBtns);
 // Changed in place, so its buttons keep the focus.
-const replayBar = h('div', { className: 'replay-bar', role: 'group', 'aria-label': 'Instant replay options', hidden: true },
-  replaySummary, h('div', { className: 'seg' }, ...replayWindowBtns), replayFixBtn, replayTestBtn);
+const replayBar = h('div', { className: 'replay-bar', role: 'group', 'aria-label': 'Instant replay options', hidden: true }, replaySummary, replaySeg, replayFixBtn, replayTestBtn, replayMcpBtn);
+// For a stopped flow that did not fit. It stays when the chat is changed, like the attachments.
+const pendingFlowSummary = h('span', { className: 'flow-sum' });
+const pendingFlowBar = h('div', { className: 'pending-flow-bar', role: 'group', 'aria-label': 'Flow recording waiting to be attached', hidden: true },
+  pendingFlowSummary,
+  h('button', { type: 'button', className: 'btn main', textContent: 'Attach recorded flow', onclick: () => captures.attachPendingFlow() }),
+  h('button', { type: 'button', className: 'btn', textContent: 'Discard', title: 'Discard the recorded flow', onclick: () => {
+    captures.discardPendingFlow();
+    input.focus();
+  } }));
 const input = h('textarea', {
   placeholder: 'What should change?',
   'aria-label': 'Message',
@@ -425,6 +466,10 @@ const regionBtn = action('region', 'Region', 'Drag over part of the screen', () 
 const pickBtn = action('pick', 'Pick', 'Pick a page element', () => captures.attempt(captures.shootElement));
 pickBtn.hidden = companion;
 const clipBtn = action('clip', 'Clip', 'Record up to a minute', () => captures.attempt(captures.toggleClip));
+const FLOW_TITLE = 'Record a flow step by step, with a screenshot of each step';
+const toggleFlow = () => (captures.isRecordingFlow() ? captures.stopFlow() : captures.attempt(captures.startFlow));
+const flowBtn = action('flow', 'Flow', FLOW_TITLE, toggleFlow);
+flowBtn.hidden = companion;
 const REPLAY_TITLE = 'Save what just happened (recent actions, requests & errors)';
 const replayBtn = action('replay', 'Replay', REPLAY_TITLE, () => captures.attempt(captures.shootReplay));
 replayBtn.hidden = companion;
@@ -499,8 +544,8 @@ const chatBox = h(
   repoBar,
   log,
   triage.strip,
-  h('footer', {}, dictBar, origBar, queueBar, replayBar, chips, input, h('div', { className: 'bar' },
-    screenBtn, regionBtn, pickBtn, clipBtn, replayBtn, micBtn, stopBtn, sendBtn)),
+  h('footer', {}, dictBar, origBar, queueBar, pendingFlowBar, replayBar, chips, input, h('div', { className: 'bar' },
+    screenBtn, regionBtn, pickBtn, clipBtn, flowBtn, replayBtn, micBtn, stopBtn, sendBtn)),
 );
 const past = h('div', { className: 'past' });
 const search = h('input', { type: 'search', placeholder: 'Search chats', 'aria-label': 'Search chats', autocomplete: 'off', oninput: () => {
@@ -511,7 +556,7 @@ const hist = h('aside', { className: 'hist', 'aria-label': 'Chat history', onkey
   if (e.key === 'Escape' && !(e.target === search && search.value)) setHistory(false);
 } }, h('div', {}, h('header', {}, h('h2', { textContent: 'Chats' }), button('sidebar', 'Close chat history', () => setHistory(false))), search, past));
 const main = h('div', { className: 'panel', hidden: true }, h('div', { className: 'panel-body' }, hist, chatBox));
-root.append(fab, main, rec);
+root.append(fab, main, rec, flowRec);
 
 function setOpen(open) {
   keep(sessionStorage, 'open', open ? '1' : null);
@@ -601,6 +646,11 @@ const captures = createCapturesUi({
   reviewRedactions: (d, strokes) => reviewRedactions(d, strokes),
   updateSendBtn: () => updateSendBtn(),
   setOpen: (open) => setOpen(open),
+  flowUi: { btn: flowBtn, bar: flowRec, status: flowStatus, markBtn: flowMarkBtn, stopBtn: flowStopBtn, cancelBtn: flowCancelBtn },
+  onPendingFlowChange: (draft) => {
+    pendingFlowBar.hidden = !draft;
+    pendingFlowSummary.textContent = draft ? formatFlowSummary(draft.context.flow) : '';
+  },
 });
 const dictation = createDictationUi({
   BASE, host, shadow, main, chatBox, input, micBtn, dictBar, origBar,
@@ -924,6 +974,7 @@ function receive(m) {
       enqueueMcpCapture: captures.enqueueMcpCapture,
       hide: captures.hide,
       onActivity: showMcpActivity,
+      onStepAck: () => post({ t: 'mcpStepAck', reqId: m.reqId }),
     }).then(
       (result) => {
         if (!cancelledMcpReqs.has(m.reqId)) post({ t: 'mcpResult', reqId: m.reqId, ok: true, result });
@@ -1069,9 +1120,9 @@ function receive(m) {
   else if (m.t === 'gitDone') gitUi.handleGitDone(m.error);
   else if (m.t === 'error') flash(m.text);
   else if (m.t === 'attach') {
-    if (main.hidden) setOpen(true);
     addDraft({ ...m.capture, thumb: m.capture.images[0], name: 'From app' });
-  } else if (m.t === 'trigger') captures.attempt(m.kind === 'clip' ? captures.toggleClip : captures.shoot);
+  } else if (m.t === 'trigger') RUN[m.kind === 'clip' ? 'clip' : 'screen']();
+  if (['presence', 'mcp', 'mcpConfigSaved', 'chat'].includes(m.t)) renderReplayBar(); // what agents may do in the page has changed
   if (['chat', 'status', 'queue', 'queueStarted', 'queueError'].includes(m.t)) renderBar();
   if (['chat', 'status', 'queue', 'queueStarted', 'item'].includes(m.t)) {
     syncActiveChatFlag();
@@ -1094,7 +1145,7 @@ const showEmpty = (text, hints) => {
   }
 };
 function shortcutHints() {
-  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ...(companion ? [] : [['replay', 'Replay']]), ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ...(companion ? [] : [['flow', 'Flow'], ['replay', 'Replay']]), ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
   return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
 }
@@ -1202,9 +1253,12 @@ function renderChips() {
   renderReplayBar();
 }
 
-// ---------- instant replay ----------
-const replayDraft = () => state.drafts.findLast((d) => d.kind === 'instant replay');
-let lastAutoReplayPrompt = null; // as put into the message box, until it is sent or its replay is gone
+// ---------- instant replays and recorded flows ----------
+const isFlowDraft = (d) => d?.kind === 'recorded flow';
+const replayDraft = () => state.drafts.findLast((d) => isFlowDraft(d) || d.kind === 'instant replay'); // the one the bar is about
+const timelineOf = (d) => (isFlowDraft(d) ? d.context?.flow : d?.context?.replay);
+const canMcpReplay = () => !companion && ['replay_flow', 'interact_element'].every((id) => state.mcp?.effectiveTools?.includes(id));
+let lastAutoReplayPrompt = null; // as put into the message box, until it is sent or its attachment is gone
 function renderReplayBar() {
   const d = replayDraft();
   replayBar.hidden = !d;
@@ -1212,10 +1266,14 @@ function renderReplayBar() {
     lastAutoReplayPrompt = null;
     return;
   }
-  const replay = d.context?.replay;
-  replaySummary.textContent = replay ? formatReplaySummary(replay) : 'Timeline removed by redaction';
-  replayWindowBtns.forEach((btn, i) => btn.setAttribute('aria-pressed', String(Boolean(replay) && d.replayWindowMs === REPLAY_WINDOWS[i])));
-  for (const btn of [...replayWindowBtns, replayFixBtn, replayTestBtn]) btn.disabled = !replay;
+  const isFlow = isFlowDraft(d);
+  const data = timelineOf(d);
+  replayBar.setAttribute('aria-label', isFlow ? 'Recorded flow options' : 'Instant replay options');
+  replaySummary.textContent = data ? (isFlow ? formatFlowSummary : formatReplaySummary)(data) : 'Timeline removed by redaction';
+  replaySeg.hidden = isFlow;
+  replayMcpBtn.hidden = !canMcpReplay();
+  replayWindowBtns.forEach((btn, i) => btn.setAttribute('aria-pressed', String(Boolean(data) && d.replayWindowMs === REPLAY_WINDOWS[i])));
+  for (const btn of [...replayWindowBtns, replayFixBtn, replayTestBtn, replayMcpBtn]) btn.disabled = !data;
 }
 // Shows another part of what was recorded. The picture stays.
 function resliceReplayDraft(d, windowMs) {
@@ -1227,9 +1285,10 @@ function resliceReplayDraft(d, windowMs) {
 }
 // Takes the place of the last such prompt, and never of what the user has written.
 function applyReplayPrompt(build) {
-  const replay = replayDraft()?.context?.replay;
-  if (!replay) return;
-  const next = build(replay);
+  const d = replayDraft();
+  const data = timelineOf(d);
+  if (!data) return;
+  const next = build(data, { isFlow: isFlowDraft(d), hasChecks: state.checks.length > 0 });
   const text = input.value;
   if (!text.trim() || text === lastAutoReplayPrompt) input.value = next;
   else if (lastAutoReplayPrompt && text.includes(lastAutoReplayPrompt)) input.value = text.replace(lastAutoReplayPrompt, () => next);
@@ -1240,7 +1299,7 @@ function applyReplayPrompt(build) {
 }
 // Says whether it was added.
 function addDraft(d) {
-  if (main.hidden) setOpen(true); // taken with a shortcut while the chat was closed
+  if (main.hidden && !captures.isRecordingFlow()) setOpen(true); // taken with a shortcut while the chat was closed, or sent by the app
   if (state.drafts.length >= MAX_DRAFTS) {
     flash(DRAFTS_FULL);
     return false;
@@ -1303,9 +1362,38 @@ function preview(d) {
   const bar = h('div', { className: 'preview-src' }, path, h('div', { className: 'preview-src-actions' }, copy.message, copy.button));
   const note = h('div', { className: 'preview-note' });
   const data = h('pre', { tabIndex: 0 });
+  const frames = h('div', { className: 'flow-frames', role: 'group', 'aria-label': 'Keyframes' });
+  const closeBtn = button('close', 'Close', close);
   const sheet = h('div', { className: 'sheet' },
-    h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, button('close', 'Close', close))),
-    note, bar, data);
+    h('header', {}, 'Data sent with this capture', h('div', { className: 'row' }, mark, closeBtn)),
+    note, bar, frames, data);
+  function removeFrame(i) {
+    const change = removeFlowKeyframe(d, i);
+    if (!change) return;
+    Object.assign(d, change);
+    renderChips();
+    if (canAnnotate(d)) { // can be drawn on from now on, so the sheet gets that button
+      close();
+      preview(d).focus();
+      return;
+    }
+    refresh();
+    (frames.querySelectorAll('button')[Math.min(i, d.images.length - 1)] ?? closeBtn).focus();
+  }
+  function drawFrames() {
+    const list = isFlowDraft(d) && d.images?.length ? d.context?.flow?.keyframes : null;
+    frames.hidden = !Array.isArray(list);
+    if (frames.hidden) return;
+    const only = d.images.length <= 1;
+    frames.replaceChildren(...list.map((kf, i) => {
+      const remove = button('close', `Remove keyframe #${i + 1}`, () => removeFrame(i));
+      remove.disabled = only;
+      return h('div', { className: 'flow-frame' },
+        h('img', { src: (only ? d.thumb : d.keyframeThumbs?.[i]) ?? d.images[i], alt: `Keyframe #${i + 1}` }), // the thumb has what was drawn on the image
+        h('span', { textContent: `#${i + 1} · +${(kf.offsetMs / 1000).toFixed(1)}s · ${kf.trigger}` }),
+        remove);
+    }));
+  }
   function close() {
     sheet.remove();
     if (activePreview?.sheet === sheet) activePreview = null;
@@ -1317,11 +1405,13 @@ function preview(d) {
     bar.hidden = !path.textContent;
     note.textContent = d.context?.pickedElement?.note ?? '';
     note.hidden = !note.textContent;
+    drawFrames();
     data.textContent = JSON.stringify(d.context, null, 2);
   }
   refresh();
   activePreview = { draft: d, sheet, refresh };
   chatBox.append(sheet);
+  return closeBtn;
 }
 
 // ---------- preferences and shortcuts ----------
@@ -1343,6 +1433,7 @@ function applyPrefs(next) {
     region: [regionBtn, 'Drag over part of the screen'],
     pick: [pickBtn, 'Pick a page element'],
     clip: [clipBtn, 'Record up to a minute'],
+    flow: [flowBtn, FLOW_TITLE],
     replay: [replayBtn, REPLAY_TITLE],
     dictate: [micBtn, 'Dictate with your voice — right-click to choose microphone'],
   };
@@ -1362,14 +1453,16 @@ function savePrefs(change) {
   unsaved = !post({ t: 'prefs', prefs });
 }
 
+const unlessFlow = (run) => () => (captures.isRecordingFlow() ? flash(FLOW_ACTIVE) : run());
 const RUN = {
-  screen: () => captures.attempt(captures.shoot),
-  region: () => captures.attempt(captures.shootRegion),
-  pick: () => !companion && captures.attempt(captures.shootElement),
-  clip: () => captures.attempt(captures.toggleClip),
-  replay: () => !companion && captures.attempt(captures.shootReplay),
+  screen: unlessFlow(() => captures.attempt(captures.shoot)),
+  region: unlessFlow(() => captures.attempt(captures.shootRegion)),
+  pick: unlessFlow(() => !companion && captures.attempt(captures.shootElement)),
+  clip: unlessFlow(() => captures.attempt(captures.toggleClip)),
+  flow: () => !companion && toggleFlow(),
+  replay: unlessFlow(() => !companion && captures.attempt(captures.shootReplay)),
   dictate: () => dictation.toggleDictation({ fromShortcut: true }),
-  chat: () => !companion && host.ownerDocument === document && !captures.isClipping() && setOpen(main.hidden),
+  chat: () => !companion && host.ownerDocument === document && !captures.isClipping() && !captures.isRecordingFlow() && setOpen(main.hidden),
 };
 // On the window and first in line, so shortcuts work with the chat closed and the app does not also react.
 function onShortcut(e) {

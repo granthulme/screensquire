@@ -166,8 +166,9 @@ export function createHub(options = {}) {
   const mcp = createHubMcp({
     config, mcpAt, token, tokenIsFromFile, isLoopback, packageVersion: PACKAGE_VERSION,
     allSockets, socketMeta, appStates, sourceResolver,
-    mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs,
+    mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs, mcpNavUnloadWaitMs: options.mcpNavUnloadWaitMs ?? 12_000,
     broadcastAll, isClosed, quietly,
+    getRecentServerErrors: (opts) => serverLogs.recent(opts),
     getServerErrorGroups: (opts) => serverLogs.groupedRecent({ ...opts, resolvedBeforeMs: latestChangedMtimeMs }),
   });
 

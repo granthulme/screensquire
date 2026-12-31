@@ -20,6 +20,7 @@ import {
   enrichToolResult,
   sanitizePayload,
   serializeMcpJson,
+  validateToolArgs,
 } from '../src/mcp.js';
 import { runMcpStdio } from '../src/mcp-stdio.js';
 import { summarise } from '../src/prompt.js';
@@ -155,19 +156,19 @@ test('MCP policy defaults, damaged fail-closed, Full mode, custom preservation &
     assert.equal(readUserMcp(file).damaged, true);
     assert.equal(readUserMcp(file).mode, 'off');
 
-    // Full mode with DEFAULT_MCP_TOOLS -> all 8 tools enabled!
+    // Full mode with DEFAULT_MCP_TOOLS -> all 9 tools enabled!
     const fullEff = resolveEffectiveMcp({ user: { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } } });
     assert.deepEqual(fullEff.effectiveTools, MCP_TOOL_IDS);
-    assert.equal(fullEff.effectiveTools.length, 8);
+    assert.equal(fullEff.effectiveTools.length, 9);
 
-    // Switching Custom (2 tools) -> Full (8) -> Read-only (5) -> Custom (preserves 2 tools)
+    // Switching Custom (2 tools) -> Full (9) -> Read-only (5) -> Custom (preserves 2 tools)
     const customTools = { ...OFF_MCP_TOOLS, get_page_context: true, interact_element: true };
     const saved1 = writeUserMcp(file, { mode: 'custom', autoAttach: true, tools: customTools });
     if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(resolveEffectiveMcp({ user: saved1 }).effectiveTools, ['get_page_context', 'interact_element']);
 
     const savedFull = writeUserMcp(file, { ...readUserMcp(file), mode: 'full' });
-    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 8);
+    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 9);
 
     const savedRead = writeUserMcp(file, { ...readUserMcp(file), mode: 'read-only' });
     assert.deepEqual(resolveEffectiveMcp({ user: savedRead }).effectiveTools, READ_ONLY_MCP_TOOLS);
@@ -247,7 +248,7 @@ test('prefsFile sibling mcp.json isolation, prefs reset immunity & external mcp.
     // External write to mcp.json on disk -> picked up and broadcast via { t: 'mcp' }
     writeUserMcp(expectedMcpPath, { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
     const pushed = await client.waitFor((m) => m.t === 'mcp' && m.mcp.user.mode === 'full', 3000);
-    assert.equal(pushed.mcp.effectiveTools.length, 8);
+    assert.equal(pushed.mcp.effectiveTools.length, 9);
     await client.close();
   } finally {
     await hub?.close();
@@ -1191,4 +1192,342 @@ test('both tabs reloading, chat-scoped x-screensquire-chat routing, immediate qu
     await remoteHub?.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// =========================================================================
+// replay_flow
+// =========================================================================
+
+const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const click = (selector = '#go', more = {}) => ({ action: 'click', selector, ...more });
+const FULL = { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } };
+
+// A hub and what stands in for a page. `page.onStep` decides what a step does: what it returns is added to the answer of the
+// page, null leaves the hub without one, and an error is a step that failed.
+async function replaySite(t, { policy = FULL, config = {}, ...options } = {}) {
+  const dir = makeTmp();
+  const mcpPath = path.join(dir, 'cfg/mcp.json');
+  writeUserMcp(mcpPath, policy);
+  const hub = await startHub({ config: fakeConfig(dir, config), token: 'tok', prefsFile: path.join(dir, 'cfg/preferences.json'), mcpReconnectGraceMs: 400, ...options });
+  t.after(async () => {
+    await hub.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const page = {
+    docId: 'doc-1', url: 'http://127.0.0.1/start', title: 'App', seq: 0, problems: [], steps: [], shots: [], tab: null, onStep: () => ({}),
+    fail(fields = {}) {
+      page.problems.push({ id: ++page.seq, kind: 'console', summary: 'Error: boom', detail: 'boom', at: new Date().toISOString(), ...fields });
+    },
+    load(url, docId) { // another document, whose numbers start again
+      Object.assign(page, { url, docId, seq: 0, problems: [] });
+    },
+    info: () => ({ pageId: 'p1', url: page.url, title: page.title, visible: true, visibilityState: 'visible' }),
+    async connect(pageId = 'p1') {
+      const tab = await openWs(`${hub.url.replace('http', 'ws')}/ws`, { t: 'hello', token: 'tok', join: false, page: { ...page.info(), pageId, mcp: 1 } }, { autoReply: page.reply });
+      await tab.waitFor((m) => m.t === 'presence');
+      page.tab = tab;
+      return tab;
+    },
+    async reply(m, ws) {
+      if (m.tool === 'capture_screenshot') {
+        page.shots.push(m.args);
+        return { ok: true, result: { image: PIXEL, width: 1, height: 1, page: page.info() } };
+      }
+      const { _op, step, afterId, sinceProblemId, expectedDocId } = m.args;
+      if (_op === 'step') {
+        page.steps.push(step.action);
+        const done = await page.onStep(step, { ws, ack: () => ws.send(JSON.stringify({ t: 'mcpStepAck', reqId: m.reqId })) });
+        if (done === null) return undefined;
+        return { ok: true, result: { ok: true, action: step.action, ...state(sinceProblemId, expectedDocId), ...done } };
+      }
+      return { ok: true, result: _op === 'problems' ? state(afterId, expectedDocId) : { ...state(), newProblems: undefined } };
+    },
+  };
+  const state = (afterId, expectedDocId) => ({
+    docId: page.docId, problemSeq: page.seq, page: page.info(),
+    newProblems: page.problems.filter((p) => p.id > (expectedDocId && expectedDocId !== page.docId ? 0 : afterId ?? 0)).map(({ id: _, ...p }) => p),
+  });
+  await page.connect();
+  const call = async (args, name = 'replay_flow') => (await postMcp(`${hub.url}/mcp`, 'tok', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).json;
+  const replay = async (steps, args = {}) => {
+    const json = await call({ steps, settleMs: 0, ...args });
+    assert.ok(json.result && !json.result.isError, JSON.stringify(json));
+    return JSON.parse(json.result.content.find((c) => c.type === 'text').text);
+  };
+  return { hub, page, call, replay, setPolicy: (next) => writeUserMcp(mcpPath, next) };
+}
+const later = (ms, run) => setTimeout(run, ms);
+
+test('replay_flow is only there in Full mode, or where it was chosen, and a project can take it away', () => {
+  const tools = (policy) => resolveEffectiveMcp(policy).effectiveTools;
+  assert.equal(READ_ONLY_MCP_TOOLS.length, 5);
+  assert.equal(DEFAULT_MCP.tools.replay_flow, false);
+  assert.equal(OFF_MCP_TOOLS.replay_flow, false);
+  assert.equal(tools({}).includes('replay_flow'), false);
+  assert.ok(tools({ user: FULL }).includes('replay_flow'));
+  assert.equal(tools({ user: FULL, project: { mode: 'read-only' } }).includes('replay_flow'), false);
+  assert.equal(tools({ user: FULL, override: { mode: 'custom', tools: { ...DEFAULT_MCP_TOOLS } } }).includes('replay_flow'), false);
+});
+
+test('the arguments of replay_flow are checked, with all the time it may wait', () => {
+  const check = (steps, more) => validateToolArgs('replay_flow', { steps, ...more });
+  const all = [
+    click(), { action: 'type', selectorSteps: ['#a'], text: '' }, { action: 'select', selector: 's', value: 'x' }, { action: 'press_key', key: 'Enter' },
+    { action: 'check', selector: '#c', checked: false }, { action: 'submit', selector: 'form' }, { action: 'navigate', url: '/x' }, { action: 'wait' },
+  ];
+  const out = check(all, { extra: 1 });
+  assert.deepEqual([out.settleMs, out.stopOnError, out.stopOnRuntimeError, out.captureFinalScreenshot, out.maxWidth], [250, true, false, false, 1280]);
+  assert.equal('extra' in out, false);
+  assert.deepEqual(out.steps[1], { action: 'type', selectorSteps: ['#a'], text: '', clear: false });
+  assert.equal(out.steps[7].waitMs, 200);
+  const refused = [
+    [[], /1 to 25/], [undefined, /1 to 25/], [Array(26).fill(click()), /1 to 25/], [['x'], /must be an object/], [[{ action: 'focus', selector: 'a' }], /steps\[0\]\.action/],
+    [[{ action: 'click' }], /requires "selector"/], [[{ action: 'submit' }], /requires "selector"/], [[{ action: 'type', selector: 'a' }], /steps\[0\]\.text/],
+    [[{ action: 'select', selector: 'a' }], /steps\[0\]\.value/], [[{ action: 'check', selector: 'a' }], /steps\[0\]\.checked/], [[{ action: 'press_key' }], /steps\[0\]\.key/],
+    [[{ action: 'navigate' }], /steps\[0\]\.url/], [[{ action: 'wait', waitMs: 3001 }], /waitMs/], [[click('a', { delayMs: 2001 })], /delayMs/], [[click('a', { label: 'x'.repeat(121) })], /label/],
+    [Array(6).fill({ action: 'wait', waitMs: 3000 }), /18000 ms/], [Array(11).fill(click()), /16500 ms/, { settleMs: 1500 }],
+  ];
+  for (const [steps, message, more] of refused) assert.throws(() => check(steps, more), message, JSON.stringify(steps));
+  assert.equal(check(Array(11).fill(click('a', { delayMs: 0 })), { settleMs: 1500 }).steps.length, 11);
+  assert.deepEqual(validateToolArgs('capture_screenshot', { target: 'viewport', _maskTyped: true }), { target: 'viewport', maxWidth: 1440 });
+});
+
+test('a replay reports what each step did, and each problem once', async (t) => {
+  const { page, replay, call } = await replaySite(t);
+  page.fail({ summary: 'Error: before the replay' });
+  page.onStep = (step) => {
+    if (step.selector === '#bad') page.fail();
+    return { target: { selector: step.selector, tag: 'button' } };
+  };
+  const out = await replay([click('#a', { label: 'First' }), click('#bad'), { action: 'wait', waitMs: 0 }]);
+  assert.deepEqual([out.ok, out.completed, out.completedSteps, out.executedSteps, out.totalSteps, out.stoppedReason], [true, true, 3, 3, 3, undefined]);
+  assert.deepEqual(out.steps.map((s) => [s.index, s.action, s.ok, s.newProblemCount]), [[0, 'click', true, 0], [1, 'click', true, 1], [2, 'wait', true, 0]]);
+  assert.equal(out.steps[0].label, 'First');
+  assert.deepEqual(out.newProblems.map((p) => [p.summary, p.stepIndex, p.late]), [['Error: boom', 1, undefined]]);
+  assert.equal(out.totalNewProblems, 1);
+  assert.deepEqual([out.page.url, '_scrubValues' in out, page.steps.length], ['http://127.0.0.1/start', false, 2]);
+
+  const stopped = await replay([click('#bad'), click('#a')], { stopOnRuntimeError: true });
+  assert.deepEqual([stopped.ok, stopped.stoppedReason, stopped.steps.length], [false, 'runtime_error', 1]);
+
+  // An ordinary screenshot is not masked, whatever is asked for.
+  await call({ target: 'viewport', _maskTyped: true }, 'capture_screenshot');
+  assert.equal('_maskTyped' in page.shots[0], false);
+});
+
+test('a definite failure ends a replay unless told otherwise, one that is unknown always does', async (t) => {
+  const { page, replay } = await replaySite(t, { mcpCallBudgetMs: 1200 });
+  page.onStep = (step) => {
+    if (step.selector === '#gone') throw new Error('No app element matches "#gone".');
+    return step.selector === '#hangs' ? null : {};
+  };
+  const first = await replay([click('#gone'), click()]);
+  assert.deepEqual([first.stoppedReason, first.steps.length, first.steps[0].outcome], ['step_error', 1, 'failed']);
+  assert.match(first.steps[0].error, /No app element/);
+  const on = await replay([click('#gone'), click()], { stopOnError: false });
+  assert.deepEqual([on.ok, on.completed, on.stoppedReason, on.steps.map((s) => s.ok)], [false, true, undefined, [false, true]]);
+  const hung = await replay([click('#hangs'), click()], { stopOnError: false });
+  assert.deepEqual([hung.stoppedReason, hung.steps.length, hung.steps[0].outcome], ['timeout', 1, 'unknown']);
+});
+
+test('a replay follows the page to other documents, and tells their problems from those it knows', async (t) => {
+  const { page, replay } = await replaySite(t, { mcpNavUnloadWaitMs: 300 });
+  page.fail({ summary: 'Error: before the replay' });
+  page.onStep = (step, { ws }) => {
+    if (step.action !== 'navigate') return {};
+    if (step.url === '#same') return { navigating: false, status: 'unchanged' };
+    if (step.url === '#other') {
+      page.url = 'http://127.0.0.1/start#other';
+      later(20, () => page.tab.send({ t: 'tabMeta', ...page.info() }));
+    } else if (step.url === '/next') {
+      later(20, async () => {
+        ws.close();
+        page.load('http://127.0.0.1/next', 'doc-2');
+        page.fail({ summary: 'Error: on load' });
+        await page.connect();
+      });
+    }
+    return { navigating: true };
+  };
+  const out = await replay([{ action: 'navigate', url: '#other' }, { action: 'navigate', url: '#same' }, { action: 'navigate', url: '/next' }, click()]);
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.deepEqual(out.steps.map((s) => [s.status, s.navigated, s.newProblemCount]), [['navigated', true, 0], ['unchanged', false, 0], ['navigated', true, 1], [undefined, undefined, 0]]);
+  assert.match(out.steps[2].url, /\/next$/);
+  assert.deepEqual(out.newProblems.map((p) => [p.summary, p.stepIndex]), [['Error: on load', 2]]);
+
+  const never = await replay([{ action: 'navigate', url: '/never' }, click()], { stopOnError: false });
+  assert.deepEqual([never.stoppedReason, never.steps.length, never.steps[0].status, never.steps[0].outcome], ['timeout', 1, 'navigating', 'unknown']);
+});
+
+test('a replay waits for a slow server with the old page still there, and only then for the new one', async (t) => {
+  const { page, replay } = await replaySite(t, { mcpReconnectGraceMs: 300, mcpNavUnloadWaitMs: 3000 });
+  page.onStep = (step, { ws }) => {
+    if (step.action !== 'click') return {};
+    later(800, () => {
+      ws.close();
+      later(150, () => {
+        page.load('http://127.0.0.1/slow', 'doc-2');
+        page.connect();
+      });
+    });
+    return { navigating: true, effect: 'clicked' };
+  };
+  const out = await replay([click(), { action: 'type', selector: '#q', text: 'hello' }]);
+  assert.deepEqual(out.steps.map((s) => [s.action, s.ok, s.navigated]), [['click', true, true], ['type', true, undefined]]);
+  assert.equal(out.steps[0].effect, 'clicked');
+  assert.match(out.steps[1].url, /\/slow$/);
+});
+
+test('a page that goes away during a step is only taken for a navigation when the step had begun and could cause one', async (t) => {
+  const { page, replay } = await replaySite(t);
+  let docs = 1;
+  const leave = ({ acked, reload = true }) => (step, { ws, ack }) => {
+    if (acked) ack();
+    later(20, async () => {
+      ws.close();
+      if (reload) page.load('http://127.0.0.1/after', `doc-${++docs}`);
+      await page.connect();
+    });
+    return null;
+  };
+  const steps = [click(), { action: 'wait', waitMs: 0 }];
+  page.onStep = leave({ acked: true });
+  for (const step of [click(), { action: 'submit', selector: 'form' }, { action: 'press_key', key: 'Enter' }]) {
+    const out = await replay([step, { action: 'wait', waitMs: 0 }]);
+    assert.deepEqual([out.ok, out.steps[0].navigated, out.steps.length], [true, true, 2], step.action);
+    assert.match(out.steps[0].url, /\/after$/);
+  }
+  const unknown = async (what, list = steps) => {
+    const out = await replay(list, { stopOnError: false });
+    assert.deepEqual([out.ok, out.stoppedReason, out.steps.length, out.steps[0].outcome], [false, 'disconnected', 1, 'unknown'], what);
+  };
+  await unknown('typing', [{ action: 'type', selector: '#a', text: 'x' }, ...steps]);
+  await unknown('checking', [{ action: 'check', selector: '#a', checked: true }, ...steps]);
+  page.onStep = leave({ acked: false });
+  await unknown('not begun');
+  page.onStep = leave({ acked: true, reload: false });
+  await unknown('the same document');
+});
+
+test('an error of the server that comes a little later still belongs to the last step', async (t) => {
+  const { hub, page, replay } = await replaySite(t);
+  page.onStep = (step) => {
+    if (step.selector === '#late') later(150, () => hub.serverLogs.ingest({ message: 'Error: late one' }));
+    return {};
+  };
+  const out = await replay([click(), click('#late')], { stopOnRuntimeError: true });
+  assert.deepEqual(out.newProblems.map((p) => [p.kind, p.summary, p.stepIndex, p.late]), [['server', 'Error: late one', 1, true]]);
+  assert.deepEqual([out.steps[1].newProblemCount, out.stoppedReason], [1, 'runtime_error']);
+});
+
+test('a replay runs nothing that is not allowed, also when that changes on the way', async (t) => {
+  const { page, call, replay, setPolicy } = await replaySite(t);
+  const only = (...ids) => ({ mode: 'custom', autoAttach: true, tools: { ...OFF_MCP_TOOLS, ...Object.fromEntries(ids.map((id) => [id, true])) } });
+  const refused = async (steps, tool) => {
+    const { result } = await call({ steps });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, new RegExp(`"${tool}" is disabled`));
+  };
+  setPolicy({ mode: 'read-only', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
+  await refused([click()], 'replay_flow');
+  setPolicy(only('replay_flow', 'navigate_page'));
+  await refused([click()], 'interact_element');
+  setPolicy(only('replay_flow', 'interact_element'));
+  await refused([{ action: 'navigate', url: '/x' }], 'navigate_page');
+  assert.deepEqual(page.steps, []);
+
+  const out = await replay([click(), { action: 'navigate', url: '/x' }], { captureFinalScreenshot: true });
+  assert.deepEqual([out.stoppedReason, out.steps[1].outcome, page.steps], ['policy_revoked', 'not_run', ['click']]);
+  assert.match(out.finalScreenshotSkipped, /"capture_screenshot" is disabled/);
+
+  setPolicy(FULL);
+  const second = await page.connect('p2');
+  const { result } = await call({ steps: [click()] });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /specify pageId/);
+  assert.equal((await replay([click()], { pageId: 'p1' })).ok, true);
+  await second.close();
+});
+
+test('the screenshot at the end of a replay is asked for without typed text', async (t) => {
+  const { page, call } = await replaySite(t);
+  const { result } = await call({ steps: [click()], settleMs: 0, captureFinalScreenshot: true, maxWidth: 640 });
+  assert.deepEqual(result.content.map((c) => c.type), ['image', 'text']);
+  assert.deepEqual(page.shots, [{ target: 'viewport', maxWidth: 640, _maskTyped: true }]);
+  const report = JSON.parse(result.content[1].text);
+  assert.deepEqual([report.typedTextMasked, 'finalScreenshot' in report], [true, false]);
+});
+
+test('values given to a replay are taken out of what the page repeats of them, and out of nothing else', async (t) => {
+  const { hub, page, replay } = await replaySite(t);
+  const values = ['step', 'new', 'error', 'bad"quote', 'jane doe'];
+  page.title = 'About jane doe';
+  page.onStep = (step) => {
+    if (step.action === 'select') throw new Error('Requested option was not found in <select> for error.');
+    if (step.text === 'xy') return { valueRedacted: true, target: { selector: '#pin-xy', selectorSteps: ['#pin-xy'], tag: 'input' } };
+    if (step.text === 'jane doe') {
+      page.url = 'http://127.0.0.1/search?q=jane+doe&p=jane%20doe';
+      page.fail({ kind: 'network', summary: 'POST /users/jane%20doe -> 500', method: 'POST', status: 500, url: 'http://127.0.0.1/users/jane%20doe', detail: 'x' });
+      page.fail({ kind: 'network', summary: 'POST /api -> 422', method: 'POST', status: 422, url: 'http://127.0.0.1/api', detail: '{"message":"bad\\"quote is new"}', error: 'jane doe', operationName: 'new' });
+      hub.serverLogs.ingest({ message: 'Error: no such user jane doe', method: 'POST', url: '/users/jane%20doe', status: 500 });
+      return { activeElement: '#jane doe', target: { selector: '#step', selectorSteps: ['#plain'], tag: 'input' } };
+    }
+    return {};
+  };
+  const out = await replay([...values.map((text) => ({ action: 'type', selector: '#a', text })), { action: 'type', selector: '#pin', text: 'xy' }, { action: 'select', selector: 's', value: 'error' }]);
+  assert.deepEqual([out.stoppedReason, out.steps.length, out.totalSteps], ['step_error', 7, 7]);
+  assert.deepEqual(out.steps.map((s) => s.action), [...Array(6).fill('type'), 'select']);
+  assert.deepEqual(out.newProblems.map((p) => [p.kind, p.stepIndex]), [['network', 4], ['server', 4]], 'the request the server error explains is not told twice');
+  const [api, server] = out.newProblems;
+  assert.deepEqual([server.correlated.method, server.correlated.status, server.correlated.tentative], ['POST', 500, false]);
+  assert.equal(server.correlated.path, '/users/<supplied value>');
+  assert.equal(api.detail, '{"message":"<supplied value> is <supplied value>"}');
+  assert.deepEqual([api.error, api.operationName], ['<supplied value>', '<supplied value>']);
+  assert.equal(out.page.title, 'About <supplied value>');
+  assert.equal(out.page.url, 'http://127.0.0.1/search?q=<supplied value>&p=<supplied value>');
+  assert.deepEqual([out.steps[4].target.selector, out.steps[4].target.selectorSteps, out.steps[4].activeElement], ['#<supplied value>', ['#plain'], '#<supplied value>']);
+  assert.deepEqual([out.steps[5].target.selector, out.steps[5].target.selectorSteps], ['#pin-<supplied value>', null]);
+  assert.match(out.steps[5].target.selectorStepsOmitted, /supplied input value/);
+  assert.equal(out.steps[6].outcome, 'failed');
+  assert.equal(/jane|bad\\*"quote/.test(JSON.stringify(out)), false);
+});
+
+test('the sources in a replay are resolved, and its paths are cleaned', () => {
+  const dir = makeTmp();
+  try {
+    mkdirSync(path.join(dir, 'src'));
+    writeFileSync(path.join(dir, 'src/new.js'), 'one\ntwo\n');
+    const file = path.join(dir, 'src/new.js');
+    const [{ text }] = enrichToolResult('replay_flow', {
+      page: { url: 'http://127.0.0.1/' },
+      steps: [{ index: 0, action: 'click', ok: true, target: { selector: '#a', selectorSteps: ['#a'], source: { file, line: 2 } } }],
+      newProblems: [{ kind: 'server', summary: 'x', detail: `at ${file}`, source: { file: 'src/new.js', line: 2 }, stepIndex: 0 }],
+      _scrubValues: ['new'],
+    }, { sourceResolver: createSourceResolver({ cwd: dir }) });
+    const out = JSON.parse(text);
+    assert.equal(out.steps[0].target.source.file, 'src/new.js');
+    assert.deepEqual(out.steps[0].target.selectorSteps, ['#a']);
+    assert.equal(out.newProblems[0].source.file, 'src/new.js');
+    assert.equal(text.includes(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a report of a replay that is too long keeps the first step, those that failed and the last', () => {
+  const steps = Array.from({ length: 25 }, (_, index) => ({
+    index, action: 'click', ok: index !== 24 && index !== 7, newProblemCount: 2,
+    target: { selector: `#s${index}`, selectorSteps: Array(12).fill('x'.repeat(400)), tag: 'a' }, activeElement: 'y'.repeat(240),
+    ...((index === 24 || index === 7) && { error: 'It failed.', outcome: 'failed' }),
+  }));
+  const newProblems = Array.from({ length: 50 }, (_, i) => ({ kind: 'console', summary: `Problem ${i}`, detail: 'z'.repeat(4000), stepIndex: i % 25 }));
+  const text = serializeMcpJson({ ok: false, stoppedReason: 'step_error', steps, newProblems, page: { url: 'http://127.0.0.1/' } });
+  assert.ok(Buffer.byteLength(text) <= MAX_MCP_TEXT_BYTES);
+  const out = JSON.parse(text);
+  assert.equal(out.truncated, true);
+  assert.deepEqual(out.steps.map((s) => s.index), [0, 7, 24]);
+  assert.equal(out.steps.at(-1).error, 'It failed.');
+  assert.equal(out.omitted.steps, 22);
+  assert.ok(out.newProblems.some((p) => p.stepIndex === 24));
+  assert.ok(out.omitted.newProblems > 0);
 });

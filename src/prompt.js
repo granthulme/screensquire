@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { REPLAY_WINDOW_LABELS } from '../widget/flow.js';
+import { MAX_FLOW_KEYFRAMES, REPLAY_WINDOW_LABELS, trimFlowEvents } from '../widget/flow.js';
 import { parseStackLine } from '../widget/stack.js';
 import { formatSourceLocation } from './sourcemap.js';
 
@@ -70,7 +70,7 @@ const operation = (x) => (x.operationName ? ` (${line(x.operationName, 80)})` : 
 const errorCount = ({ count, countTruncated }) => (count > 1 || countTruncated ? ` (${Number(count)}${countTruncated ? '+' : ''} errors)` : '');
 const at = (source) => (source?.file ? ` (${line(formatSourceLocation(source), 160)})` : '');
 
-// ---------- instant replay ----------
+// ---------- instant replay and recorded flows ----------
 const MAX_REPLAY_LINES = 30; // the context file has all of it
 function replayAction({ type, target, by, locator, source }) {
   const who = `${by === 'agent' ? '[agent] ' : ''}${line(type, 20)}`;
@@ -102,23 +102,35 @@ function replayRequest(ev) {
   ].filter(Boolean);
 }
 function replayProblem(ev) {
-  const mapped = ev.mappedText ?? ev.mappedDetail;
+  const mapped = [ev.mappedText, ev.mappedDetail].find((v) => typeof v === 'string' && v);
   const text = String(ev.summary ?? ev.text ?? '');
   const message = (mapped && !ev.summary && formatMappedStack(mapped).message) || line(text.split('\n').find((l) => l.trim()) ?? '');
   return `[${ev.kind === 'console' ? line(ev.level ?? 'console', 20) : line(ev.kind, 20)}] ${message}${at(ev.source)}`;
 }
 const seconds = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)}s`;
-function replayLines(replay) {
-  const { timeline, counts = {}, durationMs, fallbackUsed, windowMs } = replay;
+function countFacts(counts, ...always) {
   const amount = (key) => Number(counts?.[key]) || 0;
-  const facts = [
-    `last ${fallbackUsed ? '5m fallback' : REPLAY_WINDOW_LABELS[windowMs] ?? seconds(windowMs)} window`,
-    durationMs > 0 && `${seconds(durationMs)} span`,
-    `${amount('actions')} actions`,
-    `${amount('requests')} requests`,
+  return [
+    ...always.map((key) => `${amount(key)} ${key}`),
     amount('apiErrors') && `${amount('apiErrors')} API errors`,
     amount('consoleErrors') && `${amount('consoleErrors')} console errors`,
     amount('serverErrors') && `${amount('serverErrors')} server errors`,
+  ].filter(Boolean);
+}
+// One event under its number in the whole timeline. `isShown` tells whether the action it followed is listed as well.
+function eventLines(ev, idx, isShown) {
+  const [first, ...more] = ev.kind === 'action' ? [replayAction(ev)] : ev.kind === 'network' ? replayRequest(ev) : [replayProblem(ev)];
+  const times = ev.repeatCount > 1 ? ` (${Number(ev.repeatCount)}x)` : '';
+  const frame = Number.isInteger(ev.keyframeIndex) && ev.keyframeIndex >= 0 ? ` [Frame ${ev.keyframeIndex + 1}]` : '';
+  const after = Number.isInteger(ev.afterActionIndex) && ev.afterActionIndex < idx && isShown(ev.afterActionIndex) ? ` (after #${ev.afterActionIndex})` : '';
+  return [`- #${idx} [+${seconds(ev.offsetMs)}] ${first}${times}${frame}${after}`, ...more.map((l) => `  ${l}`)];
+}
+function replayLines(replay) {
+  const { timeline, counts, durationMs, fallbackUsed, windowMs } = replay;
+  const facts = [
+    `last ${fallbackUsed ? '5m fallback' : REPLAY_WINDOW_LABELS[windowMs] ?? seconds(windowMs)} window`,
+    durationMs > 0 && `${seconds(durationMs)} span`,
+    ...countFacts(counts, 'actions', 'requests'),
   ].filter(Boolean);
   const out = [`Instant replay (${facts.join(', ')}):`];
   const startIdx = Math.max(0, timeline.length - MAX_REPLAY_LINES);
@@ -126,10 +138,27 @@ function replayLines(replay) {
   for (let idx = startIdx; idx < timeline.length; idx++) {
     const ev = timeline[idx];
     if (!ev || typeof ev !== 'object') continue;
-    const [first, ...more] = ev.kind === 'action' ? [replayAction(ev)] : ev.kind === 'network' ? replayRequest(ev) : [replayProblem(ev)];
-    const after = Number.isInteger(ev.afterActionIndex) && ev.afterActionIndex >= startIdx && ev.afterActionIndex < idx ? ` (after #${ev.afterActionIndex})` : '';
-    out.push(`- #${idx} [+${seconds(ev.offsetMs)}] ${first}${after}`, ...more.map((l) => `  ${l}`));
+    out.push(...eventLines(ev, idx, (i) => i >= startIdx));
   }
+  return out;
+}
+
+const FLOW_ERROR_LINES = 5; // places held for errors when there are more actions than lines
+function flowLines(flow) {
+  const { timeline, counts, durationMs, keyframes } = flow;
+  const facts = [durationMs > 0 && seconds(durationMs), ...countFacts(counts, 'actions', 'keyframes', 'requests')].filter(Boolean);
+  const out = [`Recorded flow (${facts.join(', ')}):`, 'Typed and editable text is masked in these frames; a blank field does not mean it was empty.'];
+  const frames = (Array.isArray(keyframes) ? keyframes : []).filter((kf) => kf && typeof kf === 'object').slice(0, MAX_FLOW_KEYFRAMES);
+  if (frames.length) {
+    out.push(`Keyframes: ${frames.map((kf, i) => `Frame ${i + 1} [+${seconds(kf.offsetMs)}] ${line(kf.trigger ?? 'frame', 20)}${Number.isInteger(kf.eventIndex) ? ` (#${kf.eventIndex})` : ''}`).join('; ')}`);
+  }
+  // Copies with their number, as trimming writes on them.
+  const entries = timeline.map((ev, idx) => ev && typeof ev === 'object' && { ...ev, idx }).filter(Boolean);
+  const protectedEvents = new Set(entries.filter((ev) => Number.isInteger(ev.keyframeIndex)));
+  const { kept } = trimFlowEvents(entries, MAX_REPLAY_LINES, { protectedEvents, errorReserve: FLOW_ERROR_LINES });
+  if (kept.length < entries.length) out.push(`(showing ${kept.length} of ${timeline.length} events, prioritizing actions, errors & keyframes; full timeline in context.json)`);
+  const shown = new Set(kept.map((ev) => ev.idx));
+  for (const ev of kept) out.push(...eventLines(ev, ev.idx, (i) => shown.has(i)));
   return out;
 }
 
@@ -176,8 +205,10 @@ export function summarise(c) {
   }
   const hasReplay = Array.isArray(c.replay?.timeline);
   if (hasReplay) out.push(...replayLines(c.replay));
-  // A replay already has these in their order.
-  const problems = hasReplay ? [] : (c.console ?? []).filter((x) => x.level === 'error' || x.level === 'warn').slice(-8);
+  const hasFlow = Array.isArray(c.flow?.timeline);
+  if (hasFlow) out.push(...flowLines(c.flow));
+  const hasTimeline = hasReplay || hasFlow; // which already has these in their order
+  const problems = hasTimeline ? [] : (c.console ?? []).filter((x) => x.level === 'error' || x.level === 'warn').slice(-8);
   if (problems.length) out.push('Recent console problems:');
   for (const x of problems) {
     const start = `- ${x.level}:${x.source?.file ? ` [${line(formatSourceLocation(x.source), 160)}]` : ''}`;
@@ -186,14 +217,14 @@ export function summarise(c) {
       out.push(`${start} ${message || line(x.text)}`, ...frames.map((f) => `  ${f}`));
     } else out.push(`${start} ${line(x.text)}`);
   }
-  const failed = hasReplay ? [] : (c.network ?? []).filter((x) => x.error || x.status >= 400 || x.apiError).slice(-8);
+  const failed = hasTimeline ? [] : (c.network ?? []).filter((x) => x.error || x.status >= 400 || x.apiError).slice(-8);
   if (failed.length) {
     out.push('Failed requests:', ...failed.map((x) => {
       const api = x.apiError ? ` (${line(x.apiError.kind, 20)}: ${line(x.apiError.message, 160)})${errorCount(x.apiError)}` : '';
       return `- ${x.method} ${line(x.url, 200)}${operation(x)} -> ${line(x.error ?? x.status, 100)}${api}`;
     }));
   }
-  if (!hasReplay && c.actions?.length) {
+  if (!hasTimeline && c.actions?.length) {
     out.push('Last user actions:', ...c.actions.slice(-6).map((x) => `- ${x.by === 'agent' ? '[agent] ' : ''}${x.type} ${line(x.target ?? '', 160)}`));
   }
   if (c.appState) out.push(`App state provided for: ${line(Object.keys(c.appState).join(', '))}`);

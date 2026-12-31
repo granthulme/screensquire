@@ -77,7 +77,15 @@ export function pickPrimaryTarget(drafts) {
         containers: (draft.verifyRegionContainers ?? []).map((c) => ({ ...c })),
       };
     }
-    if (['screenshot', 'error triage', 'instant replay'].includes(kind) && before.beforeImage) return { kind: 'screenshot', ...before };
+    // Only the frame of the stop shows the page as it was when the message was sent. Its typed text is masked, so a later
+    // capture for comparing it must be masked as well.
+    const lastIndex = (draft.images?.length ?? 0) - 1;
+    if (kind === 'recorded flow' && lastIndex >= 0 && draft.stopImageIndex === lastIndex) {
+      return { kind: 'screenshot', ...before, beforeImage: (isRedacted ? null : draft.baseImage) ?? draft.images[lastIndex], beforeImageIndex: lastIndex, maskTyped: true };
+    }
+    if (['screenshot', 'error triage', 'instant replay'].includes(kind) && before.beforeImage) {
+      return { kind: 'screenshot', ...before, ...(draft.maskTyped === true && { maskTyped: true }) };
+    }
   }
   return null;
 }
@@ -96,7 +104,7 @@ export function signatureHash(sig) {
 }
 export const baselineHashesOf = (seenSignatures) => [...seenSignatures.snapshot()].slice(-MAX_BASELINE_HASHES).map(signatureHash);
 
-const TARGET_FIELDS = ['kind', 'selectorSteps', 'tag', 'savedBox', 'savedViewport', 'region', 'scrollX', 'scrollY', 'viewportWidth', 'viewportHeight', 'redactions'];
+const TARGET_FIELDS = ['kind', 'selectorSteps', 'tag', 'savedBox', 'savedViewport', 'region', 'scrollX', 'scrollY', 'viewportWidth', 'viewportHeight', 'redactions', 'beforeImageIndex', 'maskTyped'];
 // What goes with a message so that its card can be checked after a reload. No images: the hub has those of the message.
 export function extractVerifyMeta(drafts, seenSignatures, { companion = false, watchToken = null } = {}) {
   if (companion) return null;

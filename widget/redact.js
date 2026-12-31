@@ -167,8 +167,8 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
   const shown = context.region ?? (viewport && { x: 0, y: 0, width: viewport.width, height: viewport.height });
   if (!matchesPage || !viewport || !(shown.width > 0 && shown.height > 0) || !(imageWidth > 0 && imageHeight > 0)) {
     everyElement.forEach(hide);
-    if (context.replay !== undefined) omitted.push('replay');
-    for (const key of ['focused', 'actions', 'title', 'replay']) delete context[key];
+    for (const key of ['replay', 'flow']) if (context[key] !== undefined) omitted.push(key);
+    for (const key of ['focused', 'actions', 'title', 'replay', 'flow']) delete context[key];
     omitted.push('actions', 'title');
   } else {
     const [kx, ky] = [shown.width / imageWidth, shown.height / imageHeight];
@@ -212,6 +212,20 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
       scrubFields(x, ['url', 'error', 'response', 'request', 'operationName']);
       scrubFields(x?.apiError, ['message']);
     };
+    const scrubTimeline = (timeline) => {
+      for (const event of timeline ?? []) {
+        if (event.kind === 'action') {
+          scrubAction(event);
+          const { locator } = event;
+          if (!locator) continue;
+          delete locator.name; // can join several texts, like the label
+          scrubFields(locator, ['testId', 'withinTestId', 'fieldName']);
+          if (Array.isArray(locator.selectorSteps)) locator.selectorSteps = locator.selectorSteps.map(scrubSelector);
+        } else if (event.kind === 'network') scrubRequest(event);
+        else if (event.kind === 'console') scrubFields(event, ['text']);
+        else scrubFields(event, ['summary', 'detail', 'mappedDetail', 'url', 'error']);
+      }
+    };
     for (const action of context.actions ?? []) scrubAction(action);
     scrubFields(context, ['title', 'url']);
     for (const el of everyElement) {
@@ -223,18 +237,10 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
     for (const x of context.network ?? []) scrubRequest(x);
     for (const x of context.triageProblems ?? []) scrubFields(x, ['summary', 'detail', 'mappedDetail', 'url', 'error', 'operationName']);
     scrubFields(context.replay, ['startUrl', 'endUrl']);
-    for (const event of context.replay?.timeline ?? []) {
-      if (event.kind === 'action') {
-        scrubAction(event);
-        const { locator } = event;
-        if (!locator) continue;
-        delete locator.name; // can join several texts, like the label
-        scrubFields(locator, ['testId', 'withinTestId', 'fieldName']);
-        if (Array.isArray(locator.selectorSteps)) locator.selectorSteps = locator.selectorSteps.map(scrubSelector);
-      } else if (event.kind === 'network') scrubRequest(event);
-      else if (event.kind === 'console') scrubFields(event, ['text']);
-      else scrubFields(event, ['summary', 'detail', 'mappedDetail', 'url', 'error']);
-    }
+    scrubTimeline(context.replay?.timeline);
+    scrubFields(context.flow, ['startUrl', 'endUrl']);
+    for (const frame of context.flow?.keyframes ?? []) scrubFields(frame, ['url', 'label']);
+    scrubTimeline(context.flow?.timeline);
   }
   context.redaction = { regions: rects.length, contextScrubbed: true, omitted };
   return context;

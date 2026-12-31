@@ -400,6 +400,8 @@ export function createHubWs({
           }
         } else if (m.t === 'mcpResult') {
           mcp.handleMcpResult(ws, m);
+        } else if (m.t === 'mcpStepAck') {
+          mcp.handleMcpStepAck(ws, m);
         } else if (m.t === 'mcpPong') {
           mcp.handleMcpPong(ws, m);
         } else if (m.t === 'mcpConfig') {

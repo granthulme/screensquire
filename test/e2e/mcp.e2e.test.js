@@ -171,6 +171,44 @@ const PAGE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><t
 const PAGE2_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Page 2</title></head>
 <body><h1 id="p2">Page Two</h1><script type="module" src="/__screensquire/widget.js"></script></body></html>`;
 
+const WIDGET = '<script type="module" src="/__screensquire/widget.js"></script>';
+// For replay_flow. `/flow?slow` takes long to come.
+const FLOW_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Flow App</title>
+<style>body{margin:0;padding:16px;background:#fff}#fields>*{display:block;width:300px;height:34px;margin:4px 0;font:20px monospace;box-sizing:border-box;overflow:hidden}</style></head><body>
+  <h1 id="where">Flow</h1>
+  <div id="fields"><input id="name" aria-label="Name"><input id="pwd" type="password" aria-label="Password"><div id="note" contenteditable="true"></div></div>
+  <select id="color" aria-label="Color"><option value="red">Red</option><option value="blue">Blue</option></select>
+  <select id="card-pin" name="password" aria-label="Pin"><option value="a">A</option></select>
+  <input id="agree" type="checkbox" aria-label="Agree"><input id="size-m" type="radio" name="size" aria-label="M">
+  <a href="https://example.com/x">Out <input id="in-ext" type="checkbox" aria-label="In a link"></a>
+  <a href="/flow" target="_blank">Tab <input id="in-blank" type="checkbox" aria-label="In a tab link"></a>
+  <form id="strict" action="/flow?sent"><input id="must" name="q" required aria-label="Must"><button id="strict-btn">Send</button></form>
+  <form id="slow-form" action="/flow"><input type="hidden" name="slow"><button id="slow-btn">Slow send</button></form>
+  <a id="slow-link" href="/flow?slow">Slow link</a><a id="file-link" href="/file" download>File</a>
+  <button id="push">Push</button><button id="replace">Replace</button><button id="spa">Intercepted</button>
+  <button id="soon">Soon</button><button id="locked" disabled>Locked</button>
+  <button id="api">API</button><button id="boom">Boom</button><button id="server">Server</button><button id="count">Count</button>
+<script>
+  const on = (id, run) => document.getElementById(id).addEventListener('click', run);
+  window.__count = 0;
+  on('push', () => history.pushState({}, '', '/flow?pushed'));
+  on('replace', () => history.replaceState({}, '', location.href));
+  on('spa', () => {
+    navigation.addEventListener('navigate', (e) => e.intercept({ handler: async () => {} }), { once: true });
+    location.href = '/flow?intercepted';
+  });
+  on('soon', () => {
+    setTimeout(() => { const b = document.createElement('button'); b.id = 'mounted'; b.onclick = () => window.__count++; document.body.append(b); }, 800);
+    setTimeout(() => { document.getElementById('locked').disabled = false; }, 1600);
+  });
+  on('locked', () => window.__count++);
+  on('count', () => window.__count++);
+  on('boom', () => console.error('Boom in the page'));
+  const typed = () => document.getElementById('name').value;
+  on('api', () => fetch('/api/echo', { method: 'POST', body: typed() }));
+  on('server', () => fetch('/api/crash/' + encodeURIComponent(typed()), { method: 'POST' }));
+</script>${WIDGET}</body></html>`;
+
 async function mcpPost(origin, body, headers = {}) {
   const res = await fetch(`${origin}/__screensquire/mcp`, {
     method: 'POST',
@@ -249,6 +287,20 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
         };
         if (delay > 0) return setTimeout(send, delay);
         return send();
+      }
+      if (pathname === '/flow') {
+        const send = () => res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(FLOW_HTML);
+        return new URL(req.url, 'http://x').searchParams.has('slow') ? setTimeout(send, 1500) : send();
+      }
+      if (pathname === '/file') return res.writeHead(200, { 'content-disposition': 'attachment; filename="x.txt"' }).end('x');
+      if (pathname === '/api/echo') { // an error behind a success status, with what was typed
+        let body = '';
+        req.on('data', (part) => { body += part; });
+        return req.on('end', () => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ errors: [{ message: `No ${body} here` }] })));
+      }
+      if (pathname.startsWith('/api/crash/')) {
+        hub.serverLogs.ingest({ message: `Error: cannot save ${decodeURIComponent(pathname.slice(11))}`, method: 'POST', url: pathname, status: 500 });
+        return res.writeHead(500, { 'content-type': 'application/json' }).end('{}');
       }
       if (pathname === '/page2') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -384,7 +436,7 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       await new Promise((r) => setTimeout(r, 120));
       assert.equal(await page.locator('[data-screensquire] button[data-id="mcp-mode-off"]').getAttribute('aria-pressed'), 'true');
 
-      // Custom -> Full (8) -> Read-only (5) -> Custom preserves selections
+      // Custom -> Full (9) -> Read-only (5) -> Custom preserves selections
       await page.locator('[data-screensquire] button[data-id="mcp-mode-custom"]').click();
       await waitUntil(async () => (await page.locator('[data-screensquire] input[data-id="mcp-tool-get_page_context"]').count()) === 1);
       // Turn off all except get_page_context and scroll_page
@@ -396,7 +448,7 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       await waitUntil(async () => /2 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       await page.locator('[data-screensquire] button[data-id="mcp-mode-full"]').click();
-      await waitUntil(async () => /8 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
+      await waitUntil(async () => /9 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       await page.locator('[data-screensquire] button[data-id="mcp-mode-read-only"]').click();
       await waitUntil(async () => /5 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
@@ -709,6 +761,135 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       assert.equal(page.url(), url);
     } finally {
       await ctx.close();
+    }
+  });
+
+  // ---------- replay_flow ----------
+  async function openFlow(t) {
+    writeUserMcp(mcpFile, { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
+    const ctx = await browser.newContext({ viewport: { width: 900, height: 700 } });
+    t.after(() => ctx.close());
+    const page = await ctx.newPage();
+    await page.goto(`${origin}/flow`);
+    const pageId = await waitUntil(async () => {
+      const r = await callTool(origin, 'get_page_context', {});
+      if (r.isError) return null;
+      const d = parseToolJson(r);
+      return [d.page, ...(d.otherPages ?? [])].find((p) => p.url === `${origin}/flow`)?.pageId;
+    });
+    await new Promise((r) => setTimeout(r, 80)); // Full mode is read from the file
+    const call = (steps, args = {}) => callTool(origin, 'replay_flow', { pageId, steps, ...args });
+    const replay = async (steps, args) => {
+      const started = Date.now();
+      const res = await call(steps, args);
+      assert.ok(!res.isError, res.content[0].text);
+      return { ...parseToolJson(res), ms: Date.now() - started };
+    };
+    return { page, call, replay };
+  }
+  const click = (selector) => ({ action: 'click', selector });
+  const type = (selector, text) => ({ action: 'type', selector, text, clear: true });
+  const go = (url) => ({ action: 'navigate', url });
+  const passed = (out) => assert.equal(out.ok, true, JSON.stringify(out));
+
+  test('replay_flow runs all kinds of steps, through hash changes and full page loads', async (t) => {
+    const { page, replay } = await openFlow(t);
+    const fields = await replay([
+      type('#name', 'Ada'), { action: 'select', selector: '#color', value: 'Blue' }, { action: 'check', selector: '#agree', checked: true },
+      { action: 'check', selector: '#size-m', checked: true }, click('#count'), { action: 'wait', waitMs: 50 },
+    ], { settleMs: 20 });
+    passed(fields);
+    assert.deepEqual([fields.steps[2].checked, fields.steps[3].checked], [true, true]);
+    assert.deepEqual(await page.evaluate(() => [document.querySelector('#name').value, document.querySelector('#color').value, window.__count]), ['Ada', 'blue', 1]);
+    assert.ok(fields.steps[0].target.selectorSteps.length);
+
+    const moves = await replay([click('#boom'), go('/flow#part'), go('/flow#part'), go('/flow?next'), type('#name', 'Grace'), click('#boom')]);
+    passed(moves);
+    assert.deepEqual(moves.steps.slice(1, 4).map((s) => [s.status, s.navigated]), [['navigated', true], ['unchanged', false], ['navigated', true]]);
+    assert.deepEqual(moves.newProblems.map((p) => [p.summary, p.stepIndex]), [['Boom in the page', 0], ['Boom in the page', 5]]);
+    assert.equal(page.url(), `${origin}/flow?next`);
+    assert.equal(await page.locator('#name').inputValue(), 'Grace');
+
+    const own = await replay([click('[data-screensquire]')]);
+    assert.deepEqual([own.stoppedReason, own.steps[0].outcome], ['step_error', 'failed']);
+    assert.ok(own.ms < 1500, `not waited for: ${own.ms} ms`);
+    const away = await replay([go(`${otherOrigin}/x`), click('#count')]);
+    assert.equal(away.stoppedReason, 'step_error');
+    assert.match(away.steps[0].error, /cross-origin/);
+    assert.equal(page.url(), `${origin}/flow?next`);
+  });
+
+  test('replay_flow does not wait for page loads that never come', async (t) => {
+    const { page, replay } = await openFlow(t);
+    const out = await replay([click('#push'), click('#replace'), click('#spa'), click('#file-link'), click('#count')], { settleMs: 100 });
+    passed(out);
+    assert.equal(out.steps.some((s) => s.navigated), false);
+    assert.ok(out.ms < 4000, `${out.ms} ms`);
+    assert.equal(await page.evaluate(() => window.__count), 1, 'still the same document');
+  });
+
+  test('replay_flow waits for a slow page, and for elements that come or are enabled later', async (t) => {
+    const { page, replay } = await openFlow(t);
+    for (const step of [click('#slow-link'), { action: 'submit', selector: '#slow-form' }]) {
+      await page.evaluate(() => (window.__old = true));
+      const out = await replay([step, type('#name', 'after')]);
+      passed(out);
+      assert.equal(out.steps[0].navigated, true, step.action);
+      assert.deepEqual(await page.evaluate(() => [window.__old, document.querySelector('#name').value]), [undefined, 'after'], step.action);
+    }
+    const out = await replay([click('#soon'), click('#mounted'), click('#locked')], { settleMs: 0 });
+    passed(out);
+    assert.equal(await page.evaluate(() => window.__count), 2);
+  });
+
+  test('replay_flow submits as the browser would, and keeps to the app', async (t) => {
+    const { page, replay } = await openFlow(t);
+    const blocked = await replay([{ action: 'submit', selector: '#strict' }]);
+    passed(blocked);
+    assert.equal(blocked.steps[0].effect, 'blocked_by_validation');
+    const sent = await replay([type('#must', 'x1'), { action: 'submit', selector: '#strict-btn' }]);
+    passed(sent);
+    assert.equal(sent.steps[1].navigated, true);
+    assert.equal(page.url(), `${origin}/flow?q=x1`);
+    const slow = await replay([{ action: 'submit', selector: '#slow-form' }]); // the page has the time to tell
+    assert.deepEqual([slow.steps[0].effect, slow.steps[0].navigated], ['submitted', true]);
+    for (const selector of ['#in-ext', '#in-blank']) {
+      const out = await replay([{ action: 'check', selector, checked: true }]);
+      assert.equal(out.steps[0].outcome, 'failed', selector);
+      assert.match(out.steps[0].error, /Refused/);
+      assert.equal(await page.locator(selector).isChecked(), false);
+    }
+    const none = await replay([{ action: 'check', selector: '#size-m', checked: false }]);
+    assert.match(none.steps[0].error, /radio button/);
+  });
+
+  test('what replay_flow types is neither in its report nor in its screenshot', async (t) => {
+    const { page, call } = await openFlow(t);
+    const shot = { captureFinalScreenshot: true, settleMs: 50 };
+    const picture = (res) => res.content.find((c) => c.type === 'image').data;
+    const focus = { action: 'press_key', selector: '#count', key: 'Shift' };
+    const empty = await call([focus], shot);
+    const secret = 'Sentinel "Q" 77';
+    const filled = await call([
+      type('#name', secret), type('#pwd', 'pw'), type('#note', secret), click('#api'), click('#server'), focus,
+    ], shot);
+    const out = parseToolJson(filled);
+    passed(out);
+    assert.equal(await page.locator('#name').inputValue(), secret);
+    assert.deepEqual([out.steps[1].valueRedacted, out.typedTextMasked], [true, true]);
+    assert.equal(picture(filled), picture(empty), 'the same picture as with empty fields');
+    assert.deepEqual(out.newProblems.map((p) => [p.kind, p.stepIndex]), [['network', 3], ['server', 4]]);
+    assert.equal(out.newProblems[0].apiError, true);
+    assert.deepEqual([out.newProblems[1].correlated.path, out.newProblems[1].correlated.status], ['/api/crash/<supplied value>', 500]);
+    assert.equal(/Sentinel/.test(JSON.stringify(out)), false);
+
+    const query = parseToolJson(await call([type('#must', secret), { action: 'submit', selector: '#strict' }]));
+    passed(query);
+    assert.match(query.page.url, /\?q=<supplied value>/);
+    for (const step of [{ action: 'select', selector: '#card-pin', value: secret }, { action: 'select', selector: '#color', value: secret }, type('#agree', secret)]) {
+      const failed = await call([step]);
+      assert.equal(parseToolJson(failed).steps[0].outcome, 'failed');
+      assert.equal(JSON.stringify(failed).includes('Sentinel'), false, step.selector);
     }
   });
 

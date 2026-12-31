@@ -46,6 +46,32 @@ function notify(entry, meta) {
   }
   notifying = false;
 }
+
+// ---------- what the user does ----------
+const actionListeners = new Set();
+let notifyingActions = false;
+// Every click, change, submit and navigation as it is recorded, for a flow recording that outlasts the list above.
+export function onAction(listener) {
+  actionListeners.add(listener);
+  return () => actionListeners.delete(listener);
+}
+function pushAction(entry) {
+  push(actions, entry, MAX_ACTIONS);
+  if (notifyingActions) return;
+  notifyingActions = true;
+  try {
+    for (const listener of actionListeners) {
+      try {
+        listener({ ...entry });
+      } catch {
+        // must never break the app
+      }
+    }
+  } finally {
+    notifyingActions = false;
+  }
+}
+
 // Every string in `fields` is already redacted.
 function emitProblem(fields) {
   const entry = { id: ++problemSeq, ...fields, at: fields.at ?? now(), atMs: fields.atMs ?? Date.now() };
@@ -127,7 +153,7 @@ function checkNavigation({ by = null } = {}) {
   lastUrl = location.href;
   if (typeof document !== 'undefined') lastTitle = document.title;
   const redactedUrl = redactText(lastUrl);
-  if (urlChanged) push(actions, { at: now(), atMs: Date.now(), type: 'navigate', target: redactedUrl, ...(by && { by }) }, MAX_ACTIONS);
+  if (urlChanged) pushAction({ at: now(), atMs: Date.now(), type: 'navigate', target: redactedUrl, ...(by && { by }) });
   for (const listener of navigationListeners) {
     try {
       listener({ url: redactedUrl, title: lastTitle, by, urlChanged, titleChanged });
@@ -318,9 +344,9 @@ export function startRecording({ ignorePrefix = null } = {}) {
     if (!el) return;
     const locator = extractActionLocator(el, type);
     const source = extractElementSource(el);
-    push(actions, {
+    pushAction({
       at: now(), atMs: Date.now(), type, target: describe(el), ...(agentActionDepth > 0 && { by: 'agent' }), ...(locator && { locator }), ...(source && { source }),
-    }, MAX_ACTIONS);
+    });
   };
   addEventListener('click', note('click'), true);
   addEventListener('change', note('change'), true); // which field, never its value
@@ -997,8 +1023,9 @@ export function inspectElement(el, boxOverride = null) {
 
 const INTERESTING = 'a, button, input, textarea, select, img, video, canvas, svg, h1, h2, h3, h4, label, li, td, th, p, [role], [data-testid]';
 
-// Elements whose centre lies in `rect` (viewport coordinates).
-export function elementsIn(rect, max, { includeSelectorSteps = false } = {}) {
+// Elements whose centre lies in `rect` (viewport coordinates). Component props can hold what was typed (`value` of a controlled
+// field), so a capture with typed text masked goes without them.
+export function elementsIn(rect, max, { includeSelectorSteps = false, includeProps = true } = {}) {
   const found = [];
   for (const el of document.body.querySelectorAll('*')) {
     if (el.closest('[data-screensquire]') || el.parentElement?.closest('svg')) continue;
@@ -1015,7 +1042,7 @@ export function elementsIn(rect, max, { includeSelectorSteps = false } = {}) {
     if (names.length) item.components = names;
     const { candidateFrames: _, ...source } = extractElementSource(el) ?? {};
     if (source.file) item.source = source;
-    if (props) item.props = redactProps(el, owner, props);
+    if (props && includeProps) item.props = redactProps(el, owner, props);
     if (el.disabled) item.disabled = true;
     if (el.getAttribute('aria-invalid') === 'true') item.invalid = true;
     found.push(item);
@@ -1076,7 +1103,7 @@ export function getReplaySnapshot({ cutoffMs = Date.now(), hubClockOffsetMs = 0 
 }
 
 // `region` is a viewport rectangle; null means the whole viewport. `element` is the one the user picked, `box` where it was.
-export async function collect({ region = null, element = null, box = null, since, maxElements, includeSelectorSteps = false } = {}) {
+export async function collect({ region = null, element = null, box = null, since, maxElements, includeSelectorSteps = false, includeProps = true } = {}) {
   const view = { x: 0, y: 0, width: innerWidth, height: innerHeight };
   const recent = (list) => (since ? list.filter((x) => x.at >= since) : list).map(({ atMs: _, endedAtMs: __, ...x }) => x); // those two are for a replay only
   const active = focusedElement();
@@ -1094,7 +1121,7 @@ export async function collect({ region = null, element = null, box = null, since
     pickedElement: element ? inspectElement(element, box) : undefined,
     focused: active ? describe(active) : undefined,
     appState: await appState(),
-    elements: limit === 0 ? undefined : elementsIn(region ?? view, limit, { includeSelectorSteps }),
+    elements: limit === 0 ? undefined : elementsIn(region ?? view, limit, { includeSelectorSteps, includeProps }),
     console: recent(logs),
     network: recent(requests),
     actions: recent(actions).map(({ at, type, target, by }) => ({ at, type, target, ...(by && { by }) })), // the rest is for a replay only
