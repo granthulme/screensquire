@@ -7,7 +7,7 @@ export function createGitUi({
   state, shadow, log, chatBox, repoBar,
   isConnected, post, button, pick, flash, renderItem,
   getVerifyEntry, syncVerifyCard,
-  onVerifyAttachErrors, onVerifyCompare, onVerifyRecapture, onRunChecks, onCancelChecks, onAttachChecks,
+  onVerifyAttachErrors, onVerifyAttachAudit, onVerifyCompare, onVerifyRecapture, onRunChecks, onCancelChecks, onAttachChecks,
 }) {
   const diffUi = new Map(); // `${chatId}:${itemId}` -> { expanded, editors, saved, cardError, reverting }
   const pendingFileReqs = new Map(); // requestId -> { chatId, itemId, path, hunkIndex, kind }
@@ -444,6 +444,7 @@ export function createGitUi({
         revertAllBtn),
       v ? createVerifyBar(v, {
         onAttachErrors: () => onVerifyAttachErrors(item, v),
+        onAttachAudit: () => onVerifyAttachAudit(item, v),
         onCompare: () => onVerifyCompare(item, v),
         onRecapture: () => onVerifyRecapture(item, v),
         onRunChecks: () => onRunChecks(item, v),

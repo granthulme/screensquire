@@ -225,7 +225,9 @@ export function createSettingsUi({
           ...panelRows,
           ...(companion ? [] : [h('label', { className: 'field-check' }, h('input', {
             type: 'checkbox', 'aria-label': 'Show runtime error badge', checked: getPrefs().errorBadge !== false, onchange: (e) => savePrefs({ errorBadge: e.target.checked }),
-          }), 'Show runtime error badge')]),
+          }), 'Show runtime error badge'), h('label', { className: 'field-check' }, h('input', {
+            type: 'checkbox', 'aria-label': 'Check accessibility and layout after each turn', checked: getPrefs().auditAfterTurn === true, onchange: (e) => savePrefs({ auditAfterTurn: e.target.checked }),
+          }), 'Check accessibility and layout after each turn')]),
           h('h3', { textContent: 'Message box' }),
           enterPick('Send', 'send', 'newline'),
           enterPick('New line', 'newline', 'send'),
@@ -343,7 +345,7 @@ export function createSettingsUi({
             ].filter(Boolean);
           })(),
           h('h3', { textContent: 'Shortcuts' }),
-          ...Object.keys(ACTIONS).filter((id) => !companion || !['chat', 'pick', 'flow', 'replay'].includes(id)).map(keyRow),
+          ...Object.keys(ACTIONS).filter((id) => !companion || !['chat', 'pick', 'flow', 'replay', 'audit'].includes(id)).map(keyRow),
           h('p', { role: 'status', textContent: note || (getListening() ? 'Backspace turns it off. Esc cancels.' : 'Select a shortcut to change it.') }),
           h('div', { style: 'margin-top:8px' }, h('button', { type: 'button', className: 'btn', textContent: 'Reset to defaults', onclick: () => {
             setListening(null);

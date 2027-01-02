@@ -471,6 +471,27 @@ test('paths in frames and messages lose their folders, routes stay as they are',
   ]) assert.equal(cleaned(text), expected);
 });
 
+test('the sources of audit findings are resolved by the hub, never taken from the page', () => {
+  const p = project({ 'src/App.tsx': 'x' });
+  const { resolveContext } = createSourceResolver({ cwd: p.cwd, viteServer: vite(p.cwd, graphOf(mod('/src/App.tsx', p.at('src/App.tsx'), { transformResult: { code: 'js', map: shifted('App.tsx', 50, 10) } }))) });
+  const findings = [
+    { rule: 'contrast', source: { file: p.at('src/App.tsx'), line: 3, framework: 'react' } },
+    { rule: 'contrast', source: { file: '/home/alice/made-up.tsx', line: 3 } },
+    { rule: 'contrast', source: { framework: 'react', candidateFrames: [{ file: APP, line: 2, column: 1 }] } },
+    null, 5,
+    ...Array.from({ length: 20 }, () => ({ rule: 'contrast', source: { file: p.at('src/App.tsx'), line: 9 } })),
+  ];
+  const context = { url: 'http://localhost:5173/', auditFindings: findings };
+  assert.doesNotMatch(JSON.stringify(stripEnrichedSources(context)), /alice|"source"/);
+  const { auditFindings: out } = resolveContext(context);
+  assert.deepEqual(out[0].source, { file: 'src/App.tsx', line: 3, framework: 'react' });
+  assert.deepEqual([out[1].source?.line, out[3], out[4]], [undefined, null, 5]);
+  assert.deepEqual([out[2].source.file, out[2].source.line], ['src/App.tsx', 12]);
+  assert.doesNotMatch(JSON.stringify(out), /candidateFrames|alice/);
+  assert.deepEqual([out[19].source?.line, 'source' in out[20]], [9, false]);
+  for (const auditFindings of [null, 5, 'x', {}, []]) assert.deepEqual(resolveContext({ auditFindings }), { auditFindings });
+});
+
 test('a capture never carries home folders or project paths made up by the page', () => {
   const p = project({ 'src/App.tsx': 'x' });
   const app = mod('/src/App.tsx', p.at('src/App.tsx'), { transformResult: { code: 'js', map: shifted('App.tsx', 50, 10) } });

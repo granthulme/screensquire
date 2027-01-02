@@ -429,3 +429,38 @@ Decisions made while implementing `docs/plans/live_style_editor_animation_pause_
 ### Rollout
 
 - Nothing was committed. The plan's three commits are left to the owner.
+
+## Accessibility and layout audit
+
+Decisions made while implementing `docs/plans/source_mapped_a11y_layout_audit_plan.md`, where the plan was silent or ambiguous.
+
+### Engine
+
+- **`describeFindings` is asynchronous** and works in the same time slices as the audit, as describing thousands of findings at once would block the page. Only the first 100 groups get instances and component names.
+- **More cases of contrast are not determined than the plan lists**: `mask-image`, all positioned or grid children that overlap the text, positioned elements one level further down, and text that sticks out of the ancestor whose color would be behind it.
+- **The text color is `-webkit-text-fill-color`**, which wins over `color` where a page sets it.
+- **Visually hidden also means** moved far off the page, or a `text-indent` that does so.
+- **A control with a custom element in it that has no open shadow root is not reported**, as its name may be in there.
+- **A click handler that only calls `stopPropagation()`, or that is the empty function React adds for Safari, is no handler.**
+- **Page overflow without an element that causes it** counts as not determined.
+- **`els` holds up to 50 elements of a group**, not only the 5 described, so that all of them can be outlined and shown.
+
+### Widget
+
+- **The overlay leaves the page usable.** Keys go to the page while the focus is there, except for `Esc` and `Tab`.
+- **Show centers the element beside the list** and moves only panes that the user could scroll too, so nothing in an `overflow: hidden` box is displaced.
+- **At most 20 groups can be ticked**; the other boxes are disabled until one is free. The list shows at most 100 groups.
+- **Of several alike findings, the last ones in the document are attached as the new ones** after a turn. Which of them is really new cannot be told.
+- **Switching the setting off takes effect with the next message.**
+
+### Verification
+
+- `pnpm test` passes (417 tests), `pnpm run test:types` passes, and so do all E2E files (157 tests, 19 of them new), run side by side.
+- Grouping is tested in the browser and not in the unit tests, as it needs real elements.
+- On a page of about 6000 elements the browser reported no long task (50 ms or more) during the audit.
+- The overlay and the header were looked at in screenshots, at 1000x700 in both themes and at 390x780 in the light one.
+- **Not tested:** Firefox and Safari, screen readers, real touch screens, `audit_page` with a real agent, and Vue click handlers in a real Vue app.
+
+### Rollout
+
+- Nothing was committed or published. Users on the default Read-only mode get `audit_page` with the update; Custom lists do not.

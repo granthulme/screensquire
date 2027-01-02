@@ -156,19 +156,19 @@ test('MCP policy defaults, damaged fail-closed, Full mode, custom preservation &
     assert.equal(readUserMcp(file).damaged, true);
     assert.equal(readUserMcp(file).mode, 'off');
 
-    // Full mode with DEFAULT_MCP_TOOLS -> all 9 tools enabled!
+    // Full mode with DEFAULT_MCP_TOOLS -> all 10 tools enabled!
     const fullEff = resolveEffectiveMcp({ user: { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } } });
     assert.deepEqual(fullEff.effectiveTools, MCP_TOOL_IDS);
-    assert.equal(fullEff.effectiveTools.length, 9);
+    assert.equal(fullEff.effectiveTools.length, 10);
 
-    // Switching Custom (2 tools) -> Full (9) -> Read-only (5) -> Custom (preserves 2 tools)
+    // Switching Custom (2 tools) -> Full (10) -> Read-only (6) -> Custom (preserves 2 tools)
     const customTools = { ...OFF_MCP_TOOLS, get_page_context: true, interact_element: true };
     const saved1 = writeUserMcp(file, { mode: 'custom', autoAttach: true, tools: customTools });
     if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(resolveEffectiveMcp({ user: saved1 }).effectiveTools, ['get_page_context', 'interact_element']);
 
     const savedFull = writeUserMcp(file, { ...readUserMcp(file), mode: 'full' });
-    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 9);
+    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 10);
 
     const savedRead = writeUserMcp(file, { ...readUserMcp(file), mode: 'read-only' });
     assert.deepEqual(resolveEffectiveMcp({ user: savedRead }).effectiveTools, READ_ONLY_MCP_TOOLS);
@@ -248,7 +248,7 @@ test('prefsFile sibling mcp.json isolation, prefs reset immunity & external mcp.
     // External write to mcp.json on disk -> picked up and broadcast via { t: 'mcp' }
     writeUserMcp(expectedMcpPath, { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
     const pushed = await client.waitFor((m) => m.t === 'mcp' && m.mcp.user.mode === 'full', 3000);
-    assert.equal(pushed.mcp.effectiveTools.length, 9);
+    assert.equal(pushed.mcp.effectiveTools.length, 10);
     await client.close();
   } finally {
     await hub?.close();
@@ -1260,7 +1260,7 @@ const later = (ms, run) => setTimeout(run, ms);
 
 test('replay_flow is only there in Full mode, or where it was chosen, and a project can take it away', () => {
   const tools = (policy) => resolveEffectiveMcp(policy).effectiveTools;
-  assert.equal(READ_ONLY_MCP_TOOLS.length, 5);
+  assert.equal(READ_ONLY_MCP_TOOLS.length, 6);
   assert.equal(DEFAULT_MCP.tools.replay_flow, false);
   assert.equal(OFF_MCP_TOOLS.replay_flow, false);
   assert.equal(tools({}).includes('replay_flow'), false);
@@ -1530,4 +1530,26 @@ test('a report of a replay that is too long keeps the first step, those that fai
   assert.equal(out.omitted.steps, 22);
   assert.ok(out.newProblems.some((p) => p.stepIndex === 24));
   assert.ok(out.omitted.newProblems > 0);
+});
+
+test('audit_page is a read-only tool that existing Custom lists do not get, and its arguments are checked', () => {
+  assert.ok(READ_ONLY_MCP_TOOLS.includes('audit_page'));
+  const { audit_page: _, ...older } = { ...DEFAULT_MCP_TOOLS, get_page_context: true };
+  assert.equal(resolveEffectiveMcp({ user: { mode: 'custom', autoAttach: true, tools: older } }).effectiveTools.includes('audit_page'), false);
+  assert.deepEqual(validateToolArgs('audit_page', {}), { minSeverity: 'minor', limit: 20 });
+  const all = { pageId: 'p', selector: '#a', selectorSteps: ['#a'], rules: ['contrast', 'clickable'], minSeverity: 'serious', limit: 50 };
+  assert.deepEqual(validateToolArgs('audit_page', all), all);
+  for (const bad of [{ rules: [] }, { rules: ['nope'] }, { rules: ['contrast', 'contrast'] }, { rules: 'contrast' }, { minSeverity: 'critical' }, { minSeverity: null }, { limit: 51 }, { limit: 0 }, { selector: ' ' }, { selectorSteps: [] }]) {
+    assert.throws(() => validateToolArgs('audit_page', bad), /Argument|entry/, JSON.stringify(bad));
+  }
+});
+
+test('the hub resolves the sources of an audit itself, and a long answer is cut at whole findings', () => {
+  const sourceResolver = { sanitizeText: (s) => s, resolveSource: (source) => (source.candidateFrames ? { file: 'src/Card.tsx', line: 24 } : null) };
+  const finding = (source) => ({ rule: 'contrast', severity: 'serious', count: 1, source, instances: [{ selector: 'p', selectorSteps: ['p'], text: 'x'.repeat(100) }] });
+  const answer = (findings) => JSON.parse(enrichToolResult('audit_page', { page: { url: 'http://localhost/' }, totalIssues: 9, findings }, { sourceResolver })[0].text);
+  assert.deepEqual(answer([finding({ candidateFrames: [] }), finding({ file: '/made/up.js', line: 1 })]).findings.map((f) => f.source), [{ file: 'src/Card.tsx', line: 24 }, undefined]);
+  const cut = answer(Array.from({ length: 50 }, () => ({ ...finding(null), pad: 'y'.repeat(3000) })));
+  assert.ok(cut.truncated && cut.findings.length > 0 && cut.findings.every((f) => f.instances.length === 1));
+  assert.equal(cut.omitted.findings, 50 - cut.findings.length);
 });

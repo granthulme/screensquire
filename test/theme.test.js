@@ -69,7 +69,7 @@ const APP_PARTS = ['fab.js', 'git-ui.js', 'settings.js', 'dictation.js', 'captur
 test('the modules beside app.js take their colors from the theme, apart from the drawing inks', () => {
   const inks = /export const INKS = \{[^}]*\};/;
   assert.match(source('annotate.js'), inks);
-  for (const name of ['dom.js', 'picker.js', 'style-editor.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'stack.js', 'mcp.js', 'flow.js', ...APP_PARTS]) {
+  for (const name of ['dom.js', 'picker.js', 'style-editor.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'stack.js', 'mcp.js', 'flow.js', 'audit.js', 'audit-ui.js', ...APP_PARTS]) {
     const src = name === 'annotate.js' ? source(name).replace(inks, '') : source(name);
     assert.deepEqual(src.match(/#[0-9a-fA-F]{3,8}/g) ?? [], [], `Hardcoded color in widget/${name}`);
   }
@@ -85,6 +85,6 @@ test('the number of a callout meets WCAG AA (>= 4.5:1) on every ink', () => {
 
 test('no widget module writes markup', () => {
   const modules = readdirSync(widgetDir).filter((name) => name.endsWith('.js'));
-  for (const name of ['widget.js', 'app.js', 'dom.js', 'picker.js', 'style-editor.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js', 'mcp.js', 'flow.js', ...APP_PARTS]) assert.ok(modules.includes(name), name);
+  for (const name of ['widget.js', 'app.js', 'dom.js', 'picker.js', 'style-editor.js', 'annotate.js', 'layout.js', 'triage.js', 'verify.js', 'context.js', 'capture.js', 'diff.js', 'prefs.js', 'redact.js', 'stack.js', 'mcp.js', 'flow.js', 'audit.js', 'audit-ui.js', ...APP_PARTS]) assert.ok(modules.includes(name), name);
   for (const name of modules) assert.doesNotMatch(source(name), /\.innerHTML|insertAdjacentHTML/, `widget/${name}`);
 });

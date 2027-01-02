@@ -259,6 +259,22 @@ There are two ways to get these errors:
 
 Recognized secrets are removed before anything is stored, including the values of variables such as `API_KEY` in the dev server's environment. The hub keeps the last 50 errors, in memory only.
 
+## Accessibility and layout audit
+
+Some problems neither throw an error nor catch the eye. Press the **Audit** button in the header of the chat (or Alt+Shift+A) and ScreenSquire checks the page for ten of them, outlines what it finds, and lists it with the `file:line` it comes from:
+
+- text with too little contrast, and text that is cut off
+- buttons, links, form fields and images without a name
+- click handlers on elements that the keyboard cannot reach, or that have no role
+- duplicate ids and skipped heading levels
+- a page that scrolls sideways, and small targets too close to each other
+
+**Show** scrolls to an element. **Attach & fix** adds a screenshot and up to 20 of the groups to your message, and writes a short request if the message box is empty. Nothing is sent until you press Send. The audit only reads the page, and closing it puts back what **Show** has scrolled.
+
+It reports only what it can prove, such as the contrast of text on a plain color. Text over an image or a gradient is counted as *not determined*. **No issues found does not mean that the page is accessible**: automated checks find only part of all problems.
+
+To be told after each turn whether the agent has added or fixed any of these, turn on **Settings → Appearance → Check accessibility and layout after each turn**. The card with the changed files then says, for example, *2 new accessibility or layout issues · 1 fixed*. It says nothing if the two states cannot be compared, for example because you went to another page or resized the window.
+
 ## Instant replay
 
 Something just went wrong and you were not recording? Press **Replay** (or Alt+Shift+Y). ScreenSquire always remembers your last actions, requests and errors in the page's memory, and now attaches them as one timeline, together with a screenshot of the page as it is at that moment. It is not a video.
@@ -351,6 +367,7 @@ You can also switch agent, model and permission mode in the chat box. The agent 
 | Alt+Shift+C | Start or stop a clip |
 | Alt+Shift+F | Start or stop flow recording |
 | Alt+Shift+Y | Attach an instant replay |
+| Alt+Shift+A | Audit accessibility and layout |
 | Alt+Shift+D | Start or stop voice dictation |
 | Alt+Shift+K | Open or close the chat |
 | Enter / Shift+Enter | Send, or queue during a turn / new line |
@@ -441,9 +458,9 @@ ScreenSquire includes a built-in, zero-dependency **Model Context Protocol (MCP)
 Configure access in **Settings → MCP server**:
 
 - **Off**: exposes zero tools (`tools/list` is empty; `tools/call` returns an error without reaching the page).
-- **Read-only** *(default)*: enables the 5 inspection tools — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, and `capture_screenshot`.
+- **Read-only** *(default)*: enables the 6 inspection tools — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, `capture_screenshot`, and `audit_page`.
 - **Full**: adds the 4 interactive tools — `interact_element`, `navigate_page`, `scroll_page`, and `replay_flow`.
-- **Custom**: choose any subset of the 9 tools individually.
+- **Custom**: choose any subset of the 10 tools individually.
 
 Your setting is stored in `~/.config/screensquire/mcp.json` (mode `0600`) independently of `preferences.json`. A missing file defaults to **Read-only** (`autoAttach: true`); a damaged or unreadable file fails closed to **Off**. Resetting general preferences never loosens MCP access.
 
@@ -477,7 +494,7 @@ Project and plugin config can **only restrict** (intersect with) each developer'
 
 ### MCP security boundaries
 
-- No arbitrary JavaScript evaluation (`eval`) exists — only the 9 allowlisted tools.
+- No arbitrary JavaScript evaluation (`eval`) exists — only the 10 allowlisted tools.
 - `interact_element` blocks `[data-screensquire]` UI, redacts password/secret fields, refuses ambiguous selectors unless `selectorSteps` is provided, and refuses cross-origin, non-`http(s)`, `target="_blank"`, and ScreenSquire internal (`/__screensquire/`) links/forms.
 - `navigate_page` is strictly same-origin `http(s)` outside ScreenSquire internal routes; `back` and `forward` are gated by the browser Navigation API (`canGoBack`/`canGoForward`).
 - `replay_flow` runs a bounded sequence of UI steps and same-origin navigations across page reloads, enforces the `interact_element`/`navigate_page` policy and guards on every step, scrubs supplied input values from errors and correlated paths, and masks typed text in its optional final screenshot.

@@ -157,7 +157,9 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
   const omitted = [...NO_PLACE];
   for (const key of NO_PLACE) delete context[key];
   const elements = Array.isArray(context.elements) ? context.elements : [];
-  const everyElement = [...elements, ...(context.pickedElement ? [context.pickedElement] : [])];
+  const isItem = (x) => Boolean(x) && typeof x === 'object';
+  const audited = (Array.isArray(context.auditFindings) ? context.auditFindings : []).flatMap((f) => (Array.isArray(f?.instances) ? f.instances.filter(isItem) : []));
+  const everyElement = [...elements, ...(context.pickedElement ? [context.pickedElement] : []), ...audited];
   const hide = (el) => {
     el.text = REDACTED;
     for (const key of ['props', 'attributes']) if (el[key] !== undefined) el[key] = REDACTED;
@@ -167,6 +169,7 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
   const shown = context.region ?? (viewport && { x: 0, y: 0, width: viewport.width, height: viewport.height });
   if (!matchesPage || !viewport || !(shown.width > 0 && shown.height > 0) || !(imageWidth > 0 && imageHeight > 0)) {
     everyElement.forEach(hide);
+    for (const el of audited) el.selectorSteps = null;
     for (const key of ['replay', 'flow']) if (context[key] !== undefined) omitted.push(key);
     for (const key of ['focused', 'actions', 'title', 'replay', 'flow']) delete context[key];
     omitted.push('actions', 'title');
@@ -176,8 +179,9 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
     const isCovered = (box) => Array.isArray(box) && areas.some(([x, y, w, hgt]) => box[0] < x + w && box[0] + box[2] > x && box[1] < y + hgt && box[1] + box[3] > y);
 
     const texts = [];
+    const isGone = (el) => audited.includes(el) && !Array.isArray(el.box); // so it cannot be shown to lie elsewhere
     for (const el of everyElement) {
-      if (!isCovered(el.box)) continue;
+      if (!isCovered(el.box) && !isGone(el)) continue;
       texts.push(el.text, ...LABEL_ATTRIBUTES.map((name) => el.attributes?.[name]));
       hide(el);
     }
@@ -232,6 +236,9 @@ export function scrubRedactedContext(baseContext, rects, { imageWidth = 0, image
       scrubFields(el, ['text', 'note']);
       for (const key of ['props', 'attributes']) if (el[key] !== undefined) el[key] = scrubDeep(el[key]);
       if (typeof el.selector === 'string') el.selector = scrubSelector(el.selector);
+    }
+    for (const el of audited) {
+      if (Array.isArray(el.selectorSteps) && el.selectorSteps.some((step) => scrubSelector(step) !== step)) el.selectorSteps = null; // a changed step finds nothing
     }
     for (const x of context.console ?? []) scrubFields(x, ['text']);
     for (const x of context.network ?? []) scrubRequest(x);

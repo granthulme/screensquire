@@ -1,4 +1,5 @@
 // Captures and what is checked with them: screenshots, regions, picked elements, clips and flows, and the result of a turn.
+import { MAX_AUDIT_GROUPS, buildAuditPrompt, buildNewIssuesPrompt, describeFindings, diffFingerprints, fingerprintAudit, runAudit, toAuditContext } from './audit.js';
 import { applyRedactionsToImage, mapRedactions } from './annotate.js';
 import { canShareScreen, crop, fit, grab, isSharing, record, share, toImage, toThumb } from './capture.js';
 import {
@@ -34,6 +35,7 @@ export function createCapturesUi({
   state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid,
   getHubNow, isConnected, post, getTokenValue, inOverlay, addDraft, reviewRedactions,
   captureScaleOf, updateSendBtn, flash, setOpen, rerenderCard, flowUi, onPendingFlowChange,
+  getPrefs, isOverlayActive,
 }) {
   const seenSignatures = createSeenSignatureTracker(); // what is not new in the next turn
   const verifyStore = createVerifyStore({
@@ -199,6 +201,27 @@ export function createCapturesUi({
       if (!input.value.trim()) input.value = prompt(sent); // fixed wording: nothing from the page may pose as the user
       updateSendBtn();
       if (total > sent.length) flash(`${sent.length} of ${total} problems attached — ${total - sent.length} remaining.`);
+      input.focus();
+    };
+    return attempt(onError ? () => attach().catch((err) => onError(err?.message || String(err))) : attach);
+  }
+
+  // The groups of an audit, with the same contract as attachTriage().
+  async function attachAudit(groups, { prompt = buildAuditPrompt, onError = null } = {}) {
+    if (!groups.length) return;
+    if (flowSession) return void flash(FLOW_ACTIVE);
+    if (state.drafts.length >= MAX_DRAFTS) return void flash(DRAFTS_FULL);
+    const sent = groups.slice(0, MAX_AUDIT_GROUPS);
+    const attach = async () => {
+      await prepare();
+      const { canvas, matchesPage } = await withUserCaptureSlot(() => grab({ hide }));
+      const auditFindings = toAuditContext(sent); // now, so that the boxes fit the picture
+      const data = await dataFor({}, matchesPage);
+      data.context.auditFindings = auditFindings;
+      if (!addDraft({ kind: 'page audit', name: 'Audit', images: [toImage(canvas)], thumb: toThumb(canvas), ...data })) return;
+      if (!input.value.trim()) input.value = prompt(sent); // fixed wording, as with problems
+      updateSendBtn();
+      if (groups.length > sent.length) flash(`${sent.length} of ${groups.length} groups of issues attached.`);
       input.focus();
     };
     return attempt(onError ? () => attach().catch((err) => onError(err?.message || String(err))) : attach);
@@ -502,7 +525,82 @@ export function createCapturesUi({
   const focusVerifyButton = (itemId, action) =>
     log.querySelector(`.changes[data-item-id="${CSS.escape(itemId)}"] button[data-verify-action="${CSS.escape(action)}"]:not(:disabled)`)?.focus({ preventScroll: true });
 
+  // ---------- accessibility and layout, before and after a turn ----------
+  // Optional. What was there before is kept as hashes only, and survives the reload that an edit often causes.
+  let baselineJob = null; // the audit from before the turn, while it runs
+  let turnAudit = null; // the audit of the watched card: { entry, watchToken, isCancelled, isWaiting }
+  const isPageBusy = () => isOverlayActive() || Boolean(flowSession); // a style preview or a mode of ours would change the result
+
+  function cancelBaseline() {
+    if (baselineJob) baselineJob.isCancelled = true;
+    baselineJob = null;
+  }
+  async function takeBaseline(watchToken) {
+    cancelBaseline();
+    keep(sessionStorage, 'auditBaseline', null);
+    if (companion || !watchToken || !getPrefs().auditAfterTurn || isPageBusy()) return;
+    const job = { isCancelled: false };
+    baselineJob = job;
+    const isCancelled = () => job.isCancelled || isPageBusy();
+    try {
+      const before = await fingerprintAudit(await runAudit({ isCancelled }), { watchToken, isCancelled });
+      if (before && !isCancelled()) keep(sessionStorage, 'auditBaseline', JSON.stringify(before.fingerprint));
+    } catch {
+      // without it, the card just says nothing about this
+    } finally {
+      if (baselineJob === job) baselineJob = null;
+    }
+  }
+  function baselineFor(watchToken) {
+    try {
+      const saved = JSON.parse(load(sessionStorage, 'auditBaseline'));
+      return watchToken && saved?.watchToken === watchToken && saved.keys && Array.isArray(saved.unsure) ? saved : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function stopTurnAudit() {
+    if (!turnAudit) return;
+    const { entry } = turnAudit;
+    turnAudit.isCancelled = true;
+    turnAudit = null;
+    entry.audit = null;
+    syncVerifyCard(entry.itemId);
+  }
+  function startTurnAudit(entry, watchToken) {
+    stopTurnAudit();
+    if (!getPrefs().auditAfterTurn || !baselineFor(watchToken)) return;
+    turnAudit = { entry, watchToken, isCancelled: false, isWaiting: false };
+    runTurnAudit(turnAudit);
+  }
+  async function runTurnAudit(job) {
+    job.isWaiting = isPageBusy();
+    if (job.isWaiting) return; // until onPageFree()
+    const isCancelled = () => job.isCancelled || isPageBusy();
+    try {
+      const result = await runAudit({ isCancelled });
+      const after = await fingerprintAudit(result, { isCancelled });
+      const diff = after && diffFingerprints(baselineFor(job.watchToken), after.fingerprint);
+      if (after && !diff) return;
+      // The last ones of each kind: which of several alike is the new one cannot be told.
+      const left = { ...diff?.newKeys };
+      const isNew = (_, i) => left[after.hashes[i]] > 0 && Boolean(left[after.hashes[i]]--);
+      const fresh = diff ? result.findings.map((f, i) => [f, i]).reverse().filter(([f, i]) => isNew(f, i)).reverse().map(([f]) => f) : [];
+      const groups = diff && (await describeFindings(fresh, { isCancelled }));
+      if (job.isCancelled) return;
+      if (!groups) return void runTurnAudit(job); // an overlay was opened meanwhile
+      job.entry.audit = { newCount: diff.newCount, fixedCount: diff.fixedCount, groups };
+      syncVerifyCard(job.entry.itemId);
+    } catch {
+      // says nothing rather than something wrong
+    }
+  }
+  // An overlay was closed, or the recording of a flow has ended.
+  const onPageFree = () => turnAudit?.isWaiting && !isPageBusy() && runTurnAudit(turnAudit);
+
   function clearPendingTurn() {
+    cancelBaseline();
     pendingTurn?.unsub?.();
     pendingTurn = null;
   }
@@ -568,6 +666,7 @@ export function createCapturesUi({
       countProblems({ chatId: state.chat, watchToken, isKnown: (sig) => baseline.has(sig), isAttached: (sig) => attached.has(sig), replayedSince: getHubNow() }),
       { startIndex: state.items.length, sawBusy: false, target },
     );
+    takeBaseline(watchToken);
   }
 
   // Waits for the page to settle, then keeps the card's result up to date until the next message. Problems up to `arrivedId` came
@@ -613,6 +712,7 @@ export function createCapturesUi({
       settleTimer = null;
       settled = true;
       syncEntry(whenQuiet);
+      startTurnAudit(entry, turn.watchToken);
       turn.onIngest = () => {
         throttleTimer ??= setTimeout(() => {
           throttleTimer = null;
@@ -628,6 +728,7 @@ export function createCapturesUi({
       turn.onIngest = null;
       turn.unsub?.();
       if (activeWatch === stopWatch) activeWatch = null;
+      if (turnAudit?.entry === entry) stopTurnAudit();
       if (!finalize || (settled && !late)) return;
       const quiet = settled ? stillQuiet : interrupted ? () => (entry.status === 'settling' ? { status: 'unchecked', send: false } : null) : whenQuiet;
       settled = true;
@@ -644,6 +745,7 @@ export function createCapturesUi({
   function claimTurnChanges(item) {
     const turn = pendingTurn;
     pendingTurn = null;
+    cancelBaseline(); // the page is an edited one by now
     const kept = item.verify?.target;
     if (turn.target && kept) Object.assign(turn.target, { beforeCaptureId: kept.beforeCaptureId, beforeImageFile: kept.beforeImageFile, annotated: kept.annotated });
     const entry = {
@@ -666,6 +768,7 @@ export function createCapturesUi({
   // problems up to that one are left out.
   function resumeWatch(item, entry, { arrivedId, fromId = 0, wasEdited = false }) {
     stopActiveWatch({ finalize: false });
+    cancelBaseline();
     const { watchToken, baselineHashes = [], attachedHashes = [], lastChangedAt, turnStartedAt, health } = item.verify;
     const attached = new Set(attachedHashes);
     const known = new Set([...baselineHashes, ...attachedHashes]);
@@ -860,6 +963,20 @@ export function createCapturesUi({
     });
   }
 
+  async function attachVerifyAudit(item, v) {
+    const groups = v.audit?.groups ?? [];
+    if (v.busy || !groups.length) return;
+    if (state.drafts.length >= MAX_DRAFTS) return flash(DRAFTS_FULL);
+    await runCardAction(item, v, 'attach-audit', async () => {
+      let failed = false;
+      const ran = await attachAudit(groups, { prompt: buildNewIssuesPrompt, onError: (text) => {
+        v.error = text;
+        failed = true;
+      } });
+      return failed || !ran;
+    });
+  }
+
   // ---------- the project's checks ----------
   function runChecks(item, v) {
     v.error = post({ t: 'runChecks', itemId: item.id }) ? null : 'Not connected to the ScreenSquire hub.';
@@ -956,6 +1073,7 @@ export function createCapturesUi({
   function restoreFlowUi(session) {
     if (flowSession !== session) return;
     flowSession = null;
+    queueMicrotask(onPageFree);
     flowUi.bar.hidden = true;
     flowUi.markBtn.disabled = flowUi.stopBtn.disabled = false;
     flowUi.btn.classList.remove('on');
@@ -1248,14 +1366,14 @@ export function createCapturesUi({
 
   return {
     enqueueMcpCapture, attempt, hide, contextFor,
-    shoot, shootReplay, attachTriage, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
+    shoot, shootReplay, attachTriage, attachAudit, shootRegion, shootElement, toggleClip, stopClip: () => clip?.stop(), isClipping: () => Boolean(clip), pasteImages,
     startFlow, stopFlow, cancelFlow, markFlowKeyframe, isRecordingFlow: () => Boolean(flowSession),
     hasPendingFlow: () => Boolean(pendingFlowDraft), attachPendingFlow, discardPendingFlow,
     verifyStore, getVerifyEntry: (chatId, itemId) => verifyStore.get(`${chatId}:${itemId}`), syncVerifyCard,
     seedProblems: (list) => seenSignatures.seed(list), recordProblem: (p) => seenSignatures.record(p),
     clearPendingTurn, stopActiveWatch, trackTurn, claimOrHydrateChanges, hydrateVerifyFromChat, reconcilePendingTurnOnChat, onStatus,
     verifyMetaFor, baselineHashes: () => baselineHashesOf(seenSignatures), resettle, syncFromItem, applyVerifySynced, applyChecksUpdate,
-    compareTarget, recaptureTarget, attachVerifyErrors, runChecks, cancelChecks, attachCheckFailures,
-    onPageHide,
+    compareTarget, recaptureTarget, attachVerifyErrors, attachVerifyAudit, runChecks, cancelChecks, attachCheckFailures,
+    onPageFree, onPageHide,
   };
 }

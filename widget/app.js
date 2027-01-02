@@ -1,4 +1,5 @@
 import { ANNOTATE_CSS, annotateImage } from './annotate.js';
+import { AUDIT_CSS, createAuditUi } from './audit-ui.js';
 import { FLOW_ACTIVE, createCapturesUi } from './captures-ui.js';
 import { emitExternalProblem, formatSourceHint, getProblems, onNavigation, onProblem, startRecording } from './context.js';
 import { createDictationUi } from './dictation.js';
@@ -374,6 +375,7 @@ async function inOverlay(run) {
   } finally {
     modalActive = false;
     fabCtrl.syncFabToast();
+    captures.onPageFree();
   }
 }
 // A button loses the focus while it is disabled. Gives it back, unless the user went elsewhere.
@@ -387,7 +389,7 @@ const host = h('div');
 host.dataset.screensquire = '';
 const shadow = host.attachShadow({ mode: 'open' });
 const root = h('div', { className: companion ? 'root full' : 'root' });
-shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, STYLE_EDITOR_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS, VERIFY_CSS].join('\n') }), root);
+shadow.append(h('style', { textContent: [CSS_TEXT, PICKER_CSS, STYLE_EDITOR_CSS, ANNOTATE_CSS, LAYOUT_CSS, TRIAGE_CSS, VERIFY_CSS, AUDIT_CSS].join('\n') }), root);
 // The app's own shortcuts must not fire while typing here.
 for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) host.addEventListener(type, (e) => e.stopPropagation());
 
@@ -501,6 +503,9 @@ function updateSendBtn() {
   const room = state.queue.length + pendingEnqueues.size < MAX_QUEUE;
   sendBtn.disabled = !connected || (state.busy && !(room && (input.value.trim() || state.drafts.length)));
 }
+const AUDIT_TITLE = 'Audit accessibility and layout';
+const auditBtn = button('audit', AUDIT_TITLE, () => RUN.audit());
+auditBtn.hidden = companion;
 const settingsBtn = button('settings', 'Settings', () => settingsUi.openSettings());
 const floatBtn = button('float', 'Float above other windows', float);
 floatBtn.hidden = !('documentPictureInPicture' in window);
@@ -537,7 +542,7 @@ const chatBox = h(
       sideBtn,
       wordmark({ trail: false }),
       mcpPill,
-      h('div', { className: 'win-actions' }, settingsBtn, dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false)))),
+      h('div', { className: 'win-actions' }, auditBtn, settingsBtn, dockBtn, floatBtn, companion ? null : button('close', 'Close', () => setOpen(false)))),
     h('div', { className: 'ctrl' },
       picks,
       button('plus', 'New chat', () => {
@@ -646,6 +651,7 @@ const captures = createCapturesUi({
   state, triage, MAX_DRAFTS, DRAFTS_FULL, load, keep, makeUuid, getHubNow, isConnected, post, getTokenValue, captureScaleOf, flash,
   rerenderCard: (itemId) => gitUi.rerenderChangeCard(itemId),
   inOverlay: (run) => inOverlay(run),
+  getPrefs, isOverlayActive: () => modalActive,
   addDraft: (d, opts) => addDraft(d, opts),
   reviewRedactions: (d, strokes) => reviewRedactions(d, strokes),
   updateSendBtn: () => updateSendBtn(),
@@ -656,6 +662,20 @@ const captures = createCapturesUi({
     pendingFlowSummary.textContent = draft ? formatFlowSummary(draft.context.flow) : '';
   },
 });
+const auditUi = createAuditUi({
+  root, host, main, fab, input, flash,
+  inOverlay: (run) => inOverlay(run),
+  draftProblem: () => (state.drafts.length >= MAX_DRAFTS ? DRAFTS_FULL : null),
+  resolveSource: async (source) => (await resolveSourceViaHub({ source }))?.source ?? null,
+});
+// Attached once the overlay is gone and the page is as it was.
+async function openAudit() {
+  let groups = null;
+  await captures.attempt(async () => {
+    groups = await auditUi.open();
+  });
+  if (groups?.length) await captures.attachAudit(groups);
+}
 const dictation = createDictationUi({
   BASE, host, shadow, main, chatBox, input, micBtn, dictBar, origBar,
   state, load, keep, isConnected, post, getTokenValue, button, refocus, flash,
@@ -684,6 +704,7 @@ const gitUi = createGitUi({
   getVerifyEntry: captures.getVerifyEntry,
   syncVerifyCard: captures.syncVerifyCard,
   onVerifyAttachErrors: captures.attachVerifyErrors,
+  onVerifyAttachAudit: captures.attachVerifyAudit,
   onVerifyCompare: captures.compareTarget,
   onVerifyRecapture: captures.recaptureTarget,
   onRunChecks: captures.runChecks,
@@ -1149,7 +1170,7 @@ const showEmpty = (text, hints) => {
   }
 };
 function shortcutHints() {
-  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ...(companion ? [] : [['flow', 'Flow'], ['replay', 'Replay']]), ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
+  const rows = [['screen', 'Screenshot'], ['region', 'Region'], ...(companion ? [] : [['pick', 'Pick element']]), ['clip', 'Clip'], ...(companion ? [] : [['flow', 'Flow'], ['replay', 'Replay'], ['audit', 'Audit']]), ['dictate', 'Dictate']].map(([id, name]) => [name, prefs.keys[id]]);
   rows.push(['Send', prefs.send], ['New line', prefs.newline]);
   return h('dl', { className: 'hints' }, ...rows.filter(([, combo]) => combo).flatMap(([name, combo]) => [h('dt', { textContent: name }), h('dd', {}, kbd(combo))]));
 }
@@ -1455,6 +1476,7 @@ function applyPrefs(next) {
     clip: [clipBtn, 'Record up to a minute'],
     flow: [flowBtn, FLOW_TITLE],
     replay: [replayBtn, REPLAY_TITLE],
+    audit: [auditBtn, AUDIT_TITLE],
     dictate: [micBtn, 'Dictate with your voice — right-click to choose microphone'],
   };
   for (const [id, [el, title]] of Object.entries(targets)) {
@@ -1481,6 +1503,7 @@ const RUN = {
   clip: unlessFlow(() => captures.attempt(captures.toggleClip)),
   flow: () => !companion && toggleFlow(),
   replay: unlessFlow(() => !companion && captures.attempt(captures.shootReplay)),
+  audit: unlessFlow(() => !companion && openAudit()),
   dictate: () => dictation.toggleDictation({ fromShortcut: true }),
   chat: () => !companion && host.ownerDocument === document && !captures.isClipping() && !captures.isRecordingFlow() && setOpen(main.hidden),
 };

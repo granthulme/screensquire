@@ -28,6 +28,7 @@ export const ICONS = {
   dockRight: 'M4 5h16v14H4zM14 5v14M7 12h4M9.5 9.5l2 2.5l-2 2.5',
   undock: 'M4 5h16v14H4zM8 9h8v6H8z',
   commit: 'M12 3v5M12 16v5M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8',
+  audit: 'M12 3a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6M4 9.5l8 1.5l8-1.5M12 11v4M12 15l-3.5 6M12 15l3.5 6',
   settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M13 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
   close: 'M6 6l12 12M18 6L6 18',
   sidebar: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9.5 4v16',

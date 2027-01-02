@@ -84,7 +84,7 @@ export function pickPrimaryTarget(drafts) {
     if (kind === 'recorded flow' && lastIndex >= 0 && draft.stopImageIndex === lastIndex) {
       return { kind: 'screenshot', ...before, beforeImage: (isRedacted ? null : draft.baseImage) ?? draft.images[lastIndex], beforeImageIndex: lastIndex, maskTyped: true };
     }
-    if (['screenshot', 'error triage', 'instant replay'].includes(kind) && before.beforeImage) {
+    if (['screenshot', 'error triage', 'page audit', 'instant replay'].includes(kind) && before.beforeImage) {
       return { kind: 'screenshot', ...before, ...(draft.maskTyped === true && { maskTyped: true }) };
     }
   }
@@ -327,6 +327,17 @@ function checksState(entry, availableChecks, off) {
   };
 }
 
+// The line about accessibility and layout. Apart from the runtime health, so that neither hides the other.
+function auditState({ audit, busy }) {
+  if (!audit) return { auditTone: '', auditText: '', showAttachAudit: false, attachAuditDisabled: false };
+  const { newCount, fixedCount, groups } = audit;
+  const text = newCount ? `${newCount} new accessibility or layout ${newCount === 1 ? 'issue' : 'issues'}` : 'No new accessibility or layout issues';
+  return {
+    auditTone: newCount ? 'bad' : 'ok', auditText: fixedCount ? `${text} · ${fixedCount} fixed` : text,
+    showAttachAudit: newCount > 0 && groups.length > 0, attachAuditDisabled: Boolean(busy),
+  };
+}
+
 // What the bar shows. `off` means the agent is working or the hub is gone. After a reload the numbers come from the summary the
 // hub has kept (`entry.health`), as the problems themselves are gone.
 export function computeVerifyBarState(entry, { off = false, availableChecks = [] } = {}) {
@@ -366,6 +377,7 @@ export function computeVerifyBarState(entry, { off = false, availableChecks = []
     attachDisabled: Boolean(entry.busy),
     targetDisabled: Boolean(off || entry.busy),
     errorText: entry.error ?? '',
+    ...auditState(entry),
     ...checksState(entry, availableChecks, off),
   };
 }
@@ -373,6 +385,7 @@ export function computeVerifyBarState(entry, { off = false, availableChecks = []
 // ---------- store ----------
 // `${chatId}:${itemId}` -> what is known about that card:
 // { chatId, itemId, status: 'idle' | 'settling' | 'clean' | 'errors' | 'resolved' | 'unchecked', newProblems, recurringAttached,
+//   audit: { newCount, fixedCount, groups } of the newest card, if it was checked,
 //   stillOccurringKnown, allBeforeCard, target, busy, error, cleanup, live: whether this page has watched the card itself,
 //   and from the hub: health, hasBaseline, healthStale, healthStaleReason, checks, checksStale, checksStaleReason }
 export function createVerifyStore({ maxEntries = MAX_VERIFY_ENTRIES, maxImages = MAX_VERIFY_IMAGES, onPruneImage = null } = {}) {
@@ -406,9 +419,10 @@ export function createVerifyStore({ maxEntries = MAX_VERIFY_ENTRIES, maxImages =
 export const VERIFY_CSS = `
 .verify-wrap{display:block}
 .verify-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-bottom:1px solid var(--line);background:var(--bg);font-size:12px}
-.verify-status{display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;color:var(--dim)}
-.verify-ico{display:inline-flex;flex:none}.verify-status svg{width:14px;height:14px}
-.verify-status.ok{color:var(--add)}.verify-status.bad{color:var(--bad);font-weight:600}
+:is(.verify-status,.verify-audit-status){display:inline-flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;color:var(--dim)}
+.verify-ico{display:inline-flex;flex:none}:is(.verify-status,.verify-audit-status) svg{width:14px;height:14px}
+:is(.verify-status,.verify-audit-status).ok{color:var(--add)}:is(.verify-status,.verify-audit-status).bad{color:var(--bad);font-weight:600}
+.verify-audit{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-bottom:1px solid var(--line);background:var(--bg);font-size:12px}
 .verify-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .verify-actions .btn{padding:2px 7px;font-size:11.5px;display:inline-flex;align-items:center;gap:4px}.verify-actions .btn svg{width:14px;height:14px}
 .verify-checks{display:flex;flex-direction:column;gap:6px;padding:6px 9px;border-bottom:1px solid var(--line);background:var(--bg);font-size:12px}
@@ -439,7 +453,7 @@ export const VERIFY_CSS = `
 const TONE_ICON = { ok: 'check', bad: 'alert' };
 const views = new WeakMap(); // .verify-wrap -> { its nodes, `shown`: the state on screen }
 
-export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture, onRunChecks, onCancelChecks, onAttachChecks }, { off = false, availableChecks = [] } = {}) {
+export function createVerifyBar(entry, { onAttachErrors, onAttachAudit, onCompare, onRecapture, onRunChecks, onCancelChecks, onAttachChecks }, { off = false, availableChecks = [] } = {}) {
   const action = (name, id, label, title, run) => h('button', { type: 'button', className: 'btn', title, 'data-verify-action': id, onclick: run }, icon(name), label);
   const ico = h('span', { className: 'verify-ico' });
   const text = h('span');
@@ -448,8 +462,13 @@ export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture,
   const compare = action('compare', 'compare', 'Compare', 'Capture the same target again and compare it with before', onCompare);
   const recapture = action('recapture', 'recapture', 'Recapture', 'Attach a new capture of the same target', onRecapture);
   const error = h('div', { className: 'changes-err', role: 'alert', hidden: true });
+  const auditIco = h('span', { className: 'verify-ico' });
+  const auditText = h('span');
+  const auditStatus = h('div', { className: 'verify-audit-status', role: 'status' }, auditIco, auditText);
+  const attachAudit = action('audit', 'attach-audit', 'Attach new issues', 'Attach a screenshot and the new issues to your message', onAttachAudit);
+  const audit = h('div', { className: 'verify-audit', hidden: true }, auditStatus, h('div', { className: 'verify-actions' }, attachAudit));
   const wrap = h('div', { className: 'verify-wrap' },
-    h('div', { className: 'verify-bar' }, status, h('div', { className: 'verify-actions' }, attach, compare, recapture)), error);
+    h('div', { className: 'verify-bar' }, status, h('div', { className: 'verify-actions' }, attach, compare, recapture)), audit, error);
   const run = action('play', 'run-checks', 'Run checks', 'Run the checks of this project', () => (views.get(wrap).shown.checksRunning ? onCancelChecks : onRunChecks)());
   const attachChecks = action('alert', 'attach-checks', 'Attach failures', 'Attach the output of the failed checks to your message', onAttachChecks);
   const pills = h('span', { className: 'verify-checks-head', role: 'status' });
@@ -458,7 +477,7 @@ export function createVerifyBar(entry, { onAttachErrors, onCompare, onRecapture,
   const checks = h('div', { className: 'verify-checks', role: 'group', 'aria-label': 'Project checks', hidden: true },
     h('div', { className: 'verify-checks-head' }, pills, stale, h('div', { className: 'verify-actions' }, attachChecks, run)), outputs);
   wrap.append(checks);
-  views.set(wrap, { ico, text, status, attach, compare, recapture, error, run, attachChecks, pills, stale, outputs, checks, outputEls: new Map(), shown: {} });
+  views.set(wrap, { ico, text, status, attach, compare, recapture, error, audit, auditIco, auditText, auditStatus, attachAudit, run, attachChecks, pills, stale, outputs, checks, outputEls: new Map(), shown: {} });
   updateVerifyBar(wrap, entry, { off, availableChecks });
   return wrap;
 }
@@ -501,6 +520,16 @@ export function updateVerifyBar(wrapEl, entry, { off = false, availableChecks = 
   when('showRecapture', (show) => (view.recapture.hidden = !show));
   when('attachDisabled', (disabled) => (view.attach.disabled = disabled));
   when('targetDisabled', (disabled) => (view.compare.disabled = view.recapture.disabled = disabled));
+  when('auditTone', (tone) => {
+    view.auditStatus.className = `verify-audit-status ${tone}`;
+    view.auditIco.replaceChildren(...(TONE_ICON[tone] ? [icon(TONE_ICON[tone])] : []));
+  });
+  when('auditText', (text) => {
+    view.audit.hidden = !text;
+    view.auditText.textContent = text;
+  });
+  when('showAttachAudit', (show) => (view.attachAudit.hidden = !show));
+  when('attachAuditDisabled', (disabled) => (view.attachAudit.disabled = disabled));
   when('errorText', (text) => {
     view.error.textContent = text;
     view.error.hidden = !text;

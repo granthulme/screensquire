@@ -1,4 +1,5 @@
 // Browser-side live-page MCP tool executor. Pure DOM operations, no innerHTML, no hardcoded colors.
+import { describeFindings, runAudit, SEVERITIES, toAuditContext } from './audit.js';
 import { crop, fit, grab } from './capture.js';
 import {
   collect,
@@ -749,6 +750,38 @@ export async function executeMcpTool({
         note: `DOM scan reached ${MAX_WALK_NODES}-node limit; totalMatched is a lower bound.`,
       }),
       elements: matched,
+    };
+  }
+
+  if (tool === 'audit_page') {
+    // A style preview or a mode of ours would change what is measured.
+    if (isOverlayActive()) throw new Error('Cannot audit the page while a ScreenSquire overlay is active.');
+    let root = document.body;
+    if (args.selector !== undefined || args.selectorSteps !== undefined) {
+      const found = findAppElement(args, { requireUnique: true });
+      if (found.error) {
+        const extra = found.candidates ? `\nCandidates: ${JSON.stringify(found.candidates)}` : '';
+        throw new Error(`${found.error}${extra}`);
+      }
+      root = found.el;
+    }
+    const isStopped = () => expired() || isOverlayActive();
+    const result = await runAudit({ root, ...(args.rules && { rules: args.rules }), budgetMs: 3000, isCancelled: isStopped });
+    const wanted = SEVERITIES.slice(0, SEVERITIES.indexOf(args.minSeverity ?? 'minor') + 1);
+    const findings = result.findings.filter((f) => wanted.includes(f.severity));
+    const groups = result.cancelled ? null : await describeFindings(findings, { isCancelled: isStopped });
+    if (!groups || isStopped()) throw new Error('The audit expired, was cancelled, or was interrupted by a ScreenSquire overlay.');
+    const bySeverity = Object.fromEntries(wanted.map((s) => [s, findings.filter((f) => f.severity === s).length]));
+    return {
+      page: pageInfo(pageId),
+      totalIssues: findings.length,
+      bySeverity,
+      totalGroups: groups.length,
+      scanned: result.scanned,
+      ...(result.scanLimited && { scanLimited: true, limitedBy: result.limitedBy }),
+      ...(Object.keys(result.undetermined).length && { undetermined: result.undetermined }),
+      note: 'Automated checks find only part of all accessibility problems; no findings does not mean the page is accessible.',
+      findings: toAuditContext(groups.slice(0, args.limit ?? 20)),
     };
   }
 

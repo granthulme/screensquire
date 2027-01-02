@@ -39,6 +39,7 @@ test('the target is the last attachment that shows the page, without its drawing
     scrollX: 5, scrollY: 60, viewportWidth: 1000, viewportHeight: 700, containers: [{ ref: elementRef, left: 0, top: 30 }],
   });
   assert.deepEqual(pickPrimaryTarget([{ ...screen, kind: 'error triage', name: 'Error' }]), { kind: 'screenshot', name: 'Error', beforeImage: 'screen', beforeThumb: 'screen-thumb' });
+  assert.deepEqual(pickPrimaryTarget([{ ...screen, kind: 'page audit', name: 'Audit' }]), { kind: 'screenshot', name: 'Audit', beforeImage: 'screen', beforeThumb: 'screen-thumb' });
 });
 
 test('a redacted target keeps its redacted picture only, and where the redactions are', () => {
@@ -288,6 +289,20 @@ test('the bar offers what the card has a target for, and nothing while busy', ()
   assert.deepEqual(buttons(entry(0, 0, 0, { target: { beforeImage: null } })), [false, true, false, false, '']);
   assert.deepEqual(buttons(entry(1, 0, 0, { target }), { off: true }), [true, true, false, true, '']);
   assert.deepEqual(buttons(entry(1, 0, 0, { target, busy: true, error: 'Oops' })), [true, true, true, true, 'Oops']);
+});
+
+test('the line about accessibility and layout stands apart from the runtime health', () => {
+  const line = (audit, more) => {
+    const s = computeVerifyBarState(entry(1, 0, 0, { audit, ...more }));
+    assert.deepEqual([s.tone, s.showAttach], ['bad', true]);
+    return [s.auditTone, s.auditText, s.showAttachAudit, s.attachAuditDisabled];
+  };
+  const groups = [{}];
+  assert.deepEqual(line(null), ['', '', false, false]);
+  assert.deepEqual(line({ newCount: 0, fixedCount: 0, groups: [] }), ['ok', 'No new accessibility or layout issues', false, false]);
+  assert.deepEqual(line({ newCount: 0, fixedCount: 3, groups: [] }), ['ok', 'No new accessibility or layout issues · 3 fixed', false, false]);
+  assert.deepEqual(line({ newCount: 1, fixedCount: 0, groups }), ['bad', '1 new accessibility or layout issue', true, false]);
+  assert.deepEqual(line({ newCount: 2, fixedCount: 1, groups }, { busy: true }), ['bad', '2 new accessibility or layout issues · 1 fixed', true, true]);
 });
 
 // ---------- after a reload ----------

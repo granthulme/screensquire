@@ -108,6 +108,15 @@ test('the replay module is served, and its shortcut never takes over a combinati
   assert.deepEqual([keys.clip, keys.replay], [combo, '']);
 });
 
+test('the audit modules are served, and the shortcut never takes over a combination in use', () => {
+  assert.ok(WIDGET_FILES['/audit.js'] && WIDGET_FILES['/audit-ui.js']);
+  const combo = 'Alt+Shift+KeyA';
+  assert.equal(cleanPrefs({}).keys.audit, combo);
+  const { keys } = cleanPrefs({ keys: { clip: combo } });
+  assert.deepEqual([keys.clip, keys.audit], [combo, '']);
+  assert.deepEqual([{}, { auditAfterTurn: true }, { auditAfterTurn: 'yes' }].map((p) => cleanPrefs(p).auditAfterTurn), [false, true, false]);
+});
+
 test('the modules of the widget and of the hub import each other one way only', () => {
   const importsOf = (dir, name) => [...readFileSync(path.join(dir, name), 'utf8').matchAll(/^(?:import|export)\s(?:[^'";]*?\sfrom\s*)?['"]([^'"]+)['"]/gm)].map((m) => m[1]);
   const graphOf = (dir, names) => new Map(names.map((name) => [name, importsOf(dir, name)]));
@@ -319,7 +328,7 @@ test('preferences are shared by every chat and keep only valid values', async ()
   await Promise.all([a.until(isReady), b.until(isReady)]);
   a.send({ t: 'prefs', prefs: { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { screen: 'F8', region: '', clip: '<b>' }, extra: 1 } });
   const { prefs } = await b.until((m) => m.t === 'prefs');
-  assert.deepEqual(prefs, { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { ...DEFAULT_PREFS.keys, screen: 'F8', region: '' }, cleanupModels: {}, panel: DEFAULT_PREFS.panel, errorBadge: true });
+  assert.deepEqual(prefs, { theme: 'light', send: 'Mod+Enter', newline: 'Enter', keys: { ...DEFAULT_PREFS.keys, screen: 'F8', region: '' }, cleanupModels: {}, panel: DEFAULT_PREFS.panel, errorBadge: true, auditAfterTurn: false });
   assert.deepEqual(await get(), prefs);
   a.ws.close();
   b.ws.close();

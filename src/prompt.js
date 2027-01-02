@@ -166,6 +166,23 @@ function flowLines(flow) {
   return out;
 }
 
+const MAX_AUDIT_GROUPS = 20;
+function auditLines(findings) {
+  const groups = findings.filter((f) => f && typeof f === 'object');
+  if (!groups.length) return [];
+  const times = (f) => Math.max(1, Math.floor(Number(f.count)) || 1);
+  const total = groups.reduce((sum, f) => sum + times(f), 0);
+  const out = [`Audit findings (${groups.length} ${groups.length === 1 ? 'group' : 'groups'}, ${total} ${total === 1 ? 'element' : 'elements'}):`];
+  for (const f of groups.slice(0, MAX_AUDIT_GROUPS)) {
+    out.push(`- [${line(f.severity, 20)}] ${line(f.title, 80)}${times(f) > 1 ? ` (${times(f)}x)` : ''}: ${line(f.message, 160)}`);
+    if (f.source?.file) out.push(`  Source: ${line(formatSourceLocation(f.source), 240)}`);
+    for (const el of (Array.isArray(f.instances) ? f.instances : []).filter((x) => x && typeof x === 'object').slice(0, 2)) {
+      out.push(`  Element: ${line(el.selector, 240)}${el.text ? ` "${line(el.text, 80)}"` : ''}`);
+    }
+  }
+  return out;
+}
+
 export function summarise(c) {
   const out = [];
   if (c.app) out.push(`App: ${line(c.app)}`);
@@ -187,6 +204,7 @@ export function summarise(c) {
       } else if (p.detail && p.detail !== p.summary) out.push(`  Detail: ${line(p.detail, 300)}`);
     }
   }
+  if (Array.isArray(c.auditFindings) && c.auditFindings.length) out.push(...auditLines(c.auditFindings));
   if (Array.isArray(c.checkFailures) && c.checkFailures.length) {
     out.push(`Failed project checks (${c.checkFailures.length}):`);
     for (const f of c.checkFailures.slice(0, 10)) {

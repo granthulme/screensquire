@@ -35,6 +35,8 @@ export const WIDGET_FILES = {
   '/annotate.js': new URL('../widget/annotate.js', import.meta.url),
   '/layout.js': new URL('../widget/layout.js', import.meta.url),
   '/triage.js': new URL('../widget/triage.js', import.meta.url),
+  '/audit.js': new URL('../widget/audit.js', import.meta.url),
+  '/audit-ui.js': new URL('../widget/audit-ui.js', import.meta.url),
   '/verify.js': new URL('../widget/verify.js', import.meta.url),
   '/diff.js': new URL('../widget/diff.js', import.meta.url),
   '/stack.js': new URL('../widget/stack.js', import.meta.url),

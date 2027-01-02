@@ -11,6 +11,8 @@ const validMcp: McpOptions = {
     interact_element: false,
     navigate_page: false,
     scroll_page: false,
+    audit_page: true,
+    replay_flow: false,
   },
 };
 

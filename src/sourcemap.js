@@ -21,6 +21,7 @@ export const RECORDER_CONSOLE_CAP = 4000; // and a console entry's `text`
 const MAX_STACK_INPUT_CHARS = 4000;
 const MAX_MAPPED_OUTPUT_CHARS = 2000;
 const MAX_ELEMENTS_TO_RESOLVE = 30;
+const MAX_AUDIT_GROUPS_TO_RESOLVE = 20;
 const MAX_REPLAY_ACTIONS_TO_RESOLVE = 15;
 const MAX_CANDIDATE_FRAMES = 6;
 const KNOWN_FRAMEWORKS = new Set(['react', 'vue', 'svelte', 'astro']);
@@ -95,6 +96,7 @@ export function stripEnrichedSources(context) {
   const out = { ...context };
   if (out.pickedElement) out.pickedElement = without(out.pickedElement, 'source');
   if (Array.isArray(out.elements)) out.elements = out.elements.map((x) => without(x, 'source'));
+  if (Array.isArray(out.auditFindings)) out.auditFindings = out.auditFindings.map((x) => without(x, 'source'));
   if (Array.isArray(out.triageProblems)) out.triageProblems = out.triageProblems.map((x) => without(x, 'source', 'mappedDetail'));
   if (Array.isArray(out.console)) out.console = out.console.map((x) => without(x, 'source', 'mappedText'));
   if (Array.isArray(out.actions)) out.actions = out.actions.map((x) => without(x, 'source'));
@@ -612,6 +614,9 @@ export function createSourceResolver({ cwd, viteServer = null, nextDistDir = '.n
     if (Array.isArray(out.elements)) {
       out.elements.map((item, i) => [item, context.elements[i]]).filter(([, raw]) => raw?.source).slice(0, MAX_ELEMENTS_TO_RESOLVE)
         .forEach(([item, raw]) => enrich(item, raw));
+    }
+    if (Array.isArray(out.auditFindings)) {
+      out.auditFindings.slice(0, MAX_AUDIT_GROUPS_TO_RESOLVE).forEach((item, i) => isObject(item) && enrich(item, context.auditFindings[i]));
     }
     const enrichText = (item, text, inputCap, field) => {
       const { primary, mapped } = resolveStack(text, { pageOrigin, inputCap }, memo);

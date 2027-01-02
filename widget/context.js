@@ -602,7 +602,7 @@ const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditabl
 const MAX_GATHERED_TEXT = 140; // label() keeps 120
 const isOwnTextControl = (n) => n instanceof Element
   && (n.matches('input, textarea, select') || n.isContentEditable === true || TEXT_CONTROL_ROLES.has((n.getAttribute('role') ?? '').trim().toLowerCase()));
-function isTextControl(el) {
+export function isTextControl(el) {
   for (let n = el; n && !isPageRoot(n); n = composedParent(n)) if (isOwnTextControl(n)) return true;
   return false;
 }
@@ -639,7 +639,7 @@ function ariaLabelledByText(el) {
 }
 const cleanLabel = (text) => redactText(text.trim().replace(/\s+/g, ' ')).slice(0, 120);
 
-function label(el) {
+export function label(el) {
   const own = el.getAttribute('aria-label')?.trim();
   if (isTextControl(el)) return cleanLabel(own || ariaLabelledByText(el) || (el.matches('input, textarea, select') ? el.name ?? '' : ''));
   return cleanLabel(own || el.getAttribute('alt')?.trim() || safeVisibleText(el));
@@ -703,7 +703,8 @@ function extractActionLocator(el, type) {
 }
 
 // Up to 5 steps in each tree. An id or test id ends the search in its own tree only: a shadow root's host still follows.
-export function selector(el) {
+// Without `nth`, which twin it is among its siblings is left out.
+export function selector(el, { nth = true } = {}) {
   const parts = [];
   let steps = 0;
   for (let n = el; n && n !== document.body; ) {
@@ -712,7 +713,7 @@ export function selector(el) {
     const test = n.getAttribute('data-testid');
     const unique = test ? `[data-testid="${test}"]` : n.id && !/^[:«]|\d{4,}/.test(n.id) ? `#${CSS.escape(n.id)}` : null;
     const tag = n.tagName.toLowerCase();
-    const twins = unique ? [] : [...(n.parentNode?.children ?? [])].filter((c) => c.tagName === n.tagName);
+    const twins = unique || !nth ? [] : [...(n.parentNode?.children ?? [])].filter((c) => c.tagName === n.tagName);
     parts.unshift(unique ?? (twins.length > 1 ? `${tag}:nth-of-type(${twins.indexOf(n) + 1})` : tag));
     if (!unique && ++steps < 5 && n.parentElement) n = n.parentElement;
     else {

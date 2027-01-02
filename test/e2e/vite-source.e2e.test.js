@@ -254,6 +254,22 @@ test('an Astro source survives the removal of its attributes', { skip }, async (
   assert.equal(await previewSource(page), 'src/pages/index.astro:7:3');
 });
 
+test('what the audit finds is traced to its line, in React 19 and in Svelte 5', { skip }, async (t) => {
+  const page = await open(t);
+  await page.addStyleTag({ content: '#parent,#card{color:#aaa;background:#fff}' });
+  const expected = [where('src/App.tsx', 'id="parent"'), where('src/SvelteCard.svelte', 'id="card"')];
+  await page.getByRole('button', { name: 'Audit accessibility and layout', exact: true }).click();
+  const sources = page.locator('.audit-row[data-rule=contrast] .audit-src');
+  await sources.filter({ hasText: /App\.tsx:\d+:\d+$/ }).waitFor(); // the hub's answer, as the page does not know the line
+  assert.equal(await sources.count(), 2);
+  const listed = await sources.allTextContents();
+  expected.forEach((at, i) => startsWith(listed[i], at));
+  await page.getByRole('button', { name: /^Attach & fix/ }).click();
+  await page.locator('.chip', { hasText: 'Audit' }).waitFor();
+  const answer = await send(page);
+  for (const at of listed) assert.ok(answer.includes(`  Source: ${at}`), at);
+});
+
 // Last, because it changes the fixture.
 test('after a hot update, every version of every module still has its own lines', { skip }, async (t) => {
   const page = await open(t);
