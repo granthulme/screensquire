@@ -464,3 +464,13 @@ Decisions made while implementing `docs/plans/source_mapped_a11y_layout_audit_pl
 ### Rollout
 
 - Nothing was committed or published. Users on the default Read-only mode get `audit_page` with the update; Custom lists do not.
+
+## Reporting a problem
+
+Plan: `docs/plans/report_a_problem_plan.md`.
+
+- **An agent submits the issue itself, with its own GitHub access.** That it asks the user first when it found the problem by itself is an instruction, which ScreenSquire cannot enforce.
+- **Any invisible character between two ASCII characters is removed**, not only those the plan lists, as it could split a secret. Emoji keep theirs.
+- **The project's folder is also recognized percent-encoded and with forward slashes on Windows.** The name of a folder *above* the project can still appear, and so can names in ordinary sentences.
+- **An agent's report names the operating system of the hub, not the browser**, which the hub does not know.
+- **Not tested:** the real form on GitHub, a real agent submitting a report, Windows paths, Firefox and Safari.

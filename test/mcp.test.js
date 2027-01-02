@@ -156,19 +156,19 @@ test('MCP policy defaults, damaged fail-closed, Full mode, custom preservation &
     assert.equal(readUserMcp(file).damaged, true);
     assert.equal(readUserMcp(file).mode, 'off');
 
-    // Full mode with DEFAULT_MCP_TOOLS -> all 10 tools enabled!
+    // Full mode with DEFAULT_MCP_TOOLS -> all 11 tools enabled!
     const fullEff = resolveEffectiveMcp({ user: { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } } });
     assert.deepEqual(fullEff.effectiveTools, MCP_TOOL_IDS);
-    assert.equal(fullEff.effectiveTools.length, 10);
+    assert.equal(fullEff.effectiveTools.length, 11);
 
-    // Switching Custom (2 tools) -> Full (10) -> Read-only (6) -> Custom (preserves 2 tools)
+    // Switching Custom (2 tools) -> Full (11) -> Read-only (7) -> Custom (preserves 2 tools)
     const customTools = { ...OFF_MCP_TOOLS, get_page_context: true, interact_element: true };
     const saved1 = writeUserMcp(file, { mode: 'custom', autoAttach: true, tools: customTools });
     if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(resolveEffectiveMcp({ user: saved1 }).effectiveTools, ['get_page_context', 'interact_element']);
 
     const savedFull = writeUserMcp(file, { ...readUserMcp(file), mode: 'full' });
-    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 10);
+    assert.equal(resolveEffectiveMcp({ user: savedFull }).effectiveTools.length, 11);
 
     const savedRead = writeUserMcp(file, { ...readUserMcp(file), mode: 'read-only' });
     assert.deepEqual(resolveEffectiveMcp({ user: savedRead }).effectiveTools, READ_ONLY_MCP_TOOLS);
@@ -248,7 +248,7 @@ test('prefsFile sibling mcp.json isolation, prefs reset immunity & external mcp.
     // External write to mcp.json on disk -> picked up and broadcast via { t: 'mcp' }
     writeUserMcp(expectedMcpPath, { mode: 'full', autoAttach: true, tools: { ...DEFAULT_MCP_TOOLS } });
     const pushed = await client.waitFor((m) => m.t === 'mcp' && m.mcp.user.mode === 'full', 3000);
-    assert.equal(pushed.mcp.effectiveTools.length, 10);
+    assert.equal(pushed.mcp.effectiveTools.length, 11);
     await client.close();
   } finally {
     await hub?.close();
@@ -1260,7 +1260,7 @@ const later = (ms, run) => setTimeout(run, ms);
 
 test('replay_flow is only there in Full mode, or where it was chosen, and a project can take it away', () => {
   const tools = (policy) => resolveEffectiveMcp(policy).effectiveTools;
-  assert.equal(READ_ONLY_MCP_TOOLS.length, 6);
+  assert.equal(READ_ONLY_MCP_TOOLS.length, 7);
   assert.equal(DEFAULT_MCP.tools.replay_flow, false);
   assert.equal(OFF_MCP_TOOLS.replay_flow, false);
   assert.equal(tools({}).includes('replay_flow'), false);

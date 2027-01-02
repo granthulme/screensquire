@@ -101,6 +101,7 @@ export const MCP_TOOLS = [
   { id: 'query_elements', tier: 'read', label: 'Query visible elements', description: 'Find elements by CSS selector, text, or component name with source locations and unique paths' },
   { id: 'capture_screenshot', tier: 'read', label: 'Capture screenshot', description: 'Take a live screenshot of the viewport, a region, or an element' },
   { id: 'audit_page', tier: 'read', label: 'Audit accessibility & layout', description: 'Low contrast, missing names and labels, sideways scrolling, cut-off text and more, with source locations' },
+  { id: 'report_problem', tier: 'read', label: 'Prepare a problem report', description: 'Prepare an issue about ScreenSquire itself, which your agent can submit through your GitHub account when you ask' },
   { id: 'interact_element', tier: 'write', label: 'Interact with elements', description: 'Click, focus, type, select, or press keys on app elements (never ScreenSquire UI)' },
   { id: 'navigate_page', tier: 'write', label: 'Navigate page', description: 'Go to a same-origin URL, reload, or move back/forward in same-origin history' },
   { id: 'scroll_page', tier: 'write', label: 'Scroll page or container', description: 'Scroll the window or a scrollable container to an offset or edge' },

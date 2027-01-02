@@ -8,8 +8,8 @@ import { loadConfig } from '../../src/config.js';
 import { createHub } from '../../src/hub.js';
 
 // `setup` runs before the hub starts, for remotes, queued commits and changed files. `dir` holds the repository `cwd`
-// and has room for others. `fixture` is the HTML served at `/`.
-export async function gitSite(t, { fixture, token = 'e2e-test-token', setup, checks } = {}) {
+// and has room for others. `fixture` is the HTML served at `/`. With `knowsItsUrl` the hub can give out links to itself.
+export async function gitSite(t, { fixture, token = 'e2e-test-token', setup, checks, knowsItsUrl = false } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'screensquire-e2e-git-'));
   let hub;
   let server;
@@ -37,6 +37,7 @@ export async function gitSite(t, { fixture, token = 'e2e-test-token', setup, che
   hub = createHub({
     config: loadConfig(cwd, { agent: 'fake', agents: { fake }, checks }), base: '/__screensquire', token,
     prefsFile: path.join(cwd, '.git/preferences.json'), dictationFile: path.join(cwd, '.git/dictation.json'),
+    ...(knowsItsUrl && { getHubUrl: () => `http://127.0.0.1:${server.address().port}/__screensquire` }),
   });
   server = http.createServer((req, res) => hub.handle(req, res, () => {
     res.writeHead(req.url === '/' ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });

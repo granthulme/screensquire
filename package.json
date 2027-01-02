@@ -18,6 +18,9 @@
     "type": "git",
     "url": "git+https://github.com/granthulme/screensquire.git"
   },
+  "bugs": {
+    "url": "https://github.com/granthulme/screensquire/issues"
+  },
   "engines": {
     "node": ">=22"
   },

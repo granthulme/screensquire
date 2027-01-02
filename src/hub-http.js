@@ -19,6 +19,7 @@ import {
   transcribeAudio,
 } from './dictation.js';
 import { MAX_MCP_BODY_BYTES, SUPPORTED_PROTOCOLS } from './mcp.js';
+import { MISSING_REPORT_PAGE, REPORT_HEADERS } from './report.js';
 import { MAX_LOG_BODY_BYTES } from './server-logs.js';
 
 const require = createRequire(import.meta.url);
@@ -47,8 +48,8 @@ export const WIDGET_FILES = {
   '/dictation.js': new URL('../widget/dictation.js', import.meta.url),
   '/captures-ui.js': new URL('../widget/captures-ui.js', import.meta.url),
   '/mark.svg': new URL('../widget/mark.svg', import.meta.url),
-  '/mark.jpeg': new URL('../widget/mark.jpeg', import.meta.url),
   '/prefs.js': new URL('../widget/prefs.js', import.meta.url),
+  '/report.js': new URL('../widget/report.js', import.meta.url),
   '/redact.js': new URL('../widget/redact.js', import.meta.url),
   '/flow.js': new URL('../widget/flow.js', import.meta.url),
   '/modern-screenshot.js': require.resolve('modern-screenshot').replace(/index\.c?js$/, 'index.mjs'),
@@ -68,7 +69,7 @@ function logProblem(body) {
 export function createHubHttp({
   config, token, base, prefsAt, dictationAt, chats, turns, installedCache, appStates,
   maxBytes, chatIdRe, goodToken, allowed, isDirectLocal, isLocalPage,
-  getEffectiveDictation, mcp, storage, broadcastChat, serverLogs,
+  getEffectiveDictation, mcp, storage, broadcastChat, serverLogs, reportStore,
 }) {
   // What to test: the form's values where they are not locked, else the saved ones. Throws on invalid input.
   // A stored or managed key only ever goes to the origin it belongs to.
@@ -333,11 +334,22 @@ export function createHubHttp({
     reply(404, { error: 'Not found' });
   }
 
+  // A report that an agent has prepared. Only for a browser on this computer that opens the page itself, and never for a script
+  // of another site, so this comes before the CORS headers.
+  function showReport(req, res, id) {
+    const reply = (code, body, headers = {}) => res.writeHead(code, { ...REPORT_HEADERS, 'content-type': `text/${body.startsWith('<') ? 'html' : 'plain'}; charset=utf-8`, ...headers }).end(body);
+    if (req.headers.origin || !isDirectLocal(req)) return reply(403, 'Open this page in a browser on the computer that runs ScreenSquire.');
+    if (req.method !== 'GET') return reply(405, 'Use GET', { allow: 'GET' });
+    const html = reportStore.page(id);
+    return html ? reply(200, html) : reply(404, MISSING_REPORT_PAGE);
+  }
+
   function handle(req, res, next) {
     const { pathname } = new URL(req.url, 'http://x');
     if (!pathname.startsWith(`${base}/`)) return next ? next() : res.writeHead(404).end();
     const route = pathname.slice(base.length);
     if (!allowed(req)) return res.writeHead(403).end('This host or origin is not allowed. See "allowedHosts" in screensquire.config.json.');
+    if (route.startsWith('/report/')) return showReport(req, res, route.slice('/report/'.length));
     if (req.headers.origin) {
       res.setHeader('access-control-allow-origin', req.headers.origin);
       res.setHeader('access-control-allow-headers', 'authorization, content-type, mcp-protocol-version, x-screensquire-chat');

@@ -10,8 +10,10 @@ import { createHubHttp } from './hub-http.js';
 import { createHubMcp } from './hub-mcp.js';
 import { createHubStorage } from './hub-storage.js';
 import { createHubWs } from './hub-ws.js';
+import { collectEnvSecretValues } from './log-redact.js';
 import { MCP_CALL_BUDGET_MS } from './mcp.js';
 import { registerHub } from './registry.js';
+import { createReportStore } from './report.js';
 import { createServerLogStore } from './server-logs.js';
 import { createSourceResolver } from './sourcemap.js';
 
@@ -163,6 +165,11 @@ export function createHub(options = {}) {
     isClosed, quietly,
   });
 
+  const reportStore = createReportStore({
+    version: PACKAGE_VERSION, cwd: config.cwd, sanitizeText: sourceResolver.sanitizeText, isLoopback, getHubUrl,
+    getSecretValues: () => collectEnvSecretValues({ ...process.env, screensquire_hub_token: token, screensquire_dictation_api_key: getEffectiveDictation().apiKey }),
+  });
+
   const mcp = createHubMcp({
     config, mcpAt, token, tokenIsFromFile, isLoopback, packageVersion: PACKAGE_VERSION,
     allSockets, socketMeta, appStates, sourceResolver,
@@ -170,6 +177,7 @@ export function createHub(options = {}) {
     broadcastAll, isClosed, quietly,
     getRecentServerErrors: (opts) => serverLogs.recent(opts),
     getServerErrorGroups: (opts) => serverLogs.groupedRecent({ ...opts, resolvedBeforeMs: latestChangedMtimeMs }),
+    createReport: reportStore.create,
   });
 
   const queueOptions = {
@@ -225,7 +233,7 @@ export function createHub(options = {}) {
   const httpLayer = createHubHttp({
     config, token, base, prefsAt, dictationAt, chats, turns, installedCache, appStates,
     maxBytes: MAX_BYTES, chatIdRe: CHAT_ID, goodToken, allowed, isDirectLocal, isLocalPage,
-    getEffectiveDictation, mcp, storage, broadcastChat, serverLogs,
+    getEffectiveDictation, mcp, storage, broadcastChat, serverLogs, reportStore,
   });
 
   const wsLayer = createHubWs({
@@ -241,6 +249,7 @@ export function createHub(options = {}) {
     clearInterval(idle);
     storage.stopTimers();
     mcp.close();
+    reportStore.clear();
     storage.removeLiveInstance();
     checkRunner.cancelAll();
     serverLogs.close();

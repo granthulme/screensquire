@@ -16,6 +16,7 @@ src/
   hub-ws.js         WebSocket handshake and dispatch, git turn lock, file edits, branch and commit actions (`createHubWs`, `publicRepo`)
   mcp.js            Zero-dependency MCP JSON-RPC 2.0 Streamable HTTP protocol engine, validation, enrichment & 64 KB serialization
   mcp-stdio.js      Concurrent stdio-to-Streamable-HTTP bridge (`screensquire mcp`) with loopback guard and TLS error classification
+  report.js         Reports an agent prepares with `report_problem`: cleaning, drafts in memory, the local review page (`createReportStore`)
   registry.js       Finding the running hubs of a project: `.screensquire/hub.json` with lock, HMAC check (`registerHub`, `verifyHub`, `discoverHubs`)
   checks.js         Runs the project's configured checks after a turn, one at a time, with timeout and cancel (`createCheckRunner`)
   server-logs.js    Errors of the app's server from stderr or `POST /api/log`, matched with failed requests (`createServerLogStore`, `splitErrors`)
@@ -56,14 +57,14 @@ widget/
   verify.js         Post-edit verification on `changes` cards: runtime health status, finding the target again, scroll tracking, Before/After Compare (`createVerifyStore`, `createVerifyBar`, `openCompare`)
   diff.js           Unified diff hunk parser + safe hunk splicing (`parseHunks`, `extractHunkForEdit`, `applyHunkEdit`)
   stack.js          Pure stack trace parser for Chromium, Firefox, Safari and Python, and text and path normalizing for grouping, shared with the hub (`parseStackLine`, `parseStackFrames`, `normalizeText`, `normalizedPathname`)
-  mcp.js            Browser-side live-page MCP tool executor (10 read/interactive tools including `audit_page` and `replay_flow`, same-origin + hub-base guards, open shadow DOM walker)
+  mcp.js            Browser-side live-page MCP tool executor (10 read/interactive tools including `audit_page` and `replay_flow`; the 11th, `report_problem`, is answered by the hub and never reaches the page; same-origin + hub-base guards, open shadow DOM walker)
   picker.js         Element picker: numbered pins with notes, one or many per pick, wheel scrolling through its shield, Pause and Style (`pickElement`, `deepElementAt`, `isOnScreen`)
   style-editor.js   Live style preview: property list and validation, deltas, `sanitizeStyleEdits` (shared with the hub), override stylesheets, animation pause, the panel (`createStyleOverrides`, `createAnimationPauser`, `createStyleEditorPanel`)
   prefs.js          Shared preferences & MCP policy schema (`resolveEffectiveMcp`), theme list, shortcut combo parsing/formatting
   annotate.js       Annotation editor: box, arrow, pen, numbered callouts, Solid/Blur redaction (`annotateImage`, `applyRedactionsToImage`)
+  report.js         The GitHub issue about ScreenSquire itself: text, shortening and prefilled address, pure, shared with the hub (`buildIssue`, `describeBrowser`)
   redact.js         Secret redaction, bounded serialization (`toPlain`, `redactText`) and cleaning the context of redacted captures (`scrubRedactedContext`, `buildRedactedContext`)
-  mark.jpeg         256×256 circular-cropped button artwork
-  mark.svg          Legacy placeholder SVG
+  mark.svg          256×256 vector SQ emblem for the floating button
 test/
   *.test.js         `node:test` suites covering agents, dictation, diff, git, hub, and theme contrast
   fake-agent.js     Mock ACP stdio agent used across hub/git/dictation tests
@@ -104,6 +105,7 @@ test/
 - **Style changes in a message**: `pickedElement.styleEdits` comes from the page, so `src/prompt.js` passes it through `sanitizeStyleEdits` and puts it inside the data tags. The user has typed the values, so a redaction does not scrub them. A target with `pageOnly` is always captured from the page, never from a shared screen, also by Compare and Recapture.
 - **Audit** (`widget/audit.js`): it only reads the page, and prefers no finding to a wrong one; what cannot be proven goes into `undetermined`. `message`, `title` and prompts are fixed wording with numbers, never text of the page. Live elements leave only through `toAuditContext`. All work is done in generators that yield, so no task gets long, and a cancelled audit has no findings. `auditFindings[].source` is written by the hub only, and its instances are scrubbed by a redaction like other elements (`box: null` counts as covered).
 - **Audit after a turn** (`widget/captures-ui.js`): the baseline must be older than the edit, so it is cancelled when the card arrives. `sessionStorage` holds hashes and numbers only. An incomparable pair (route, width, color scheme, limited scan) shows nothing.
+- **Reports about ScreenSquire** (`src/report.js`, `widget/report.js`): ScreenSquire never submits one and holds no GitHub credential. The agent submits with its own access, and only when the user has asked or agreed; the fixed wording of the tool says so and holds no text of the report. Text is cleaned before it is cut, and *What happened* is cut last. `/report/<id>` is handled before the CORS headers and only for `isDirectLocal` requests without an `Origin`. Settings fills in versions only.
 - **Kept verification** (`item.verify` in `src/chat.js`): at most 16 KB per card, never `baseImage`. `verifyUpdate` counts only for the newest card and with its `watchToken`. `healthStale` and `checksStale` are cleared separately, each by its own new result.
 - **Follow-up queue** (`src/chat.js`): the hub owns it, in memory only. At the end of a turn the order is `save()`, pause decision, `queue` broadcast, `status` broadcast, because the page decides on `status` whether the next message is about to start. It goes on by itself only after `end_turn` and while `canDrain()` (hub open, no git action). A new message never lifts the pause of an idle chat. A message that did not reach the transcript goes back to the front. The page keeps a copy (`pendingEnqueues`) until the hub has confirmed the id.
 - **Closed panel**: the approval popover (`widget/fab.js`) never takes the focus, offers **Allow** only for one short line that is fully visible, and ignores clicks on it for 350 ms. A tab with the panel closed joins its chat (which starts an agent) only if `needsChat()` (`widget/app.js`).

@@ -2,6 +2,7 @@
 import { copyText, h, icon, plural } from './dom.js';
 import { effectiveDimensions, viewport } from './layout.js';
 import { ACTIONS, DEFAULT_MCP, DEFAULT_PREFS, ENTER_KEYS, MCP_MODES, MCP_TOOLS, PANEL_MODES, THEMES, isUsable, keyLabels, resolveEffectiveMcp } from './prefs.js';
+import { buildIssue, describeBrowser } from './report.js';
 
 function formatBytes(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -354,6 +355,11 @@ export function createSettingsUi({
           } })),
           h('h3', { textContent: 'Diagnostics' }),
           ...diagnosticsRows(),
+          row('Problem with ScreenSquire?', h('a', {
+            className: 'btn', 'data-id': 'report', target: '_blank', rel: 'noreferrer', textContent: 'Report a problem',
+            href: buildIssue({ environment: { screensquire: state.diagnostics?.version, node: state.diagnostics?.node, browser: describeBrowser(navigator.userAgent) } }).url,
+          })),
+          h('p', { textContent: 'Opens a new issue on GitHub with the versions of ScreenSquire, Node and your browser filled in. Issues are public, so leave out secrets and private details.' }),
         );
         const again = active ? `[data-id="${active}"]` : focused ? `[aria-label="${CSS.escape(focused)}"]` : null;
         if (again) body.querySelector(again)?.focus();

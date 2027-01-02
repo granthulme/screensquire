@@ -436,11 +436,11 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       await new Promise((r) => setTimeout(r, 120));
       assert.equal(await page.locator('[data-screensquire] button[data-id="mcp-mode-off"]').getAttribute('aria-pressed'), 'true');
 
-      // Custom -> Full (9) -> Read-only (5) -> Custom preserves selections
+      // Custom -> Full -> Read-only -> Custom preserves selections
       await page.locator('[data-screensquire] button[data-id="mcp-mode-custom"]').click();
       await waitUntil(async () => (await page.locator('[data-screensquire] input[data-id="mcp-tool-get_page_context"]').count()) === 1);
       // Turn off all except get_page_context and scroll_page
-      for (const id of ['get_runtime_problems', 'inspect_element', 'query_elements', 'capture_screenshot', 'audit_page']) {
+      for (const id of ['get_runtime_problems', 'inspect_element', 'query_elements', 'capture_screenshot', 'audit_page', 'report_problem']) {
         const cb = page.locator(`[data-screensquire] input[data-id="mcp-tool-${id}"]`);
         if (await cb.isChecked()) await cb.click();
       }
@@ -448,17 +448,17 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       await waitUntil(async () => /2 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       await page.locator('[data-screensquire] button[data-id="mcp-mode-full"]').click();
-      await waitUntil(async () => /10 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
+      await waitUntil(async () => /11 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       await page.locator('[data-screensquire] button[data-id="mcp-mode-read-only"]').click();
-      await waitUntil(async () => /6 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
+      await waitUntil(async () => /7 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       await page.locator('[data-screensquire] button[data-id="mcp-mode-custom"]').click();
       await waitUntil(async () => /2 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
 
       // Switch to Read-only, open Setup… sheet, verify zero raw token, Copy feedback, and green Test MCP server
       await page.locator('[data-screensquire] button[data-id="mcp-mode-read-only"]').click();
-      await waitUntil(async () => /6 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
+      await waitUntil(async () => /7 tools enabled/.test(await page.locator('[data-screensquire] [data-mcp-summary]').textContent()));
       await page.locator('[data-screensquire] button[data-id="mcp-setup"]').click();
 
       const sheetText = await page.locator('[data-screensquire] .sheet').textContent();
@@ -542,7 +542,7 @@ describe('Live-Page MCP Server & Settings E2E (Chromium)', { skip }, () => {
       await page.locator('[data-screensquire] button[aria-label="Settings"]').click();
       const banner = await page.locator('[data-screensquire] [data-mcp-restriction]').textContent();
       assert.match(banner, /Limited to Read-only by (project config|plugin options)/);
-      assert.match(await page.locator('[data-screensquire] [data-mcp-summary]').textContent(), /6 tools enabled/);
+      assert.match(await page.locator('[data-screensquire] [data-mcp-summary]').textContent(), /7 tools enabled/);
     } finally {
       await ctx.close();
       rHub.close();

@@ -21,7 +21,7 @@ export function createHubMcp({
   config, mcpAt, token, tokenIsFromFile, isLoopback, packageVersion,
   allSockets, socketMeta, appStates, sourceResolver,
   mcpEndpointUrl, mcpReconnectGraceMs, mcpCallBudgetMs, mcpNavUnloadWaitMs,
-  broadcastAll, isClosed, quietly, getServerErrorGroups, getRecentServerErrors,
+  broadcastAll, isClosed, quietly, getServerErrorGroups, getRecentServerErrors, createReport,
 }) {
   const recentlyDisconnected = new Map(); // pageId -> { pageId, chatId, url, title, visible, visibilityState, focused, lastActiveAt, disconnectedAt, timer, waiters }
   const pendingMcpCalls = new Map(); // reqId -> { ws, pageId, resolve, reject, timer, acked }; `acked` once a step of a flow is about to run
@@ -682,6 +682,7 @@ export function createHubMcp({
     getFallbackState: () => (Object.keys(appStates).length ? appStates : null),
     getServerErrorGroups,
     sourceResolver,
+    createReport,
   });
 
   function buildAcpMcpServers(chatId, capabilities) {

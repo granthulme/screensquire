@@ -129,6 +129,7 @@ a{color:var(--link)}
 .ask strong{font-weight:600;display:block;margin-bottom:6px}
 .row{display:flex;gap:6px;flex-wrap:wrap}
 .btn{border:1px solid var(--line);padding:5px 10px;font-size:13px}.btn.main{background:var(--act);border-color:var(--act);color:var(--onact)}.btn.main:hover:not(:disabled){background:var(--act2)}
+a.btn{display:inline-flex;align-items:center;flex:none;border-radius:6px;color:var(--text);text-decoration:none;white-space:nowrap}a.btn:hover{background:var(--soft)}
 footer{border-top:1px solid var(--line);padding:8px;display:flex;flex-direction:column;gap:8px;min-height:0}
 footer>.error{margin:0}footer>textarea{flex:none}
 .chips{display:flex;gap:8px;flex-wrap:wrap;max-height:130px;overflow:auto}.chips:not(:empty){min-height:76px}

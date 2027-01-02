@@ -40,7 +40,7 @@ export interface CapturesOptions {
 /** Access level of the live-page MCP server. */
 export type McpMode = 'off' | 'read-only' | 'full' | 'custom';
 
-/** The live-page MCP tools. The first six only read the page; the last four act in it. */
+/** The live-page MCP tools. The first seven change nothing in the page (`report_problem` only prepares a report); the last four act in it. */
 export type McpToolName =
   | 'get_page_context'
   | 'get_runtime_problems'
@@ -48,6 +48,7 @@ export type McpToolName =
   | 'query_elements'
   | 'capture_screenshot'
   | 'audit_page'
+  | 'report_problem'
   | 'interact_element'
   | 'navigate_page'
   | 'scroll_page'

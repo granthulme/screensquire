@@ -1,6 +1,6 @@
 # ScreenSquire
 
-<img src="widget/Gemini_Generated_Image_e95886b832d70a77.jpeg" alt="ScreenSquire" width="160">
+<img src="widget/mark.svg" alt="ScreenSquire" width="160">
 
 An AI agent that lives in your app while you build it. Send it a screenshot, a region or a short clip from a button on the page, say what should change, and it edits your project with the app's state in hand.
 
@@ -458,9 +458,9 @@ ScreenSquire includes a built-in, zero-dependency **Model Context Protocol (MCP)
 Configure access in **Settings → MCP server**:
 
 - **Off**: exposes zero tools (`tools/list` is empty; `tools/call` returns an error without reaching the page).
-- **Read-only** *(default)*: enables the 6 inspection tools — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, `capture_screenshot`, and `audit_page`.
+- **Read-only** *(default)*: enables the 7 tools that change nothing in your page — `get_page_context`, `get_runtime_problems`, `inspect_element`, `query_elements`, `capture_screenshot`, `audit_page`, and `report_problem` (see [Reporting a problem](#reporting-a-problem)).
 - **Full**: adds the 4 interactive tools — `interact_element`, `navigate_page`, `scroll_page`, and `replay_flow`.
-- **Custom**: choose any subset of the 10 tools individually.
+- **Custom**: choose any subset of the 11 tools individually.
 
 Your setting is stored in `~/.config/screensquire/mcp.json` (mode `0600`) independently of `preferences.json`. A missing file defaults to **Read-only** (`autoAttach: true`); a damaged or unreadable file fails closed to **Off**. Resetting general preferences never loosens MCP access.
 
@@ -494,10 +494,11 @@ Project and plugin config can **only restrict** (intersect with) each developer'
 
 ### MCP security boundaries
 
-- No arbitrary JavaScript evaluation (`eval`) exists — only the 10 allowlisted tools.
+- No arbitrary JavaScript evaluation (`eval`) exists — only the 11 allowlisted tools.
 - `interact_element` blocks `[data-screensquire]` UI, redacts password/secret fields, refuses ambiguous selectors unless `selectorSteps` is provided, and refuses cross-origin, non-`http(s)`, `target="_blank"`, and ScreenSquire internal (`/__screensquire/`) links/forms.
 - `navigate_page` is strictly same-origin `http(s)` outside ScreenSquire internal routes; `back` and `forward` are gated by the browser Navigation API (`canGoBack`/`canGoForward`).
 - `replay_flow` runs a bounded sequence of UI steps and same-origin navigations across page reloads, enforces the `interact_element`/`navigate_page` policy and guards on every step, scrubs supplied input values from errors and correlated paths, and masks typed text in its optional final screenshot.
+- `report_problem` only prepares text. ScreenSquire holds no GitHub credential and submits nothing; an agent can only submit with GitHub access you have given it yourself. Its review page opens only in a browser on this computer.
 - All outputs are redacted in the page and path-sanitized (keys and values) by the hub before returning to the client.
 
 ## Diagnostics
@@ -509,6 +510,17 @@ The same summary, with git, dictation and chat counts, is available over HTTP. I
 ```sh
 curl http://127.0.0.1:4747/api/health -H "Authorization: Bearer $(pnpm exec screensquire token)"
 ```
+
+## Reporting a problem
+
+Is something wrong with ScreenSquire itself? Reports go to its [GitHub issues](https://github.com/granthulme/screensquire/issues).
+
+- **Yourself:** **Settings → Diagnostics → Report a problem** opens a new issue on GitHub. Only the versions of ScreenSquire, Node and your browser are filled in.
+- **Through your agent:** ask it, for example *"Report this to ScreenSquire"*. Its `report_problem` tool prepares the issue, and the agent submits it with the GitHub access it already has, such as `gh` or a GitHub MCP server. An agent that notices a problem by itself is told to show you the text and ask first. Without GitHub access it gives you a link to a page on your computer, where you read the report and continue to GitHub.
+
+**Issues are public** and appear under your GitHub account. ScreenSquire takes out the secrets, paths and web addresses it recognizes, but it cannot recognize everything, such as the name of a client in a sentence. It adds no screenshots, logs or project data, and sends nothing itself.
+
+To switch the tool off, untick **Prepare a problem report** in **Settings → MCP server**.
 
 ## Reviewing, editing and reverting changes
 
@@ -581,7 +593,7 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 
 ## Development
 
-The button's picture is `widget/mark.jpeg` (a 256×256 circular-cropped emblem for the 56×56 floating button).
+The button's picture is `widget/mark.svg` (a 256×256 vector SQ emblem for the 56×56 floating button).
 
 `pnpm test` runs the unit and hub tests and needs no browser.
 
