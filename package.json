@@ -1,6 +1,6 @@
 {
   "name": "screensquire",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "An AI agent that lives in your app while you build it. Send it screenshots, clips and app state from a button on the page.",
   "keywords": [

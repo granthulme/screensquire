@@ -9,6 +9,31 @@ It has two parts:
 - **Hub**: a small Node server that runs in your project and starts the agent there.
 - **Chat box**: a script in your web page, or a floating window next to a game, desktop app or emulator.
 
+## How it works
+
+1. **Start your app** as usual, with ScreenSquire added. A button floats over the page.
+2. **Open the chat** with that button or Alt+Shift+K.
+3. **Show what you mean.** **Screen** takes a screenshot, **Region** a part of it, **Pick** an element of the page, **Clip** a short recording. **Mic** dictates text, once you have set up a [speech server](#voice-dictation).
+4. **Say what should change** and press Enter. The agent gets your message with the attachments and [the app's state](#what-is-sent), and edits your project. When it asks for approval, you allow or reject it in the chat.
+5. **Check the result.** In a git project, a card lists the changed files, where you can [review, edit or revert them](#reviewing-editing-and-reverting-changes).
+
+## Requirements
+
+- Node 22 or later.
+- A coding agent on your computer, signed in, such as Claude Code. See [Choosing the agent](#choosing-the-agent). ScreenSquire has no account or API key of its own: it uses your agent's.
+- For Claude Code and Codex, the first chat downloads a small adapter with `npx`, so it needs network access.
+
+## Quick start
+
+| Your project | Set up with |
+|---|---|
+| Vite | [the plugin](#vite-apps) |
+| Next.js 15 or 16 | [the proxy or the plugin](#nextjs-15-and-16) |
+| Any other web app | [the proxy](#other-web-apps) |
+| Game, desktop app or emulator | [the floating window](#games-desktop-apps-and-emulators) |
+
+The examples use pnpm. With npm, use `npm install -D screensquire` to install and `npx` in place of `pnpm exec`.
+
 ## Vite apps
 
 ```sh
@@ -21,8 +46,6 @@ export default { plugins: [react(), screensquire()] };
 ```
 
 A button now floats over your app while the dev server runs. Click it or press Alt+Shift+K to open the chat, and drag it to any edge of the window. Production builds are untouched, and your app code does not change.
-
-You need Node 22 or later and one of the agents below, signed in.
 
 ### Shared projects
 
@@ -119,12 +142,12 @@ The proxy does all of this for you.
 2. Press the float button to keep the chat above other windows.
 3. Press **Screen** and choose the window to share. Later captures reuse that choice.
 
-Bind `screensquire shot` and `screensquire clip` to keyboard shortcuts to capture without leaving the game. They find the running ScreenSquire of the project in the current folder, or in `--cwd <dir>`, also one started by Vite, Next.js or the proxy. `--url <url>` names one directly.
+Bind `pnpm exec screensquire shot` and `pnpm exec screensquire clip`, run from the project folder, to keyboard shortcuts to capture without leaving the game. They find the running ScreenSquire of the project in the current folder, or in `--cwd <dir>`, also one started by Vite, Next.js or the proxy. `--url <url>` names one directly.
 
 A screenshot of another program carries no app state by itself. Any language can push it over HTTP:
 
 ```sh
-TOKEN=$(screensquire token)
+TOKEN=$(pnpm exec screensquire token)
 # Latest state, attached to every later capture
 curl http://127.0.0.1:4747/api/state -H "Authorization: Bearer $TOKEN" -d '{"app":"my-game","state":{"level":3,"hp":40}}'
 # The app's own screenshot plus state; appears in the chat ready to send
@@ -212,7 +235,7 @@ There are two ways to get these errors:
 
   ```sh
   # Under Vite and the proxy the address is <your app>/__screensquire/api/log
-  curl http://127.0.0.1:4747/api/log -H "Authorization: Bearer $(screensquire token)" \
+  curl http://127.0.0.1:4747/api/log -H "Authorization: Bearer $(pnpm exec screensquire token)" \
     -d '{"message":"Error: no such user","stack":"Error: no such user\n    at find (/app/src/users.js:12:9)","method":"POST","url":"/api/users","status":500}'
   ```
 
@@ -407,7 +430,7 @@ Project and plugin config can **only restrict** (intersect with) each developer'
   claude mcp add screensquire -- npx -y screensquire mcp --url http://127.0.0.1:4747/mcp
   ```
   `screensquire mcp` reads `~/.config/screensquire/token` locally and only connects to loopback URLs unless `--allow-remote` is passed. Without `--url` it finds the running ScreenSquire of the project folder it is started in by itself, whether that belongs to Vite, Next.js, the proxy or `screensquire`, and finds it again after a restart on another port. The hubs of a project are listed in `.screensquire/hub.json`. That file is only a hint: a hub must prove that it has your token before the token is sent to it.
-- **Streamable HTTP**: Clients that speak MCP Streamable HTTP directly can POST to `http://127.0.0.1:4747/mcp` (or `http://<vite-origin>/__screensquire/mcp` under Vite) with `Authorization: Bearer $(screensquire token)`.
+- **Streamable HTTP**: Clients that speak MCP Streamable HTTP directly can POST to `http://127.0.0.1:4747/mcp` (or `http://<vite-origin>/__screensquire/mcp` under Vite) with `Authorization: Bearer $(pnpm exec screensquire token)`.
 - **Self-signed HTTPS dev servers**: Certificate verification is never disabled. Set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` in your environment before starting ScreenSquire and your MCP client/agent (covering both external clients and auto-attach).
 
 ### MCP security boundaries
@@ -424,7 +447,7 @@ Project and plugin config can **only restrict** (intersect with) each developer'
 The same summary, with git, dictation and chat counts, is available over HTTP. It holds no keys or tokens:
 
 ```sh
-curl http://127.0.0.1:4747/api/health -H "Authorization: Bearer $(screensquire token)"
+curl http://127.0.0.1:4747/api/health -H "Authorization: Bearer $(pnpm exec screensquire token)"
 ```
 
 ## Reviewing, editing and reverting changes
@@ -485,7 +508,7 @@ The agent can edit files and run commands, so whoever can use the chat box can t
 
 - Whatever you attach goes to the agent you chose, and so to its model provider. Do not capture data you may not share with them.
 - The hub listens on 127.0.0.1 and refuses unknown hosts and origins.
-- Pages on this computer connect by themselves. Through a tunnel or on a phone, the chat box asks for the token from `screensquire token`. Add the public hostname to `allowedHosts` first.
+- Pages on this computer connect by themselves. Through a tunnel or on a phone, the chat box asks for the token from `pnpm exec screensquire token`. Add the public hostname to `allowedHosts` first.
 - Password, token and key fields are removed before data leaves the page. This matches names and common formats, so it can miss some. Images are sent as they are, unless you hide parts of them with [**Redact**](#hiding-sensitive-data).
 - Page content is marked as data, not instructions, but a hostile page could still try to steer the agent. Prefer a permission mode that asks.
 - Avoid committing `dictation.apiKey` in `screensquire.config.json`; use the in-widget setup sheet (`~/.config/screensquire/dictation.json`, mode `0600`, scoped per server origin) or `SCREENSQUIRE_STT_API_KEY` in `.env.local`. `SCREENSQUIRE_STT_API_KEY` is stripped from spawned agent processes and never sent to the browser.
